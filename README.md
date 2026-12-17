@@ -41,24 +41,6 @@ CC0 glyphs). Both are applied as the game runs; the game files are not changed. 
 instead of the Xbox 360 pad when `switch_pad.dds` is next to the NRO: `tools/me_switch_pad.py` makes it from a photo
 of a Switch, and the releases carry one.
 
-## Performance
-
-Measured at the start of each chapter in handheld mode, with horizon-oc at CPU 1224 MHz, GPU 614 MHz and RAM 2333 MHz,
-and HDR and dynamic shadows cut in a locally edited Coalesced.ini:
-
-| Chapter | Map | fps |
-| --- | --- | --- |
-| Prologue | Edge_p | 27-29 |
-| 1 | Escape_p | 49 |
-| 2 | Stormdrain_p | 32 |
-| 3 | Cranes_p | 35 |
-| 4 | Subway_p | 30 |
-| 5 | Mall_p | 37-42 |
-| 6 | Factory_p | 29 |
-| 7 | Boat_p | 30 |
-| 8 | Convoy_p | 34 |
-| 9 | Scraper_p | 35 |
-
 The game's own render thread sets the frame rate in most scenes (about 11 us of CPU per draw call), so the CPU clock
 matters more than the GPU clock. The SD package runs the disc's unedited Coalesced.ini, which costs a few fps where the
 GPU is the limit.
