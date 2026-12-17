@@ -22,35 +22,16 @@ carry the game's files (`default.xex`, `TdGame/`).
 
 ## Running it
 
-You need a Switch running Atmosphere and the Xbox 360 game's files (an extracted disc with `default.xex` and `TdGame/`).
+You need a Switch running Atmosphere and the game's extracted files 
 
-1. Put the NRO, `mirrorsedge.toml` and the shader library (`banjo_shaders.mesp` and its `.idx`) in
-   `switch/mirrorsedge-nx/` on the SD card. All of them are in the latest release, and the launcher's Update game
-   downloads them there; the SD package (extracted to the root of the SD card) has them too.
-2. Copy the game's files into `switch/mirrorsedge-nx/game_root/`, so `game_root/default.xex` and `game_root/TdGame/`
-   exist. Or let the launcher do it from your disc image or extracted disc, and start the game from it: get
-   `mirrorsedge-launcher.nro` from the releases and see `launcher/README.md`.
-3. Start `mirrorsedge-nx.nro` with full RAM: open the homebrew menu through a game (hold R) or use a forwarder. The
-   album applet doesn't have enough memory.
+1. Install the launcher
+2. Copy the game's files into `switch/mirrorsedge-nx/game_root/`
+3. Start the launcher
+4. 
+The first start takes longer while the game indexes its files and fills the pipeline cache.
 
-The first start takes longer while the game indexes its files and fills the pipeline cache. Settings are in
-`mirrorsedge.toml`.
 
-The game's text says Nintendo Switch where it said Xbox 360, and its button prompts show the Switch's buttons (Xelu's
-CC0 glyphs). Both are applied as the game runs; the game files are not changed. The Controls screen shows a Switch
-instead of the Xbox 360 pad when `switch_pad.dds` is next to the NRO: `tools/me_switch_pad.py` makes it from a photo
-of a Switch, and the releases carry one.
-
-The game's own render thread sets the frame rate in most scenes (about 11 us of CPU per draw call), so the CPU clock
-matters more than the GPU clock. The SD package runs the disc's unedited Coalesced.ini, which costs a few fps where the
-GPU is the limit.
-
-## Building
-
-`docs/building.md` covers the toolchain and the steps. Point `app/assets` at the folder with `default.xex`. The Switch
-build used for the numbers above is `ninja -C app/out/switch-pgo-use` (PGO and LTO, profile in `pgo-inplace/`).
-
-## License
 
 GPL-3.0, see `LICENSE`. Third-party code and its licenses are listed in `THIRD_PARTY_NOTICES.md`. Mirror's Edge is a
 trademark of Electronic Arts. This project isn't affiliated with EA or DICE.
+Thank you Xelu for the gamepad glyphs
