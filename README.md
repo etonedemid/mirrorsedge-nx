@@ -14,11 +14,6 @@ PAL region
 It's built on renut_nx_ultimate_base (katamari-nx with reNut's renderer). The Mirror's Edge code lives in `app/src/me`,
 and `docs/mirrorsedge-notes.md` logs every fix and measurement.
 
-This repository holds no game files and no code generated from them. The one exception is the launcher's background, a
-screenshot of the port running (`launcher/romfs/background.jpg`). The releases hold the launcher
-(`mirrorsedge-launcher.nro`), the game's NRO (`mirrorsedge-nx.nro`) and its shader library (`banjo_shaders.mesp` and
-its `.idx`: the game's shaders translated for the Switch's GPU). They run only on your own copy of the game: they don't
-carry the game's files (`default.xex`, `TdGame/`).
 
 ## Running it
 
