@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <climits>
 #include <cstdint>
@@ -235,6 +236,108 @@ REX_HOOK_RAW(sub_8280C870) {  // D3DDevice_EndTiling: the game's rect table gets
   RestoreMergedTiles(base);
 }
 
+// mirrorsedge-nx (2026-12-17, lower resolution): with ScreenPercentage < 100 the 3D is white: the tone-mapped
+// picture's copy to 12658000, which the last full-screen pass reads, never reaches the ring (frame traces,
+// console-logs/lowres), with every enhancement off too. Diagnostic: the game's Resolve calls for 0.2 s.
+// sub_82803AA0 is D3DDevice_Resolve (called twice by the tile resolve sub_82374EA0, colour then depth):
+// r4 flags, r5 source rectangle (x1, y1, x2, y2) or 0, r6 destination texture, r7 destination point or 0.
+REXCVAR_DEFINE_INT32(mirrorsedge_log_resolves_s, 0, "Mirror's Edge",
+                     "Diagnostic: log every D3DDevice_Resolve call (flags, source rectangle, destination texture, "
+                     "caller) for 0.2 s starting this many seconds after the first call (0 = off)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// mirrorsedge-nx (2026-12-17, the owner: "make lower res work"): ScreenPercentage < 100 left the 3D white. The last
+// post-process step (around 828FF9B0) resolves the tone-mapped picture to the LDR scene colour texture (12658000) only
+// when sub_8239C528(view) says no upscale follows (it returns 1 for an enabled upscale, +364, below the percentage
+// constant at 821CED38, +360, with +412 clear). With the upscale it skips that copy, yet the upscale pass that follows
+// (VS n19357 / PS n21947) samples the same texture: it reads a picture that was never written (console-logs/lowres:
+// the D3DDevice_Resolve log has the call at 100 % from 828FF9B4 and none at 75 %). For that one caller the check
+// answers "no upscale", so the copy is made (the view rectangle, 960x540 at 75 %, to point 0,0) and the upscale pass
+// has its picture. The other callers keep the game's answer.
+REXCVAR_DEFINE_BOOL(mirrorsedge_upscale_resolve, true, "Mirror's Edge",
+                    "With ScreenPercentage below 100: copy the tone-mapped picture before the game's upscale pass "
+                    "reads it (the game skips that copy and the 3D comes out white)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(mirrorsedge_upscale_resolve_sites, 7, "Mirror's Edge",
+                     "Which of mirrorsedge_upscale_resolve's three checks answer no upscale (bits 0-2, tests)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REX_EXTERN(__imp__sub_8239C528);
+REX_HOOK_RAW(sub_8239C528) {  // the view's "upscale follows" check
+  const uint32_t from = uint32_t(ctx.lr);
+  __imp__sub_8239C528(ctx, base);
+  static const bool fix = REXCVAR_GET(mirrorsedge_upscale_resolve);
+  // The three checks of the last post-process effects (828FE9C8, 828FF760 and the copy's 828FF99C): all answer
+  // "no upscale", the path they take at 100 %, with the smaller view rectangle.
+  // mirrorsedge_upscale_resolve_sites picks them (bit 0 828FE9C8, bit 1 828FF760, bit 2 828FF99C), for tests.
+  static const uint32_t sites = uint32_t(REXCVAR_GET(mirrorsedge_upscale_resolve_sites));
+  const uint32_t bit = from == 0x828FE9C8u ? 1u : from == 0x828FF760u ? 2u : from == 0x828FF99Cu ? 4u : 0u;
+  if (fix && (sites & bit)) ctx.r3.u64 = 0;
+}
+
+// mirrorsedge-nx (2026-12-17, the owner: "Fix the water band"): at ScreenPercentage 75 the title screen's water had a
+// dark band across its reflection. The reflection is a scene capture drawn at 960x540 like the main view, then copied
+// into its 1280x720 texture with sub_826023C8 (UE3's DrawDenormalizedQuad: f1-f4 X, Y, SizeX, SizeY in target pixels,
+// f5-f8 U, V, SizeU, SizeV in source pixels). The game scales it up to 1280x720 and places it centred, at -160,-90
+// (build 211's trace: clip space -1.25..0.75, UV 0..0.75), so it sat up and left and the right and bottom strips kept
+// old data. But the water's shader looks the reflection up with the main view's 75 % screen mapping, as it does the
+// scene colour: it wants the picture unscaled in the top-left 960x540 (build 212, scaled up at 0,0: the water fully
+// dark; build 214, 1:1 at 0,0: the same reflection as at 100 %). A quad that scales a smaller source up from 0,0,
+// placed at exactly minus half the size difference, is drawn 1:1 at 0,0 instead: the layout the 100 % copy has.
+REXCVAR_DEFINE_BOOL(mirrorsedge_upscale_quad_origin, true, "Mirror's Edge",
+                    "With ScreenPercentage below 100: copy the scene captures (reflections) 1:1 to 0,0, as the water "
+                    "reads them, not scaled up and centred (a dark band in the water)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REX_EXTERN(__imp__sub_826023C8);
+REX_HOOK_RAW(sub_826023C8) {  // DrawDenormalizedQuad
+  static const bool fix = REXCVAR_GET(mirrorsedge_upscale_quad_origin);
+  const double x = ctx.f1.f64, y = ctx.f2.f64, w = ctx.f3.f64, h = ctx.f4.f64;
+  const double sw = ctx.f7.f64, sh = ctx.f8.f64;
+  if (fix && x < 0.0 && y < 0.0 && ctx.f5.f64 == 0.0 && ctx.f6.f64 == 0.0 && sw > 0.0 && sh > 0.0 && sw < w &&
+      sh < h && std::abs(x - (sw - w) * 0.5) < 1.0 && std::abs(y - (sh - h) * 0.5) < 1.0) {
+    static std::atomic<bool> logged{false};
+    if (!logged.exchange(true))
+      REXLOG_INFO("[upscale quad] {},{} {}x{} (source {}x{}) drawn 1:1 at 0,0, from {:08X}", x, y, w, h, sw, sh,
+                  uint32_t(ctx.lr));
+    ctx.f1.f64 = 0.0;
+    ctx.f2.f64 = 0.0;
+    ctx.f3.f64 = sw;
+    ctx.f4.f64 = sh;
+  }
+  __imp__sub_826023C8(ctx, base);
+}
+
+REX_EXTERN(__imp__sub_82803AA0);
+REX_HOOK_RAW(sub_82803AA0) {  // D3DDevice_Resolve
+  static const int32_t at = REXCVAR_GET(mirrorsedge_log_resolves_s);
+  if (at > 0) {
+    static const auto t0 = std::chrono::steady_clock::now();
+    static std::atomic<int> lines{0};
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (s >= at && s <= at + 0.2 && lines.fetch_add(1) < 200) {
+      auto guest = [](uint32_t a) { return a >= 0x10000u && a < 0xE0000000u; };
+      const uint32_t rect = ctx.r5.u32, tex = ctx.r6.u32, point = ctx.r7.u32;
+      int32_t rc[4] = {-1, -1, -1, -1};
+      if (guest(rect)) for (uint32_t i = 0; i < 4; ++i) rc[i] = int32_t(Load32(base, rect + 4 * i));
+      uint32_t dest = 0, size = 0;
+      if (guest(tex)) { dest = Load32(base, tex + 32) & ~0xFFFu; size = Load32(base, tex + 36); }
+      int32_t px = -1, py = -1;
+      if (guest(point)) { px = int32_t(Load32(base, point)); py = int32_t(Load32(base, point + 4)); }
+      // Callers above the wrapper: each frame's back chain at 0(r1), its LR saved at -8 from the caller's r1.
+      uint32_t chain[4] = {}, sp = ctx.r1.u32;
+      for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t up = guest(sp) ? Load32(base, sp) : 0;
+        if (!guest(up)) break;
+        chain[k] = Load32(base, up - 8);
+        sp = up;
+      }
+      REXLOG_INFO("[resolves] {:.3f} s flags {:08X} rect {:08X} {},{}-{},{} tex {:08X} base {:08X} size {:08X} "
+                  "point {},{} level {} lr {:08X} < {:08X} < {:08X} < {:08X} < {:08X}", s, ctx.r4.u32, rect,
+                  rc[0], rc[1], rc[2], rc[3], tex, dest, size, px, py, ctx.r8.u32, uint32_t(ctx.lr), chain[0],
+                  chain[1], chain[2], chain[3]);
+    }
+  }
+  __imp__sub_82803AA0(ctx, base);
+}
+
 // mirrorsedge-nx (2026-11-29, run 129): Swap throttles the game to one frame ahead of the GPU. It saves the write
 // pointer at device+14940 and the next Swap (in sub_828130F0, the new segment, or at its own end) waits in
 // sub_82813C40 until the ring's read pointer has passed it. The ring's read pointer is the executor's (it moves when
@@ -353,6 +456,24 @@ REXCVAR_DEFINE_BOOL(mirrorsedge_switch_text, true, "Mirror's Edge",
                     "The game's text says Nintendo Switch where it says Xbox 360 (patched as it is read)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// mirrorsedge-nx (2026-12-17, the owner: "i want stable 30", "75% it", "lower detail"): the engine's own settings
+// (Xe-TdEngine.ini's [SystemSettings], inside Coalesced.ini) set as the game reads the file, by the same patcher and
+// with the same SHA-1 update as the text above. In the Stormdrain run the slow frames (21 fps) were the GPU's: 70-95 ms
+// of GPU work a frame. ScreenPercentage draws the scene at that percentage of 1280x720 and the game's post process
+// scales it up (UpscaleScreenPercentage is already True there); the rest are the PC version's low bucket
+// (AppCompatBucket1): detail-mode objects, the distortion pass (a scene copy), lens flares, bullet decals, lowest
+// particle LODs, one skeletal LOD down. Dynamic lights, static decals and fog stay (they change how the levels read).
+REXCVAR_DEFINE_STRING(mirrorsedge_system_settings,
+                      // ScreenPercentage=75: drawn at 960x540 and scaled up (mirrorsedge_upscale_resolve mends the white picture).
+                      "DetailMode=0;Distortion=False;DropParticleDistortion=True;"
+                      "LensFlares=False;DynamicDecals=False;SkeletalMeshLODBias=1;ParticleLODBias=2147483647;"
+                      "MaxAnisotropy=2;FoliageDrawRadiusMultiplier=0.500000;ScreenPercentage=75",
+                      "Mirror's Edge",
+                      "Engine settings put in the game's [SystemSettings] as it reads them, Key=Value separated by "
+                      "';' (ScreenPercentage=75: the scene drawn at 960x540 and scaled up). Empty: as the game has "
+                      "them")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
 
 struct CoalescedString {
@@ -438,6 +559,27 @@ size_t DropBlankAndComments(std::u16string& t) {
   return gone;
 }
 
+// Newlines at the end of the last text of the right width make up `size` (the file keeps the size the guest saw).
+bool PadToSize(std::vector<CoalescedString>& strings, size_t size) {
+  const size_t now = CoalescedBytes(strings);
+  if (now > size) return false;
+  size_t missing = size - now;
+  for (size_t i = strings.size() - 1; missing && i > 0; i -= 2) {
+    if (strings[i].wide && missing % 2) continue;
+    strings[i].text.append(strings[i].wide ? missing / 2 : missing, u'\n');
+    missing = 0;
+  }
+  return missing == 0;
+}
+
+// The SHA-1 slot of `entry` in the game's ini table ({name, NUL, SHA-1} at 0x83160000), or null.
+uint8_t* IniTableHash(const std::string& entry) {
+  uint8_t* const table = rex::system::kernel_state()->memory()->TranslateVirtual(0x83160000);
+  for (size_t o = 0; o + entry.size() + 21 <= 0x400; ++o)
+    if (std::memcmp(table + o, entry.c_str(), entry.size() + 1) == 0) return table + o + entry.size() + 1;
+  return nullptr;
+}
+
 std::string Lower(std::string s) {
   for (char& c : s) c = c == '/' ? '\\' : char(std::tolower((unsigned char)c));
   return s;
@@ -464,19 +606,12 @@ int SwitchText(std::vector<uint8_t>& bytes, std::string& why) {
     if (strings[i - 1].text.find(u"\\PS3.") == std::u16string::npos) replaced += ReplaceXbox360(strings[i].text);
   if (!replaced) return 0;
   for (size_t i = 1; i < strings.size(); i += 2) DropBlankAndComments(strings[i].text);
-  // Newlines at the end of the last text of the right width make up the size.
   const size_t now = CoalescedBytes(strings);
   if (now > bytes.size()) {
     why = "the text with Nintendo Switch is " + std::to_string(now - bytes.size()) + " bytes over the file's size";
     return 0;
   }
-  size_t missing = bytes.size() - now;
-  for (size_t i = strings.size() - 1; missing && i > 0; i -= 2) {
-    if (strings[i].wide && missing % 2) continue;
-    strings[i].text.append(strings[i].wide ? missing / 2 : missing, u'\n');
-    missing = 0;
-  }
-  if (missing) {
+  if (!PadToSize(strings, bytes.size())) {
     why = "can't pad the text to the file's size";
     return 0;
   }
@@ -495,10 +630,7 @@ bool PatchLocalization(const std::string& path, std::vector<uint8_t>& bytes) {
   }
   // Its entry in the ini table: "..\TdGame\Localization\Coalesced.<ext>", NUL, SHA-1 (the table at 0x83160000).
   const std::string entry = "..\\TdGame\\Localization\\" + name;
-  uint8_t* const table = rex::system::kernel_state()->memory()->TranslateVirtual(0x83160000);
-  uint8_t* hash = nullptr;
-  for (size_t o = 0; o + entry.size() + 21 <= 0x400 && !hash; ++o)
-    if (std::memcmp(table + o, entry.c_str(), entry.size() + 1) == 0) hash = table + o + entry.size() + 1;
+  uint8_t* const hash = IniTableHash(entry);
   if (!hash) {
     REXLOG_WARN("[mirrorsedge] {}: no {} in the ini table, left as it is", name, entry);
     return false;
@@ -512,11 +644,126 @@ bool PatchLocalization(const std::string& path, std::vector<uint8_t>& bytes) {
   return true;
 }
 
+std::string g_system_settings;  // mirrorsedge_system_settings, read once at install
+
+bool WantsCoalescedIni(const std::string& path) {
+  const std::string p = Lower(path);
+  const std::string tail = "config\\xenon\\cooked\\coalesced.ini";
+  return p.size() >= tail.size() && p.compare(p.size() - tail.size(), tail.size(), tail) == 0;
+}
+
+std::u16string Lower16(std::u16string s) {
+  for (char16_t& c : s)
+    if (c >= 'A' && c <= 'Z') c = char16_t(c + 32);
+  return s;
+}
+
+std::u16string Widen(const std::string& s) { return std::u16string(s.begin(), s.end()); }
+
+std::string Trim(const std::string& s) {
+  const size_t a = s.find_first_not_of(" \t"), b = s.find_last_not_of(" \t");
+  return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+}
+
+// Each Key=Value of `settings` (';' between) set in the [SystemSettings] section of the ini text `t`: the key's line
+// gets the value, or a line is added at the top of the section. How many were set; `log` lists them.
+int SetSystemSettings(std::u16string& t, const std::string& settings, std::string& log) {
+  int set = 0;
+  for (size_t at = 0; at <= settings.size();) {
+    size_t end = settings.find(';', at);
+    if (end == std::string::npos) end = settings.size();
+    const std::string item = Trim(settings.substr(at, end - at));
+    at = end + 1;
+    const size_t eq = item.find('=');
+    if (eq == std::string::npos || eq == 0) continue;
+    const std::u16string key = Widen(Trim(item.substr(0, eq))), value = Widen(Trim(item.substr(eq + 1)));
+    const std::u16string lower = Lower16(t), lower_key = Lower16(key) + u"=";
+    const size_t header = lower.find(u"[systemsettings]");
+    if (header == std::u16string::npos) return set;
+    size_t first = t.find(u'\n', header);
+    if (first == std::u16string::npos) return set;
+    const bool crlf = first > 0 && t[first - 1] == u'\r';
+    ++first;
+    size_t section_end = lower.find(u"\n[", first);
+    section_end = section_end == std::u16string::npos ? t.size() : section_end + 1;
+    bool done = false;
+    for (size_t line = first; line < section_end && !done;) {
+      size_t next = t.find(u'\n', line);
+      next = next == std::u16string::npos ? t.size() : next + 1;
+      if (lower.compare(line, lower_key.size(), lower_key) == 0) {
+        size_t stop = next;
+        while (stop > line && (t[stop - 1] == u'\n' || t[stop - 1] == u'\r')) --stop;
+        t.replace(line + lower_key.size(), stop - line - lower_key.size(), value);
+        done = true;
+      }
+      line = next;
+    }
+    if (!done) t.insert(first, key + u"=" + value + (crlf ? u"\r\n" : u"\n"));
+    if (!log.empty()) log += ", ";
+    log += item;
+    ++set;
+  }
+  return set;
+}
+
+bool PatchSystemSettings(const std::string& path, std::vector<uint8_t>& bytes) {
+  std::vector<CoalescedString> strings;
+  if (!ParseCoalesced(bytes, strings)) {
+    REXLOG_WARN("[mirrorsedge] Coalesced.ini: not a coalesced file as expected, the settings left as they are");
+    return false;
+  }
+  size_t engine = 0;
+  const std::u16string kEngine = u"\\xe-tdengine.ini";
+  for (size_t i = 1; i < strings.size() && !engine; i += 2) {
+    const std::u16string name = Lower16(strings[i - 1].text);
+    if (name.size() >= kEngine.size() && name.compare(name.size() - kEngine.size(), kEngine.size(), kEngine) == 0)
+      engine = i;
+  }
+  if (!engine) {
+    REXLOG_WARN("[mirrorsedge] Coalesced.ini: no Xe-TdEngine.ini in it, the settings left as they are");
+    return false;
+  }
+  std::string log;
+  if (!SetSystemSettings(strings[engine].text, g_system_settings, log)) {
+    REXLOG_WARN("[mirrorsedge] Coalesced.ini: no [SystemSettings] or nothing to set, left as it is");
+    return false;
+  }
+  // The file keeps its size: comment and blank lines go only when the settings made it longer.
+  if (CoalescedBytes(strings) > bytes.size())
+    for (size_t i = 1; i < strings.size() && CoalescedBytes(strings) > bytes.size(); i += 2)
+      DropBlankAndComments(strings[i].text);
+  if (!PadToSize(strings, bytes.size())) {
+    REXLOG_WARN("[mirrorsedge] Coalesced.ini: the settings don't fit in the file's size, left as it is");
+    return false;
+  }
+  uint8_t* const hash = IniTableHash("..\\TdGame\\Config\\Xenon\\Cooked\\Coalesced.ini");
+  if (!hash) {
+    REXLOG_WARN("[mirrorsedge] Coalesced.ini: not in the ini table, the settings left as they are");
+    return false;
+  }
+  WriteCoalesced(strings, bytes);
+  sha1::SHA1 sha;
+  sha.processBytes(bytes.data(), bytes.size());
+  sha.finalize(hash);
+  REXLOG_INFO("[mirrorsedge] Coalesced.ini: [SystemSettings] {} (its SHA-1 in the ini table updated)", log);
+  return true;
+}
+
+bool WantsGameFile(const std::string& path) {
+  return (REXCVAR_GET(mirrorsedge_switch_text) && WantsLocalization(path)) ||
+         (!g_system_settings.empty() && WantsCoalescedIni(path));
+}
+
+bool PatchGameFile(const std::string& path, std::vector<uint8_t>& bytes) {
+  return WantsLocalization(path) ? PatchLocalization(path, bytes) : PatchSystemSettings(path, bytes);
+}
+
 }  // namespace
 
 void MirrorsEdgeInstallSwitchText() {
-  if (!REXCVAR_GET(mirrorsedge_switch_text)) return;
-  rex::filesystem::SetContentPatcher({WantsLocalization, PatchLocalization});
+  g_system_settings = Trim(REXCVAR_GET(mirrorsedge_system_settings));
+  if (!REXCVAR_GET(mirrorsedge_switch_text) && g_system_settings.empty()) return;
+  rex::filesystem::SetContentPatcher({WantsGameFile, PatchGameFile});
 }
 
 // mirrorsedge-nx (2026-11-30, the owner: "replace controller glyphs"): the button prompts' font

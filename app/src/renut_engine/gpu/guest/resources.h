@@ -5,6 +5,7 @@
  */
 #pragma once
 
+#include <cstddef>  // port 415: offsetof
 #include <cstdint>
 #include <vector>  // port 196
 #include <memory>
@@ -26,6 +27,17 @@ constexpr u32 kCommonD3DCreated = 0x100000;
 struct VertexDeclarationRecord {
   d3d::Shader x360;  // D3DVertexDeclaration header
 
+  // Port 415 (2026-11-30; Fable 2 NX's of 2026-11-07, github.com/Ad0ky/Fable-2-Recomp Fable2NX c9217e51): the rest of
+  // the original D3DVertexDeclaration as the guest sees it. Code that reads a declaration (Fable 2's declaration
+  // builder, the XDK's own GetDeclaration) takes its element count at +24 and its elements at +52 (12 bytes each, no
+  // D3DDECL_END); these offsets held Renut's host fields, so Fable 2 read a count of 0x02000000 and wrote far past its
+  // table. Written once, by D3DDevice_CreateVertexDeclaration_hook (renut_declaration_guest_fields).
+  be_u32 guest_count = 0;                 // +24: elements, without D3DDECL_END
+  be_u32 guest_max_stream = 0;            // +28: the highest stream an element reads
+  u8 guest_streams[16] = {};              // +32: 0xFF for each stream an element reads
+  be_u32 guest_48 = 0;                    // +48: 0
+  GuestVertexElement guest_elements[64];  // +52
+
   RecordKind kind = RecordKind::VertexDeclaration;
   u32 self_va = 0;
 
@@ -40,6 +52,8 @@ struct VertexDeclarationRecord {
   std::vector<GuestVertexElement> elements;  // without D3DDECL_END
   HostVertexLayout layout;
 };
+static_assert(offsetof(VertexDeclarationRecord, guest_count) == 24 &&
+              offsetof(VertexDeclarationRecord, guest_elements) == 52);  // port 415: the original's layout
 
 struct ShaderRecord {
   d3d::Shader x360;  // D3DVertexShader / D3DPixelShader header
@@ -92,6 +106,9 @@ struct ShaderRecord {
     bool exports = false;
     bool bound_fetches = false;
     bool composite = false;  // banjo-nx (2026-10-23, batch 6): a pixel shader of the frame's final composite (CompositePs)
+    // ssasr-nx (2026-12-01): or of a composite SMAA alone follows (SmaaOnlyCompositePs, the menus'); 'composite' is set
+    // for these too (the draws the hooks follow stay off the fast paths), and only the gameplay ones scale the HUD.
+    bool smaa_only = false;
     bool skin_once = false;  // banjo-nx (2026-10-27): a vertex shader of banjo_deko3d_skin_once's (IsSkinOnceVs)
     bool known = false;
     bool has_literals = false;  // banjo-nx (2026-10-27): the cache entry's literalCount != 0 (known summaries)

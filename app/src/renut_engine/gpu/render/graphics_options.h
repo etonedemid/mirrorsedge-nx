@@ -34,7 +34,8 @@ namespace renut::gpu {
 
 // Reads the options; the rest use what it read. Once a frame, with the render
 // resolution (LatchResolutionScaleLocked), so a frame never mixes them.
-void LatchGraphicsOptionsLocked();
+// Port 458: true when an option the draw path reads changed since the last call (not the first).
+bool LatchGraphicsOptionsLocked();
 
 // The render scale of the target 'desc' describes, given the render
 // resolution's.

@@ -71,6 +71,9 @@ struct ShaderEntry {
   uint32_t tfetch_no_computed_lod = 0;  // bit per fetch constant
   uint32_t tfetch_register_gradients = 0;
   uint32_t outputs = 0;  // pixel shader: bits COLOR0..3 y DEPTH (PixelShaderOutputs)
+  // mirrorsedge-nx: vertex shader that reads float constants relatively (UsesRelativeConstants): in this game the
+  // skinned meshes' bone matrices. masseffect_native_prepass_skip_skinned keys on it.
+  bool relative_constants = false;
   // banjo-nx: register-linked vertex shader: the vertex fetch constants (0..95) read by fetches indexed by a computed
   // register (bone palettes), in the order XenosRecomp numbers them (banjoVfetch K). See ClassifyVertexFetches.
   std::vector<uint8_t> indexed_constants;

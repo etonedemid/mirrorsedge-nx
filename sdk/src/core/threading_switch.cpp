@@ -97,8 +97,10 @@ REXCVAR_DEFINE_STRING(switch_thread_priorities, "", "Threading",
 // blur-nx (2026-11-12, CPU batch 3; codegen-ideas-3 CG-02): see RexSwitchApplyNamedPriority.
 REXCVAR_DEFINE_STRING(switch_thread_cores, "", "Threading",
                       "Host core masks for named threads, set when a thread takes its name: a comma-separated list of "
-                      "NAME_PREFIX=MASK (bits 0-3 = cores 0-3, within the process's cores; the lowest core preferred). "
-                      "Example: \"JQ Worker 3=0xC\". Empty: no change")
+                      "NAME_PREFIX=MASK or MASK@CORE (bits 0-3 = cores 0-3, within the process's cores; CORE the preferred "
+                      "one, the lowest without it). 0xF@3 is for a heavy game thread on the fourth core: preferred there, but "
+                      "free to move when the system or the audio has it; without @3, core 3 leaves a mask of several cores. "
+                      "Example: \"JQ Worker 3=0xC,XT@82225E10=0xF@3\". Empty: no change")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-13, #60 of Blur's docs/cpu-near-exact-50-1113.md; timing only): see RexSwitchApplyNamedPriority.
 REXCVAR_DEFINE_STRING(switch_yield_backoff_exempt, "", "Threading",
@@ -355,6 +357,39 @@ bool RexSwitchSetCurrentThreadPriorityOk(int priority) {
 
 void RexSwitchSetCurrentThreadPriority(int priority) {
   (void)RexSwitchSetCurrentThreadPriorityOk(priority);
+}
+
+// gears-nx (2026-11-20): for a caller that must know where the thread may run before changing its priority (never
+// above the game threads' 0x3B on the system core 3: docs/gears-notes.md).
+unsigned RexSwitchCurrentThreadCoreMask(void) {
+  s32 preferred = 0;
+  u64 mask = 0;
+  if (R_FAILED(svcGetThreadCoreMask(&preferred, &mask, CUR_THREAD_HANDLE))) return 0;
+  return unsigned(mask & 0xF);
+}
+
+unsigned RexSwitchCurrentThreadHandle(void) {
+  Thread* yo = threadGetSelf();
+  return yo != nullptr ? unsigned(yo->handle) : 0u;
+}
+
+int RexSwitchCurrentThreadPriority(void) {
+  s32 priority = 0;
+  if (R_FAILED(svcGetThreadPriority(&priority, CUR_THREAD_HANDLE))) return -1;
+  return int(priority);
+}
+
+bool RexSwitchSetThreadPriorityOf(unsigned handle, int priority) {
+  return handle != 0 && R_SUCCEEDED(svcSetThreadPriority(Handle(handle), u32(priority)));
+}
+
+// A deliberate placement: __wrap_svcSetThreadCoreMask would take the system core out of a mask of more than one core
+// (the console run cpu2: an XAudio thread asked for 0xF preferring 3 and kept 0x7), so this calls the real one.
+Result __real_svcSetThreadCoreMask(Handle handle, s32 preferred_core, u32 affinity_mask);
+bool RexSwitchSetCurrentThreadCores(int preferred, unsigned mask) {
+  const u32 m = u32(mask) & RexSwitchProcessCoreMask();
+  if (m == 0 || preferred < 0 || preferred > 3 || !(m & (1u << preferred))) return false;
+  return R_SUCCEEDED(__real_svcSetThreadCoreMask(CUR_THREAD_HANDLE, preferred, m));
 }
 
 /*
@@ -662,6 +697,36 @@ bool RexSwitchSetCurrentThreadCoresWithSystem(int preferred, unsigned mask) {
   return R_SUCCEEDED(__real_svcSetThreadCoreMask(CUR_THREAD_HANDLE, preferred, mask));
 }
 
+// Port 758 (NFSMW-Renut): see threading_switch.h.
+namespace {
+std::atomic<unsigned> g_system_core_thread{0};
+}
+void RexSwitchNoteSystemCoreThread(unsigned handle) { g_system_core_thread.store(handle, std::memory_order_release); }
+void RexSwitchForgetSystemCoreThread(unsigned handle) {
+  g_system_core_thread.compare_exchange_strong(handle, 0u, std::memory_order_acq_rel);
+}
+unsigned RexSwitchSystemCoreThread(void) { return g_system_core_thread.load(std::memory_order_acquire); }
+bool RexSwitchShareSystemCoreOf(unsigned handle, unsigned mask) {
+  const int core = RexSwitchSystemCore();
+  mask &= RexSwitchProcessCoreMask();
+  if (!handle || core < 0 || ((mask >> core) & 1u) == 0) return false;
+  // Katamari's draw thread, its mask 0xF and core 3 preferred, stayed on the others (core 3 idle 61 % as before): first that
+  // core alone, then the rest with it. Should the second call fail it would be left pinned there: its old mask then.
+  s32 preferred = -1;
+  u64 before = 0;
+  if (R_FAILED(svcGetThreadCoreMask(&preferred, &before, handle))) return false;
+  if (R_FAILED(__real_svcSetThreadCoreMask(handle, core, 1u << core))) return false;
+  if (R_FAILED(__real_svcSetThreadCoreMask(handle, core, mask))) {
+    (void)__real_svcSetThreadCoreMask(handle, preferred, u32(before));
+    return false;
+  }
+  RexSwitchNoteSystemCoreThread(handle);
+  return true;
+}
+bool RexSwitchShareSystemCore(void) {
+  return RexSwitchShareSystemCoreOf(RexSwitchCurrentThreadHandle(), RexSwitchProcessCoreMask());
+}
+
 bool RexSwitchMoveCurrentThreadToSystemCore(int priority) {
   const int core = RexSwitchSystemCore();
   if (core < 0) return false;
@@ -850,6 +915,7 @@ namespace {
 struct NamedValue {
   std::string prefix;
   long value;
+  int preferred = -1;
 };
 std::once_flag g_named_once;
 std::vector<NamedValue> g_named_priority, g_named_cores;
@@ -872,7 +938,15 @@ void ParseNamed(const std::string& spec, long lo, long hi, std::vector<NamedValu
     char* tail = nullptr;
     const long v = std::strtol(item.c_str() + eq + 1, &tail, 0);
     if (b == a || tail == item.c_str() + eq + 1 || v < lo || v > hi) continue;
-    out.push_back({item.substr(a, b - a), v});
+    int pref = -1;
+    if (tail && *tail == '@') {
+      char* ptail = nullptr;
+      const long pv = std::strtol(tail + 1, &ptail, 0);
+      if (ptail != tail + 1 && pv >= 0 && pv <= 3 && ((v & (1L << pv)) != 0)) {
+        pref = int(pv);
+      }
+    }
+    out.push_back({item.substr(a, b - a), v, pref});
   }
 }
 
@@ -952,8 +1026,19 @@ int RexSwitchApplyNamedPriority(unsigned handle, const char* name) {
   int result = -1;  // (the exemption above needs no table of these)
   if (const NamedValue* c = FindNamed(g_named_cores, name)) {
     const u32 mask = u32(c->value) & RexSwitchProcessCoreMask();
-    if (mask != 0 && R_SUCCEEDED(svcSetThreadCoreMask(handle, __builtin_ctz(mask), mask)))
-      g_named_applied.fetch_add(1, std::memory_order_relaxed);
+    if (mask != 0) {
+      int pref = c->preferred;
+      if (pref < 0 || ((mask & (1u << pref)) == 0u)) {
+        pref = __builtin_ctz(mask);
+      }
+      // Port 758 (NFSMW-Renut, StevensND, 2026-12-10): "Name=0xF@3", the system core asked for by name with others beside
+      // it: all of them, that one preferred. Through the wrapped call below the system core left every such mask, so a thread
+      // could only be pinned there alone, waiting its turn behind the system, the audio and Renut's command stage.
+      const int sys = RexSwitchSystemCore();
+      const bool share = sys >= 0 && c->preferred == sys && ((mask >> sys) & 1u) != 0 && (mask & (mask - 1)) != 0;
+      if (share ? RexSwitchShareSystemCoreOf(handle, mask) : R_SUCCEEDED(svcSetThreadCoreMask(handle, pref, mask)))
+        g_named_applied.fetch_add(1, std::memory_order_relaxed);
+    }
   }
   if (const NamedValue* p = FindNamed(g_named_priority, name)) {
     if (R_SUCCEEDED(svcSetThreadPriority(handle, int(p->value)))) {
@@ -965,6 +1050,7 @@ int RexSwitchApplyNamedPriority(unsigned handle, const char* name) {
 }
 
 unsigned RexSwitchNamedPrioritiesApplied(void) { return g_named_applied.load(std::memory_order_relaxed); }
+
 
 }  // extern "C"
 

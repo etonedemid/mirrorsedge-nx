@@ -136,7 +136,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 # have function-local statics from other ports since. A port that checks its statics turns it on.
 option(SSASR_NO_THREADSAFE_STATICS_MORE "Ten more of the game thread's renderer files without thread-safe statics" OFF)
 if(SSASR_NO_THREADSAFE_STATICS_MORE)
-    set_source_files_properties(
+    # Port 411 (itc-nx d1948526): set_property, as the block above: set_source_files_properties takes no APPEND PROPERTY
+    # form, so turning the option on failed at configure.
+    set_property(SOURCE
         # ssasr-nx (2026-11-26, batch 4 #18, the user: "Do all 50 in current batch please"): the game thread's per-draw
         # files too (the delta chain, the setters and their hooks, the callbacks, the stack headers, the gamma note):
         # their function-local statics are a key's value (the same whichever thread sets it), a log count, or
@@ -175,6 +177,18 @@ target_link_libraries(renut PRIVATE banjo_renut_gpu)
 target_compile_definitions(renut PRIVATE BANJO_RENUT_RENDERER=1)
 # katamari-nx (2026-10-30): Renut's hooks at Beautiful Katamari's functions (tools/renut_hook_remap_katamari.py,
 # docs/katamari-notes.md) are registered in this build; OFF compiles them unregistered (banjo_renut_select.h).
+# Port 746: a diagnostic build whose keys renut_hooks_off / renut_hooks_only switch single hooks off.
+option(RENUT_HOOK_BISECT "Renut's hooks can be switched off one by one by key (a porting diagnostic)" OFF)
+if(RENUT_HOOK_BISECT)
+    target_compile_definitions(banjo_renut_gpu PRIVATE RENUT_HOOK_BISECT)
+    target_compile_definitions(renut PRIVATE RENUT_HOOK_BISECT)
+endif()
+# Port 745: the draws in a submit run (6 or 14; renut_engine/gpu/backend/render_thread.cpp).
+set(RENUT_SUBMIT_RUN_DRAWS 6 CACHE STRING "Staged draws in one submit run: 6 or 14")
+set_property(CACHE RENUT_SUBMIT_RUN_DRAWS PROPERTY STRINGS 6 14)
+if(NOT RENUT_SUBMIT_RUN_DRAWS STREQUAL "6")
+    target_compile_definitions(banjo_renut_gpu PRIVATE RENUT_SUBMIT_RUN_DRAWS=${RENUT_SUBMIT_RUN_DRAWS})
+endif()
 option(KATAMARI_RENUT_HOOKS "Register Renut's hooks at Beautiful Katamari's functions" ON)
 if(KATAMARI_RENUT_HOOKS)
     target_compile_definitions(banjo_renut_gpu PRIVATE KATAMARI_RENUT_HOOKS=1)

@@ -9,7 +9,10 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cctype>
 #include <rex/cvar.h>
+#include <rex/system/xcontent.h>  // port 735: XLanguage
+#include <rex/filesystem.h>  // pgr3-nx: GetExecutableFolder (xam_relaunch_titles)
 #include <rex/kernel/xboxkrnl/threading.h>  // port 143: XamSwapDisc's event
 #include <rex/kernel/xam/module.h>
 #include <rex/kernel/xam/private.h>
@@ -50,16 +53,51 @@ REXCVAR_DEFINE_BOOL(xam_relaunch_self, true, "Kernel",
                     "Switch: a title's XamLoaderLaunchTitle of its own executable loads the NRO again with the launch "
                     "data (relaunch.bin beside the NRO; the homebrew loader's next load) instead of ending");
 
+// pgr3-nx (2026-12-01): another executable on the title's own disc that this program carries (generated beside the
+// main one; Project Gotham Racing 3's arcade cabinet starts GAME:\gw.xex, Geometry Wars: Retro Evolved, which goes
+// back to GAME:\default.xex with launch data). A XamLoaderLaunchTitle of a name in this list, or of the main executable
+// from one of them, leaves the launch data in relaunch.bin and the executable's name in relaunch_title.txt beside the
+// program and starts the program again (the Switch: the homebrew loader's next load, as port 205; the PC: a new process
+// with the same command line); the app reads relaunch_title.txt at its start and runs that executable. A title that
+// lists nothing ends as before.
+REXCVAR_DEFINE_STRING(xam_relaunch_titles, "", "Kernel",
+                      "pgr3-nx: other executables of the title's disc this program carries, as file names separated by "
+                      "';' (\"gw.xex\"): XamLoaderLaunchTitle of one starts the program again with it (relaunch.bin, "
+                      "relaunch_title.txt beside the program). Empty: such a launch ends the title, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
-std::string RelaunchFile() {
+std::string RelaunchFolder() {
 #if defined(__SWITCH__)
   if (__system_argv && __system_argv[0]) {
     std::string path = __system_argv[0];
     const size_t slash = path.find_last_of('/');
-    if (slash != std::string::npos) return path.substr(0, slash + 1) + "relaunch.bin";
+    if (slash != std::string::npos) return path.substr(0, slash + 1);
   }
+  return "";
+#else
+  // pgr3-nx: beside the program on the PC too (the app reads relaunch_title.txt there; the working folder may differ).
+  return (rex::filesystem::GetExecutableFolder() / "").string();
 #endif
-  return "relaunch.bin";
+}
+std::string RelaunchFile() { return RelaunchFolder() + "relaunch.bin"; }
+std::string RelaunchTitleFile() { return RelaunchFolder() + "relaunch_title.txt"; }
+
+// pgr3-nx: the launch path's file name (lower case) when it names an executable of xam_relaunch_titles, or the main
+// executable while another one runs; empty otherwise.
+std::string RelaunchTitleName(const std::string& launch_path) {
+  std::string name = rex::string::utf8_find_name_from_guest_path(launch_path);
+  for (auto& c : name) c = char(std::tolower(unsigned(c)));
+  const std::string list = REXCVAR_GET(xam_relaunch_titles);
+  if (list.empty() || name.empty()) return "";
+  std::string entries = ";" + list + ";";
+  for (auto& c : entries) c = char(std::tolower(unsigned(c)));
+  if (entries.find(";" + name + ";") != std::string::npos) return name;
+  const auto* exe = REX_KERNEL_STATE()->GetExecutableModule().get();
+  std::string running = exe ? rex::string::utf8_find_name_from_guest_path(exe->path()) : "";
+  for (auto& c : running) c = char(std::tolower(unsigned(c)));
+  if (name == "default.xex" && running != "default.xex") return name;
+  return "";
 }
 }  // namespace
 
@@ -217,8 +255,38 @@ u32 XGetAVPack_entry() {
   return 6;
 }
 
+// Port 735 (ds2-nx 0.0.6, 8b23268, its issue 2): a game that picks its text language from the region too (Dark Souls
+// II: Japan 0x0101 always Japanese, Asia 0x01xx Korean and Chinese, Europe 0x02xx German, Italian, Polish, Russian)
+// stayed English in those languages with the region 0xFFFF. With xam_region_from_language the region follows
+// user_language: Japanese Japan, Korean and Chinese Asia, German, Italian, Polish and Russian Europe; English,
+// French, Spanish and Portuguese keep 0xFFFF, as before. Off by default: a console's region is its hardware's, and a
+// game may change more than its text by region (a PAL game's 50 Hz modes); a port whose game needs it turns it on.
+REXCVAR_DEFINE_BOOL(xam_region_from_language, false, "Kernel",
+                    "XGetGameRegion follows user_language (Japanese: Japan; Korean, Chinese: Asia; German, Italian, "
+                    "Polish, Russian: Europe; the rest 0xFFFF), for a game that picks its language by region "
+                    "(ds2-nx). false: 0xFFFF always, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 uint32_t xeXGetGameRegion() {
-  return 0xFFFFu;
+  static const bool by_language = REXCVAR_GET(xam_region_from_language);  // port 735
+  if (!by_language) {
+    return 0xFFFFu;
+  }
+  switch (static_cast<rex::system::XLanguage>(REXCVAR_GET(user_language))) {
+    case rex::system::XLanguage::kJapanese:
+      return 0x0101u;  // Japan
+    case rex::system::XLanguage::kKorean:
+    case rex::system::XLanguage::kTChinese:
+    case rex::system::XLanguage::kSChinese:
+      return 0x01FFu;  // Asia
+    case rex::system::XLanguage::kGerman:
+    case rex::system::XLanguage::kItalian:
+    case rex::system::XLanguage::kPolish:
+    case rex::system::XLanguage::kRussian:
+      return 0x02FEu;  // Europe
+    default:
+      return 0xFFFFu;
+  }
 }
 
 u32 XGetGameRegion_entry() {
@@ -322,7 +390,10 @@ void XamLoaderLaunchTitle_entry(mapped_string raw_name_ptr, u32 flags) {
 
   // Translate the launch path to a full path.
   if (raw_name_ptr) {
-    auto path = raw_name_ptr.value();
+    // pgr3-nx (2026-12-01): a std::string, not the string_view value() gives: the join below returns a temporary
+    // std::string, and a string_view assigned from it pointed into freed memory when launch_path was copied from it
+    // (a title launched by bare name; clang: -Wdangling-assignment-gsl).
+    std::string path(raw_name_ptr.value());
     if (path.empty()) {
       loader_data.launch_path = "game:\\default.xex";
     } else {
@@ -340,16 +411,51 @@ void XamLoaderLaunchTitle_entry(mapped_string raw_name_ptr, u32 flags) {
   REXKRNL_INFO("[loader] XamLoaderLaunchTitle '{}' flags {:08X}, {} bytes of launch data", loader_data.launch_path,
                uint32_t(flags), loader_data.launch_data_present ? loader_data.launch_data.size() : 0);
 
+  // pgr3-nx (xam_relaunch_titles): another executable this program carries, or the main one again from it.
+  const std::string relaunch_title = raw_name_ptr ? RelaunchTitleName(loader_data.launch_path) : "";
+  if (!relaunch_title.empty()) {
+    if (FILE* f = std::fopen(RelaunchTitleFile().c_str(), "wb")) {
+      std::fwrite(relaunch_title.data(), 1, relaunch_title.size(), f);
+      std::fclose(f);
+    }
+    REXKRNL_INFO("[loader] '{}' is carried by this program: starting it again with it (relaunch_title.txt)",
+                 relaunch_title);
+  }
+#if defined(_WIN32)
+  if (!relaunch_title.empty()) {
+    if (FILE* f = std::fopen(RelaunchFile().c_str(), "wb")) {
+      if (loader_data.launch_data_present && !loader_data.launch_data.empty()) {
+        std::fwrite(loader_data.launch_data.data(), 1, loader_data.launch_data.size(), f);
+      }
+      std::fclose(f);
+    }
+    // The same program and command line, then this process ends at once (guest threads still run).
+    wchar_t exe_path[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = GetCommandLineW();
+    if (CreateProcessW(exe_path, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+    }
+    rex::FlushLogging();
+    TerminateProcess(GetCurrentProcess(), 0);
+  }
+#endif
+
 #if defined(__SWITCH__)
   // Port 205: the title's own executable again (not another XEX, not the dashboard): leave the launch data beside the
   // NRO, ask the homebrew loader to load the NRO again, and exit now (guest threads still run, so no static
   // destructors). Every other guest thread is paused first: the loader unmaps this NRO, and a thread still running its
-  // code crashed (sims3-nx's Instruction Abort).
+  // code crashed (sims3-nx's Instruction Abort). pgr3-nx: also for an executable of xam_relaunch_titles.
   const auto* exe = REX_KERNEL_STATE()->GetExecutableModule().get();
   const bool own = raw_name_ptr && exe &&
                    rex::string::utf8_find_name_from_guest_path(loader_data.launch_path) ==
                        rex::string::utf8_find_name_from_guest_path(exe->path());
-  if (own && REXCVAR_GET(xam_relaunch_self) && __system_argv && __system_argv[0] && __system_argv[0][0]) {
+  if (((own && REXCVAR_GET(xam_relaunch_self)) || !relaunch_title.empty()) && __system_argv && __system_argv[0] &&
+      __system_argv[0][0]) {
     if (FILE* f = std::fopen(RelaunchFile().c_str(), "wb")) {
       if (loader_data.launch_data_present && !loader_data.launch_data.empty()) {
         std::fwrite(loader_data.launch_data.data(), 1, loader_data.launch_data.size(), f);

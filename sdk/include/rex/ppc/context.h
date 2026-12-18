@@ -312,6 +312,14 @@ struct FPSCRRegister {
   }
 
   REX_SMALL_HELPER void enableFlushMode() noexcept {
+#if defined(REX_FPCR_ONE_MODE) && defined(REX_FPCR_SET_AT_START)
+    // renut-ultimate (2026-12-13, game-code idea 168; docs/game-code-ideas.md): with one mode, every thread that runs
+    // guest code sets it before its first guest instruction (InitHost in XThread::Execute and XHostThread::Execute) and no
+    // guest write of the FPSCR clears it (storeFromGuest changes the rounding bits only), so there is nothing to test.
+    // The test (ctx's word loaded, a constant, the compare and its branch) stood in front of every stretch of vector
+    // code: 0.9 G times in 24 minutes of the release build.
+    return;
+#endif
     if ((csr & FlushMask) != FlushMask) [[unlikely]] {
       REX_FPU_CENSUS_REGION_END();
       REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);
@@ -590,7 +598,10 @@ struct alignas(0x40) PPCContext {
   // (on the Switch each access is a call to __aarch64_read_tp) and no counter shared by all threads (a cache line
   // bouncing between cores on every hooked call). Not guest state: never saved, restored or compared; a context
   // copied and copied back only repeats a few counts. Zero in a new thread's context (value-initialised).
-  static constexpr size_t kHostCounters = 64;
+  static constexpr size_t kHostCounters = 80;
+  // renut-ultimate (2026-12-14, game-code batch 4, idea 256; rex/kernel/guest_block_hook.h): the wait gate's number at
+  // this thread's last full wait, and its reader stripe in the handle table.
+  static constexpr size_t kWaitGateSlot = 64, kHandleStripeSlot = 65;
   uint32_t host_counters[kHostCounters];
 
   //--- Non-volatile register save/restore --------

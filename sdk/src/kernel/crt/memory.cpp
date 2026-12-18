@@ -8,6 +8,7 @@
  * @license     BSD 3-Clause License
  */
 #include <atomic>
+#include <rex/latched_switch.h>  // port 459
 #include <cstdint>
 #include <cstring>
 
@@ -112,7 +113,8 @@ static void* native_memchr(const void* ptr, int val, size_t n) {
 
 static void* native_XMemCpy(void* dst, const void* src, size_t n) {
   if (CardsAfterWrite()) {  // dmc_crt_cards_after_write
-    static const bool as_memmove_after = REXCVAR_GET(crt_xmemcpy_as_memmove);
+    static std::atomic<int8_t> as_memmove_after_latch{0};  // port 459: latched without a guard
+    const bool as_memmove_after = ::rex::LatchedFlag(as_memmove_after_latch, [&] { return bool(REXCVAR_GET(crt_xmemcpy_as_memmove)); });
     void* r = as_memmove_after ? std::memmove(dst, src, n) : std::memcpy(dst, src, n);
     MarkStoreCardsAfterWrite(dst, n);
     return r;
@@ -120,7 +122,8 @@ static void* native_XMemCpy(void* dst, const void* src, size_t n) {
   MarkStoreCardsHost(dst, n);
   // Port 146 (crt_xmemcpy_as_memmove): a game's own block copy hooked here may be called with overlapping ranges
   // that its forward copy handled.
-  static const bool as_memmove = REXCVAR_GET(crt_xmemcpy_as_memmove);
+  static std::atomic<int8_t> as_memmove_latch{0};  // port 459: latched without a guard
+  const bool as_memmove = ::rex::LatchedFlag(as_memmove_latch, [&] { return bool(REXCVAR_GET(crt_xmemcpy_as_memmove)); });
   if (as_memmove)
     return std::memmove(dst, src, n);
   return std::memcpy(dst, src, n);

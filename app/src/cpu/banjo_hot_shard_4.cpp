@@ -19,9 +19,20 @@ template <>
   if (::me::occlusion::g_mode.load(std::memory_order_relaxed) == 0) return false;
   const uint32_t batcher = ctx.r3.u32, bounds = ctx.r4.u32;
   if (bounds < 0x10000u || bounds > 0xFFFFFF00u) return false;
-  const uint64_t key = ::me::occlusion::Exempt(base + bounds) ? 0 : ::me::occlusion::BoundsKey(base + bounds);
+  uint64_t key = 0;
+  float motion[3] = {0, 0, 0};
+  if (!::me::occlusion::Exempt(base + bounds)) {
+    key = ::me::occlusion::InfoKey(base, ctx.r23.u32, base + bounds);
+    if (key)
+      ::me::occlusion::Motion(ctx.r23.u32, base + bounds,
+                              uint32_t(g_banjo_game_frames.load(std::memory_order_relaxed)), motion);
+    else
+      key = ::me::occlusion::BoundsKey(base + bounds);
+  }
   float saved[3];
-  const bool widened = ::me::occlusion::Widen(base, bounds, saved);  // the batcher copies the grown box
+  bool keep = false;  // the margin barely fits before the near plane: never hidden (key 0)
+  const bool widened = ::me::occlusion::Widen(base, bounds, saved, &keep, motion);  // the batcher copies the grown box
+  if (keep) key = 0;
   n_827AD248::Native(ctx, base);
   if (widened) ::me::occlusion::Restore(base, bounds, saved);
   (void)batcher;

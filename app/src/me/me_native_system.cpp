@@ -190,6 +190,10 @@ REXCVAR_DEFINE_INT32(banjo_diag_ring_slow_us, 0, "Nuts&Bolts/Graphics",
                      "Diagnostic: the ring thread spins this many microseconds before every draw, so a PC run has the "
                      "console's balance (the ring behind, the game a frame ahead and waiting). 0 = off")
     .range(0, 1000);
+REXCVAR_DEFINE_INT32(banjo_trace_hold_ms, 0, "Nuts&Bolts/Graphics",
+                     "Diagnostic: the ring stands still this long after presenting the frame whose skinned draws "
+                     "banjo_trace_dump_skinned dumped, so a screenshot shows exactly that frame");
+extern "C" bool g_banjo_trace_dumped;  // masseffect_native_draws.cpp: a skinned draw was dumped since the last Present
 REXCVAR_DEFINE_BOOL(banjo_trace_frame_all, false, "Nuts&Bolts/Graphics",
                     "banjo_trace_frame_s lists every draw of the traced frame (with its depth control, colour mask and "
                     "what the overwrite proof made of it), not only the ones into 1280-wide targets or sampling a "
@@ -469,6 +473,12 @@ REXCVAR_DEFINE_INT32(mirrorsedge_occlusion_margin_depth_pct, 15, "Mirror's Edge"
                      "mirrorsedge_occlusion_real: percent of each query box's distance from the camera added to its "
                      "extent on every axis (0 = none)")
     .range(0, 100)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(mirrorsedge_occlusion_exact_units, 64, "Mirror's Edge",
+                     "mirrorsedge_occlusion_real: query boxes whose largest half-extent is at most this many units "
+                     "(lights, glows, flare sources) get no margin, so a small object in front hides them (0 = all "
+                     "get the margin)")
+    .range(0, 2000)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(mirrorsedge_occlusion_big_units, 1000, "Mirror's Edge",
                      "mirrorsedge_occlusion_real: primitives with a half-extent of at least this many units (buildings, "
@@ -1422,6 +1432,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     ::me::occlusion::g_margin_units = float(REXCVAR_GET(mirrorsedge_occlusion_margin_units));
     ::me::occlusion::g_margin_depth = float(REXCVAR_GET(mirrorsedge_occlusion_margin_depth_pct)) / 100.0f;
     ::me::occlusion::g_big_units = float(REXCVAR_GET(mirrorsedge_occlusion_big_units));
+    ::me::occlusion::g_exact_units = float(REXCVAR_GET(mirrorsedge_occlusion_exact_units));
     ::me::occlusion::g_small_units = float(REXCVAR_GET(mirrorsedge_occlusion_small_units));
     g_no_pairing_check = g_no_pairing && REXCVAR_GET(banjo_cpu_verify);
     direct::g_verify_all = REXCVAR_GET(banjo_cpu_verify) || REXCVAR_GET(banjo_diag_records_check_all);
@@ -2191,6 +2202,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
           std::memcpy(&item, p, sizeof(item));
           counter_.fetch_add(1, std::memory_order_relaxed);
           Present(item.texture, item.width, item.height, false);
+          TraceHold();
           break;
         }
         case kSplitCopy: {
@@ -2641,6 +2653,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
           tiles_.wide = tiles_.skip = false;
           TraceSwap();
           Present();
+          TraceHold();
           DirectStateAb();
         });
         // The records the decoder is done with (step 7: on the decoder, after the executor's Swap: with the ring split
@@ -4685,6 +4698,15 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     }
   }
 
+  // banjo_trace_hold_ms: after the Present of the frame that dumped its skinned draws.
+  void TraceHold() {
+    if (!g_banjo_trace_dumped) [[likely]] return;
+    g_banjo_trace_dumped = false;
+    const int32_t ms = REXCVAR_GET(banjo_trace_hold_ms);
+    REXLOG_INFO("[trace] the frame with the skin dumps has been presented; holding {} ms", ms);
+    if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+  }
+
   void TraceCopy() {
     namespace g = rex::graphics;
     const uint32_t surface = Register(g::XE_GPU_REG_RB_SURFACE_INFO), color = Register(g::XE_GPU_REG_RB_COLOR_INFO);
@@ -4749,8 +4771,29 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
     const uint32_t tl = Register(g::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_TL), br = Register(g::XE_GPU_REG_PA_SC_WINDOW_SCISSOR_BR);
     static const bool all = REXCVAR_GET(banjo_trace_frame_all);
     if (all) {
+      // mirrorsedge-nx (2026-12-03, the see-through characters): the vertex shader's float constants (the bone
+      // matrices of a skinned draw among them): how many registers the SPIR-V reads, how many of their words are
+      // not finite, the first such register and the largest finite magnitude.
+      std::string constants;
+      if (draw_vs_) {
+        const uint32_t n = std::min<uint32_t>(draw_vs_->constants_bytes / 16, 256);
+        uint32_t bad = 0, first = 0;
+        float largest = 0.0f;
+        for (uint32_t i = 0; i < n * 4; ++i) {
+          const uint32_t word = registers_[0x4000 + i];
+          if ((word & 0x7F800000u) == 0x7F800000u) {
+            if (!bad) first = i / 4;
+            ++bad;
+          } else {
+            float value;
+            std::memcpy(&value, &word, 4);
+            largest = std::max(largest, value < 0.0f ? -value : value);
+          }
+        }
+        constants = fmt::format(" | vsc {} nonfinite {} first c{} max {:.4g}", n, bad, first, largest);
+      }
       REXLOG_INFO("[trace] #{} DRAW {} VS n{} PS n{} prim {} count {} src {} scissor {},{}-{},{} offset {:08X} dc {:08X} "
-                  "mask {:08X} blend0 {:08X} colorctl {:08X} clip {:08X} bin {:08X}/{:08X} | {}{}", draws_,
+                  "mask {:08X} blend0 {:08X} colorctl {:08X} clip {:08X} bin {:08X}/{:08X} | {}{}{}", draws_,
                   trace_result_ == 1 ? "ok" : trace_result_ == 0 ? fmt::format("REJ{}", g_banjo_last_reject_cause)
                                                                   : std::string("SKIP"),
                   draw_vs_ ? int64_t(draw_vs_->number) : -1, draw_ps_ ? int64_t(draw_ps_->number) : -1,
@@ -4760,7 +4803,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
                   Register(g::XE_GPU_REG_RB_DEPTHCONTROL), Register(g::XE_GPU_REG_RB_COLOR_MASK),
                   Register(g::XE_GPU_REG_RB_BLENDCONTROL0), Register(g::XE_GPU_REG_RB_COLORCONTROL),
                   Register(g::XE_GPU_REG_PA_CL_CLIP_CNTL), uint32_t(bin_select_), uint32_t(bin_mask_),
-                  trace_proof_text_, textures);
+                  trace_proof_text_, textures, constants);
       return;
     }
     // Every draw into the final 1280-wide targets is listed; others only when they sample a resolve destination.
@@ -4933,6 +4976,13 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
         if (trace_proof) [[unlikely]]
           trace_proof_text_ = request.edram_used_height_estimate
               ? "extent proven" : fmt::format("extent not proven: {}", diagnostic.Reason());
+        if (trace_proof && diagnostic.raw_words) [[unlikely]] {
+          trace_proof_text_ += fmt::format(" pos {},{} {},{} {},{} raw", diagnostic.position[0][0],
+                                           diagnostic.position[0][1], diagnostic.position[1][0],
+                                           diagnostic.position[1][1], diagnostic.position[2][0],
+                                           diagnostic.position[2][1]);
+          for (uint32_t w = 0; w < diagnostic.raw_words; ++w) trace_proof_text_ += fmt::format(" {:g}", diagnostic.raw[w]);
+        }
         if (request.edram_used_height_estimate && request.ps) {
           StencilClearOwnershipInput proof;
           proof.depth_control = Register(rex::graphics::XE_GPU_REG_RB_DEPTHCONTROL);
@@ -5746,7 +5796,7 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
                   "Issue(END)s ({} without a record, {} tiled), results matched {} / not {} (record never ended {}, past the "
                   "history {}, record out of step {}; {} records lost step); issues applied {} ({} with 0 samples), "
                   "{} incomplete; lag -4..11: {}; issue to result 0..15 frames: {}; GetData answered {}, {} of them 0; "
-                  "ends without their sentinel {}; never culled: {} big, {} small",
+                  "ends without their sentinel {}; never culled: {} big, {} small; tested without margin (exact_units) {}, kept for the near plane {}; keyed by primitive {} / by bounds {}, moving {}; hidden -> visible {}",
                   oc::g_mode.load(std::memory_order_relaxed), g(oc::g_pairs), g(oc::g_pairs_no_draw),
                   g(oc::g_pairs_split), g(oc::g_no_room), g(oc::g_pushed), g(oc::g_dropped), g(oc::g_issues),
                   g(oc::g_no_record), g(oc::g_tiled), g(oc::g_matched), g(oc::g_unmatched), g(oc::g_unmatched_record),
@@ -5760,7 +5810,8 @@ class NativeGraphicsSystem final : public rex::system::IGraphicsSystem {
                     for (auto& l : oc::g_delay) s += std::to_string(g(l)) + " ";
                     return s;
                   }(), g(oc::g_answered), g(oc::g_answered_zero), g(oc::g_end_unmarked),
-                  g(oc::g_exempt_big), g(oc::g_exempt_small));
+                  g(oc::g_exempt_big), g(oc::g_exempt_small), g(oc::g_exact), g(oc::g_near_kept),
+                  g(oc::g_keyed_info), g(oc::g_keyed_bounds), g(oc::g_moving), g(oc::g_reveals));
     }
     REXLOG_INFO("[native] indirect buffers run (cumulative): {}, of them a range already run in the same frame (tile "
                 "passes) {} ({} words)", indirect_runs_, indirect_repeats_, indirect_repeat_words_);

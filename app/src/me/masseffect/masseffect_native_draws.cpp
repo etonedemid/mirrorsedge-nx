@@ -69,6 +69,12 @@
 
 REXCVAR_DEFINE_STRING(banjo_native_skip_vs, "", "Nuts&Bolts/Graphics",
                       "Diagnostic: comma-separated library numbers of vertex shaders whose draws are skipped");
+REXCVAR_DEFINE_STRING(banjo_trace_dump_skinned, "", "Nuts&Bolts/Graphics",
+                      "Diagnostic: a folder; in the traced frame (banjo_trace_frame_s) every depth-writing draw with "
+                      "a BLENDINDICES attribute leaves its registers, indices and vertex windows there");
+extern "C" bool g_banjo_trace_edram;  // masseffect_native_targets.cpp: true during the traced frame
+extern "C" bool g_banjo_trace_dumped;
+bool g_banjo_trace_dumped = false;  // a skinned draw was dumped since the last Present (banjo_trace_hold_ms)
 REXCVAR_DEFINE_BOOL(banjo_native_alpha_to_mask_test, true, "Nuts&Bolts/Graphics",
                     "Native renderer: draw alpha-to-coverage (RB_COLORCONTROL alpha to mask) as an alpha test at 0.5");
 REXCVAR_DEFINE_BOOL(banjo_native_memexport, true, "Nuts&Bolts/Graphics",
@@ -506,6 +512,7 @@ REXCVAR_DEFINE_BOOL(banjo_ring_constants_dedupe, true, "Banjo",
                     "Native renderer (CPU enhancement): shader constants whose bytes equal the block uploaded last "
                     "reuse it (no upload, no new constant-buffer offset, fewer set-4 rebinds). Same bytes")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DECLARE(bool, banjo_native_vs_exact);       // masseffect_native_shaders.cpp
 REXCVAR_DECLARE(bool, banjo_cpu_verify);
 REXCVAR_DECLARE(int32_t, banjo_ab_target);           // me_native_system.cpp
 REXCVAR_DECLARE(int32_t, banjo_direct_state_ab_s);   // me_native_system.cpp (> 0: the in-run A/B runs)
@@ -1182,6 +1189,47 @@ REXCVAR_DEFINE_INT32(masseffect_native_filter_aniso, 0, "Mass Effect",
 REXCVAR_DEFINE_BOOL(masseffect_native_skip_prepass, true, "Mass Effect",
                     "Skip the scene depth prepass (EDRAM mode 5 draws at the screen width, not clears): its depth, "
                     "rendered in the 2x view, disagrees with the material pass and caused black shards (B1)");
+// mirrorsedge-nx (2026-12-17, the owner on build 202: "half of faith and npcs is still transparent (triangles), left
+// half majorly"): the see-through characters came with the depth prepass (run 141, 2026-11-29; first report the next
+// day). A skinned mesh's prepass and material pass are different vertex shaders, and their positions differ in the
+// last bits (banjo_native_vs_exact's NoContraction did not make them agree, build 201), so patches of the material
+// pass fail the depth test against the prepass's depth and the background shows through. Skinned meshes (a vertex
+// shader that reads its constants relatively: the bone matrices) are left out of the prepass; their material pass
+// writes its own depth. The rest of the scene keeps the prepass and what it saves (run 140: 1.4-3 ms of scene).
+// mirrorsedge-nx (2026-12-17, build 204): the skinned skip did not mend Faith's feet on the console (look-down shots,
+// console-logs/see_through: the cuffs and shoe tops stay torn with it), while the whole prepass skipped does
+// (noprepass/) at 1.4 fps (28.6 against 30.0 in the same corridor view). So the prepass stays and its depth goes a
+// little farther than the material pass's own: a constant and a slope bias on the prepass draws, away from the camera
+// for the draw's own depth function (GEQUAL / GREATER here: reversed depth). The material pass writes its depth, so
+// what the margin lets through is still sorted by it; the prepass keeps rejecting all but the hidden pixels within
+// the margin.
+REXCVAR_DEFINE_DOUBLE(masseffect_native_prepass_bias_constant, 2048.0, "Mass Effect",
+                      "Depth prepass drawn: its depth is pushed this many depth units away from the camera (the "
+                      "constant depth bias), so the material pass's depth test tolerates a mesh whose positions "
+                      "differ a little between the two passes (see-through feet and hands). 0 = off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_DOUBLE(masseffect_native_prepass_bias_slope, 2.0, "Mass Effect",
+                      "Depth prepass drawn: the slope-scaled part of that bias (x the triangle's depth slope per "
+                      "pixel). 0 = off")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// mirrorsedge-nx (build 216, owner: "half of faith and npcs is still transparent (triangles)", "a graffiti on the wall
+// may flicker, box can turn black"): the 2048/2 margin above reached only mode-5 draws, and Faith's legs, shoes and
+// hands never go through one: their depth comes from a depth-only vertex shader (n1913) drawn into the base pass's
+// colour+depth target with every colour write off, and their colour from other shaders (n1122 / n8197) tested GEQUAL
+// against it (trace215b, Stormdrain looking down). The lighting passes and decals test the depth without writing
+// it, with yet other shaders: where they come out a bit farther the light is missing (black triangles) or the decal
+// flickers. Bits of masseffect_native_pass_bias_sets, on scene targets (screen-wide pitch, not rectangles):
+//   1  mode-5 draws (the prepass above) pushed away from the camera
+//   2  depth-writing draws with every colour write off (mode 4) pushed away the same
+//   4  depth-tested draws that do not write depth (lights, decals, translucency) pulled toward the camera the same
+REXCVAR_DEFINE_INT32(masseffect_native_pass_bias_sets, 7, "Mass Effect",
+                     "Which draws get masseffect_native_prepass_bias_*: 1 depth-only targets (away), 2 depth-only "
+                     "draws in colour targets (away), 4 depth-tested draws without depth writes (toward the camera)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(masseffect_native_prepass_skip_skinned, false, "Mass Effect",
+                    "With the depth prepass drawn: skinned meshes (vertex shader reading its constants relatively) "
+                    "left out of it, so their material pass is not tested against a depth that differs in the last "
+                    "bits (see-through characters)");
 
 /*
  * Splitting the frame into two submissions.
@@ -3377,8 +3425,10 @@ class DrawsVulkanImpl final : public DrawsVulkan {
     static const uint32_t screen_width = uint32_t(rex::cvar::HasNonDefaultValue("video_mode_width") ?
         std::max<int32_t>(1, std::atoi(rex::cvar::GetFlagByName("video_mode_width").c_str())) : 1280);
     // (A smaller guest video mode keeps the 1280 surface pitch and narrows only the viewport.)
-    if (edram_mode == 5 && (pitch == 1280 || pitch == screen_width) && type != 8 &&
-        REXCVAR_GET(masseffect_native_skip_prepass)) {
+    const bool prepass_draw = edram_mode == 5 && (pitch == 1280 || pitch == screen_width) && type != 8;
+    if (prepass_draw &&
+        (REXCVAR_GET(masseffect_native_skip_prepass) ||
+         (p.vs->relative_constants && REXCVAR_GET(masseffect_native_prepass_skip_skinned)))) {
       return true;
     }
     const uint32_t register_mask =
@@ -3610,6 +3660,30 @@ class DrawsVulkanImpl final : public DrawsVulkan {
     // masseffect_native_shadows_pending_bias, only in the shadow map and only if the game does not set its own.
     if (target_shadows && type >= 4 && bias[0] == 0.0f && bias[1] == 0.0f && shadows_pending_bias_ != 0) {
       bias[1] = float(shadows_pending_bias_) * 0.1f;
+    }
+    // masseffect_native_prepass_bias_*: away from the camera for the draw's depth function (RB_DEPTHCONTROL zfunc:
+    // GREATER 4 / GEQUAL 6 = reversed depth, farther is lower).
+    // masseffect_native_pass_bias_sets: also depth-only draws in colour targets (away) and depth-tested draws without
+    // depth writes (toward); zfunc LESS 1 / LEQUAL 3 / GREATER 4 / GEQUAL 6, others left alone.
+    static const uint32_t pass_bias_sets = uint32_t(REXCVAR_GET(masseffect_native_pass_bias_sets));
+    const uint32_t depthcontrol = r[gr::XE_GPU_REG_RB_DEPTHCONTROL];
+    const uint32_t zfunc = (depthcontrol >> 4) & 0x7;
+    const bool z_test = (depthcontrol & 2) != 0, z_write = (depthcontrol & 4) != 0;
+    const bool scene_pass = !target_shadows && type != 8 && (pitch == 1280 || pitch == screen_width) && z_test &&
+                            (zfunc == 1 || zfunc == 3 || zfunc == 4 || zfunc == 6);
+    float pass_bias = 0.0f;  // +1 away from the camera, -1 toward it
+    if (scene_pass) {
+      if (prepass_draw) pass_bias = (pass_bias_sets & 1) ? 1.0f : 0.0f;
+      else if (z_write && edram_mode == uint32_t(xenos::EdramMode::kColorDepth) && register_mask == 0)
+        pass_bias = (pass_bias_sets & 2) ? 1.0f : 0.0f;
+      else if (!z_write) pass_bias = (pass_bias_sets & 4) ? -1.0f : 0.0f;
+    }
+    if (pass_bias != 0.0f) {
+      static const float prepass_bias[2] = {float(REXCVAR_GET(masseffect_native_prepass_bias_constant)),
+                                            float(REXCVAR_GET(masseffect_native_prepass_bias_slope))};
+      const float away = (zfunc == 4 || zfunc == 6) ? -pass_bias : pass_bias;
+      bias[0] += away * prepass_bias[0];
+      bias[1] += away * prepass_bias[1];
     }
     const bool with_bias = bias[0] != 0.0f || bias[1] != 0.0f;
     if (with_bias && warnings_bias_ < 8 &&
@@ -3963,6 +4037,50 @@ class DrawsVulkanImpl final : public DrawsVulkan {
                      static_cast<xenos::Endian>(d1 & 0x3), uint32_t(required),
                      address + begin, address};
       bytes_vertices += (required + 3) & ~VkDeviceSize(3);
+    }
+    // mirrorsedge-nx (2026-12-03, the see-through characters): banjo_trace_dump_skinned = "<folder>": in the traced
+    // frame every depth-writing draw with a BLENDINDICES attribute (location 9) leaves its inputs in
+    // <folder>/skin_NNN.bin: a text header up to "END", then the vertex shader's 256 float registers (host words),
+    // the index words as they are in guest memory and each binding's vertex window as it is in guest memory. For
+    // skinning the mesh again offline (console-logs/win/skin_read.py).
+    if (::g_banjo_trace_edram) [[unlikely]] {
+      static const std::string folder = REXCVAR_GET(banjo_trace_dump_skinned);
+      static uint32_t dumps = 0;
+      bool skinned = false;
+      for (const AttributeVertices& a : entry->attributes) skinned |= a.location == 9;
+      if (!folder.empty() && skinned && (control_depth & 0x4) && dumps < 64) {
+        std::error_code ignored;
+        std::filesystem::create_directories(folder, ignored);
+        const std::string path = fmt::format("{}/skin_{:03}.bin", folder, dumps++);
+        const bool dma = src_data == uint32_t(xenos::SourceSelect::kDMA);
+        const uint32_t index_bytes = dma ? count * (indices32 ? 4u : 2u) : 0u;
+        const uint32_t index_base = r[gr::XE_GPU_REG_VGT_DMA_BASE] & (indices32 ? ~3u : ~1u) & 0x1FFFFFFFu;
+        std::string head = fmt::format(
+            "vs {} ps {} type {} count {} displacement {} vmin {} vmax {} dc {:08X} colormask {:08X} index_bytes {} "
+            "index_base {:08X} index_order {} bindings {} attributes {}\n",
+            p.vs->number, ps ? int(ps->number) : -1, type, count, displacement, vmin, vmax, control_depth,
+            r[gr::XE_GPU_REG_RB_COLOR_MASK], index_bytes, index_base, r[gr::XE_GPU_REG_VGT_DMA_SIZE] >> 30,
+            entry->bindings.size(), entry->attributes.size());
+        for (size_t b = 0; b < entry->bindings.size(); ++b)
+          head += fmt::format("binding {} slot {} stride {} address {:08X} base {:08X} bytes {} order {}\n", b,
+                              entry->bindings[b].slot, entry->bindings[b].stride, uint32_t(sources[b].address),
+                              uint32_t(sources[b].base), sources[b].bytes, uint32_t(sources[b].order));
+        for (const AttributeVertices& a : entry->attributes)
+          head += fmt::format("attribute {} binding {} format {} offset {}\n", a.location, a.binding,
+                              uint32_t(a.format), a.offset);
+        head += "END\n";
+        if (std::FILE* f = std::fopen(path.c_str(), "wb")) {
+          std::fwrite(head.data(), 1, head.size(), f);
+          std::fwrite(r + kRegConstantsVs, 4, 1024, f);
+          if (index_bytes) std::fwrite(memory_->TranslatePhysical(index_base), 1, index_bytes, f);
+          for (size_t b = 0; b < entry->bindings.size(); ++b) std::fwrite(sources[b].data, 1, sources[b].bytes, f);
+          std::fclose(f);
+          g_banjo_trace_dumped = true;
+          REXLOG_INFO("[trace] skin dump {}: {}", path, head.substr(0, head.find('\n')));
+        } else {
+          REXLOG_INFO("[trace] skin dump {} could not be opened", path);
+        }
+      }
     }
 
     VerticesEntry rectangle_entry;
@@ -9615,7 +9733,9 @@ class DrawsVulkanImpl final : public DrawsVulkan {
     std::memcpy(identity, &size, sizeof(size));
     file.seekg(0);
     if (!file.read(reinterpret_cast<char*>(identity + 8), 24)) return 0;
-    std::memcpy(identity + 32, &kPipelineCacheEpoch, sizeof(kPipelineCacheEpoch));
+    // banjo_native_vs_exact changes every vertex shader the driver gets: its pipelines are another set.
+    const uint32_t epoch = kPipelineCacheEpoch | (REXCVAR_GET(banjo_native_vs_exact) ? 0x10000u : 0u);
+    std::memcpy(identity + 32, &epoch, sizeof(epoch));
     const uint64_t tag = XXH3_64bits(identity, sizeof(identity));
     return tag ? tag : 1;
   }

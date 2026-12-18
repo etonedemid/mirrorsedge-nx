@@ -137,6 +137,14 @@ struct RecompilerConfig {
   // also CORRECTS the AArch64 build: simde's portable conversion rounds with C round() (halves away from zero),
   // the Xbox 360 and the x86 build round in the current mode (halves to even).
   bool fctiInline = false;
+  // Port 467 (2026-12-01; upstream ReXGlue SDK v0.12, BSD-3-Clause, its c9f19382fd and 02a002f819): two exact fixes, on.
+  //   fctid_2p63_exact    fctid / fctidz without fcti_inline: exactly 2^63 gives INT64_MAX, as on the 360 (the test
+  //                       was `> double(LLONG_MAX)`, which is 2^63 itself, so x86's conversion gave INT64_MIN there).
+  //                       fcti_inline's helpers did already.
+  //   shift_carry_exact   srad / sraw: a shift of 64 (32) or more takes every bit out, and XER[CA] is the sign; the
+  //                       clamp to 63 (31) gave CA 0 for INT64_MIN (INT32_MIN), whose only set bit stayed in.
+  bool fctid2p63Exact = true;
+  bool shiftCarryExact = true;
   // sa2-nx (second CPU round): a float copied through a register (lfs / lfsx, then stfs / stfsx of the same
   // register: structure and matrix copies) needs no flush mode. The load keeps its bits in a local of that register
   // (fb0..fb31) and gives the register its value through rex::ppc::SingleToDoublePure (integer arithmetic for a

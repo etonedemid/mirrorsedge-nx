@@ -20,6 +20,7 @@
 
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/dlc_index_rule.h>  // port 542
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/stfs_container_device.h>
 #include <rex/logging.h>
@@ -96,7 +97,21 @@ REXCVAR_DEFINE_BOOL(blur_content_backup_per_profile, true, "Kernel",
                     "folder, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 542 (wwe2k14-nx v1.0.1, its 0906b13f; hardened).
+REXCVAR_DEFINE_BOOL(vfs_index_dlc, true, "Kernel",
+                    "A DLC package mounted from a folder gets an on-disk tree index of its own "
+                    "(<cache folder>/vfs_index_dlc_<name>.bin, validated by a listing at every mount) instead of a "
+                    "stat scan of every file at every open (45-53 files, 115-172 ms on the SD, and a movie's sound "
+                    "dropped meanwhile), and its open and close are not followed by a listing of its files in the "
+                    "log. The tree is the same as a scan's; no cache folder, an unwritable one or a stale index "
+                    "falls back to the scan. false = a scan at every open, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace {
+bool DlcIndexOn() {
+  static const bool on = REXCVAR_GET(vfs_index_dlc);
+  return on;
+}
 bool BackupSavesOnlyOn() {
   static const bool on = REXCVAR_GET(blur_content_backup_saves_only);
   return on;
@@ -193,7 +208,7 @@ std::string ThatHasInside(const std::filesystem::path& folder) {
   std::string text;
   uint64_t total = 0;
   uint32_t how_many = 0;
-  for (const auto& f : rex::filesystem::ListFiles(folder)) {
+  for (const auto& f : rex::filesystem::ListFilesQuick(folder)) {  // port 548: names and sizes
     if (f.type != rex::filesystem::FileInfo::Type::kFile) {
       continue;
     }
@@ -394,6 +409,23 @@ ContentPackage::ContentPackage(KernelState* kernel_state, const std::string_view
   }
   auto device = std::make_unique<rex::filesystem::HostPathDevice>(device_path_, package_path, false,
                                                                   /*allow_share_delete=*/true);
+  // Port 542 (wwe2k14-nx v1.0.1, its 0906b13f; hardened): WWE 2K14 opens its four DLC packages ~10 s into the title
+  // movie and again after the title screen; each open was a full stat scan of the package (45-53 entries, 115-172 ms
+  // on the SD) and the movie's sound dropped out meanwhile. DLC does not change, so its tree comes from an index in
+  // the cache folder beside the game folder's (found by walking up from the package: the nearest existing "cache"),
+  // validated by a listing at every mount (host_path_index.cpp). No cache folder: the scan, as before.
+  if (rex::filesystem::DlcPackageUsesIndex(DlcIndexOn(), data.content_type == XContentType::kMarketplaceContent,
+                                           false)) {
+    auto folder = package_path;
+    for (int up = 0; up < 6 && folder.has_parent_path() && folder.parent_path() != folder; ++up) {
+      folder = folder.parent_path();
+      std::error_code ec;
+      if (std::filesystem::is_directory(folder / "cache", ec)) {
+        device->UseIndexAt(folder / "cache" / rex::to_path(rex::filesystem::DlcIndexFileName(data.file_name())));
+        break;
+      }
+    }
+  }
   device->Initialize();
   fs->RegisterDevice(std::move(device));
   fs->RegisterSymbolicLink(root_name_ + ":", device_path_);
@@ -499,14 +531,14 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContent(uint32_t device
   // content_root/xuid/title_id/type_name/*
   auto package_root = ResolvePackageRoot(xuid, content_type, title_id);
   PutBackInterruptedUnder(package_root);  // blur-nx 1.0.2 (issue #9): saves whose last write never finished, back
-  auto file_infos = rex::filesystem::ListFiles(package_root);
+  auto file_infos = rex::filesystem::ListFilesQuick(package_root);  // port 548: names and types
   for (const auto& file_info : file_infos) {
     if (file_info.type != rex::filesystem::FileInfo::Type::kDirectory) {
       // Directories only.
       continue;
     }
 
-    XCONTENT_AGGREGATE_DATA content_data;
+    XCONTENT_AGGREGATE_DATA content_data{};  // fable2-nx: the himdo fork's zeroed record
     // mk9-nx (2026-10-28; port 56): == X_ERROR_SUCCESS, not XSUCCEEDED: its Win32 errors (X_ERROR_FILE_NOT_FOUND is 2)
     // pass XSUCCEEDED, so a package without a header file (DLC put in place by hand) was listed from an uninitialised
     // record (no name, type 5A000000) and the game could not open it.
@@ -781,6 +813,9 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t 
   if (!package_file.empty()) {
     REXSYS_INFO("[save] open '{}' (root {}) from its package {} (read in place)", data.file_name(), root_name,
                 rex::path_to_utf8(package_file));
+  } else if (DlcIndexOn() && data.content_type == XContentType::kMarketplaceContent) {
+    // Port 542: the listing is for saves (a damaged-profile report); a DLC package's would be another stat sweep.
+    REXSYS_INFO("[save] open '{}' (root {}) in {}", data.file_name(), root_name, rex::path_to_utf8(package_path));
   } else {
     REXSYS_INFO("[save] open '{}' (root {}) in {} -> {}", data.file_name(), root_name,
                 rex::path_to_utf8(package_path), ThatHasInside(package_path));
@@ -830,8 +865,12 @@ X_RESULT ContentManager::CloseContent(const std::string_view root_name) {
     return X_ERROR_SUCCESS;
   }
 
-  REXSYS_INFO("[save] close '{}' (root {}) in {} -> {}", name, root_name,
-              rex::path_to_utf8(path), ThatHasInside(path));
+  if (DlcIndexOn() && content_type == XContentType::kMarketplaceContent) {  // port 542: no sweep of a DLC package
+    REXSYS_INFO("[save] close '{}' (root {}) in {}", name, root_name, rex::path_to_utf8(path));
+  } else {
+    REXSYS_INFO("[save] close '{}' (root {}) in {} -> {}", name, root_name,
+                rex::path_to_utf8(path), ThatHasInside(path));
+  }
   // blur-nx 1.0.2 (issue #9): a save written again is closed whole: the one set aside for it goes.
   {
     bool was_rewriting = false;
@@ -904,7 +943,8 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
   auto package_path = ResolvePackagePath(xuid, data);
   std::error_code ec;
   auto dir_removed = std::filesystem::remove_all(package_path, ec);
-  if (ec) {
+  if (ec ||
+      std::filesystem::status(package_path, ec).type() != std::filesystem::file_type::not_found) {
     return X_ERROR_ACCESS_DENIED;
   }
 
@@ -1030,7 +1070,8 @@ X_RESULT ContentManager::UnmountAndDeleteContent(uint64_t xuid,
 
   std::error_code ec;
   auto dir_removed = std::filesystem::remove_all(package_path, ec);
-  if (ec) {
+  if (ec ||
+      std::filesystem::status(package_path, ec).type() != std::filesystem::file_type::not_found) {
     return X_ERROR_ACCESS_DENIED;
   }
 

@@ -54,6 +54,15 @@ inline float g_margin_scale = 1.0f, g_margin_units = 0.0f;
 // the box's distance beyond the near plane, on every axis. A result is 3-6 frames old when Unreal reads it, and what an
 // occluder's edge uncovers in that time is an angle, so a far box needs a wider margin than a near one.
 inline float g_margin_depth = 0.0f;
+// Boxes whose largest half-extent is at most this are tested as they are (no margin): lights, glows and flare sources,
+// which the margin made bigger than the car or crate in front of them (owner, build 197: "cop lights and some object
+// lights still visible behind objects"). Popping a few frames late is harmless at that size.
+inline float g_exact_units = 0.0f;
+inline std::atomic<uint64_t> g_exact{0};
+// Boxes whose margin the near plane cut to less than half (long objects reaching toward the camera): never culled.
+// With almost no margin, the results' 3-6 frames of delay culled them while on screen, more or less as the camera
+// turned (owner, build 197: "some long objects may pop in and out as camera moves").
+inline std::atomic<uint64_t> g_near_kept{0};
 // mirrorsedge_occlusion_big_units / _small_units (2026-11-30, owner: "can you not occlude big objects like buildings?
 // don't occlude light"): a primitive whose largest half-extent is at least `big` or at most `small` never reads
 // hidden (key 0 in its query's batch). Lights, glows and flare sources have no class check here: small boxes stand in.
@@ -125,6 +134,7 @@ inline std::unordered_map<uint32_t, QueryIssues> g_queries;      // query object
 inline std::unordered_map<uint32_t, uint32_t> g_query_of_record;  // end record (& 0x1FFFFFFF) -> query object
 inline std::unordered_map<uint32_t, uint32_t> g_record_ends;      // end record -> Issue(END)s on it
 inline std::unordered_map<uint32_t, bool> g_record_lost;          // end record -> out of step with the renderer
+inline std::atomic<uint64_t> g_reveals{0};  // hidden -> visible changes (TakeResults)
 inline std::unordered_map<uint64_t, Seen> g_seen;                 // bounds hash -> latest result
 inline std::vector<Result> g_drained;
 inline uint32_t g_drained_frame = UINT32_MAX;
@@ -195,6 +205,10 @@ inline void TakeResults(uint32_t now) {
     if (!issue->samples) g_zero.fetch_add(1, std::memory_order_relaxed);
     for (uint64_t key : issue->keys) {
       Seen& s = g_seen[key];
+      // A primitive last seen hidden that this result finds visible: with no margin it was drawn this late (a pop,
+      // at most: its box can show before its mesh does).
+      if (s.frame && s.zero && issue->samples && int32_t(issue->frame - s.frame) > 0)
+        g_reveals.fetch_add(1, std::memory_order_relaxed);
       if (s.frame == 0 || int32_t(issue->frame - s.frame) > 0) s = {issue->frame, issue->samples == 0};
       else if (s.frame == issue->frame) s.zero = s.zero && issue->samples == 0;  // in two queries: visible wins
     }
@@ -223,8 +237,9 @@ inline bool AllHidden(uint32_t query, uint32_t now, uint32_t age) {
 // place; `saved` gets the extent back for Restore. sub_827AC7A8 tests a box only when it lies wholly beyond the view's
 // near plane (flag at view + 504, plane at +508: normal, W at +520): the camera is then outside it. The grown box
 // keeps to that (growth cut to what still fits, 0.99), so the camera never ends up inside a tested box.
-inline bool Widen(uint8_t* base, uint32_t bounds, float saved[3]) {
-  if ((g_margin_scale <= 1.0f && g_margin_units <= 0.0f && g_margin_depth <= 0.0f) || !g_view) return false;
+inline bool Widen(uint8_t* base, uint32_t bounds, float saved[3], bool* keep, const float motion[3]) {
+  const bool moving = motion[0] > 0.0f || motion[1] > 0.0f || motion[2] > 0.0f;
+  if ((g_margin_scale <= 1.0f && g_margin_units <= 0.0f && g_margin_depth <= 0.0f && !moving) || !g_view) return false;
   auto get = [](const uint8_t* p) {
     uint32_t v;
     std::memcpy(&v, p, 4);
@@ -253,15 +268,24 @@ inline bool Widen(uint8_t* base, uint32_t bounds, float saved[3]) {
   const float room = w - (n[0] * o[0] + n[1] * o[1] + n[2] * o[2]);
   const float n_len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
   const float by_depth = room > 0.0f && n_len > 0.0f ? g_margin_depth * room / n_len : 0.0f;
+  const bool exact = std::max({e[0], e[1], e[2]}) <= g_exact_units;  // a light or glow: only its motion
+  if (exact) {
+    g_exact.fetch_add(1, std::memory_order_relaxed);
+    if (!moving) return false;
+  }
   float s0 = 0, s1 = 0;
   for (int i = 0; i < 3; ++i) {
     if (!(e[i] >= 0.0f && e[i] < 1e9f)) return false;  // NaN or junk: leave it
-    grown[i] = e[i] * g_margin_scale + g_margin_units + by_depth;
+    grown[i] = (exact ? e[i] : e[i] * g_margin_scale + g_margin_units + by_depth) + motion[i];
     s0 += std::fabs(n[i] * e[i]);
     s1 += std::fabs(n[i] * grown[i]);
   }
   if (!(s0 < room)) return false;  // the game would not test it anyway
   const float t = s1 > room ? 0.99f * (room - s0) / (s1 - s0) : 1.0f;
+  if (t < 0.5f) {
+    *keep = true;
+    g_near_kept.fetch_add(1, std::memory_order_relaxed);
+  }
   for (int i = 0; i < 3; ++i) {
     saved[i] = e[i];
     put(base + bounds + 12 + 4 * i, e[i] + t * (grown[i] - e[i]));
@@ -299,6 +323,58 @@ inline bool Exempt(const uint8_t* bounds) {
     return true;
   }
   return false;
+}
+
+// The key of a primitive that InitViews (sub_827AC7A8) batched: its FPrimitiveSceneInfo (the caller's r23, whose
+// bounds at +16 it copied into the query box), so a moving one keeps its key. Keyed by the bounds alone (BoundsKey), a
+// moving car's box was a new key every frame and never read hidden: its siren glowed through the closed loading doors
+// of Stormdrain's yard with every margin 0 (2026-12-01, the owner's report of builds 197-199). 0 when `info` is not
+// that primitive (another caller of the batcher): the bounds key then. Even, so never equal to a BoundsKey (odd).
+inline std::atomic<uint64_t> g_keyed_info{0}, g_keyed_bounds{0};
+inline uint64_t InfoKey(const uint8_t* base, uint32_t info, const uint8_t* bounds) {
+  if (info < 0x10000u || info > 0xFFFFFF00u || std::memcmp(base + info + 16, bounds, 12) != 0) {
+    g_keyed_bounds.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  }
+  g_keyed_info.fetch_add(1, std::memory_order_relaxed);
+  return uint64_t(info) << 8;
+}
+
+// Motion margin. Keyed by primitive, a moving one can now read hidden, and its result is ~4 frames old when Unreal
+// reads it (the GetData lag): a character running out from behind a corner would show up that late. Its query box is
+// grown on each axis by how far it moved over the last frame times kMotionLead (the lag plus one), at most
+// kMotionCap: a car driving along behind a wall stays hidden, one about to come round the corner reads visible in time.
+constexpr float kMotionLead = 5.0f, kMotionCap = 400.0f;
+struct Track {
+  float o[3], d[3];
+  uint32_t frame;
+};
+inline std::unordered_map<uint32_t, Track> g_tracks;  // scene info -> its box origin in the last frame it was batched
+inline std::atomic<uint64_t> g_moving{0};
+inline void Motion(uint32_t info, const uint8_t* bounds, uint32_t frame, float out[3]) {
+  if (g_tracks.size() > 100000) g_tracks.clear();  // a level change
+  float o[3];
+  for (int i = 0; i < 3; ++i) {
+    uint32_t v;
+    std::memcpy(&v, bounds + 4 * i, 4);
+    v = __builtin_bswap32(v);
+    std::memcpy(&o[i], &v, 4);
+  }
+  auto [it, fresh] = g_tracks.try_emplace(info, Track{{o[0], o[1], o[2]}, {0, 0, 0}, frame});
+  Track& t = it->second;
+  if (!fresh && t.frame != frame) {  // a second batch in the same frame (another view) keeps the frame's motion
+    const uint32_t gap = frame - t.frame;
+    for (int i = 0; i < 3; ++i) t.d[i] = gap <= 3 ? (o[i] - t.o[i]) / float(gap) : 0.0f;
+    for (int i = 0; i < 3; ++i) t.o[i] = o[i];
+    t.frame = frame;
+  }
+  bool moved = false;
+  for (int i = 0; i < 3; ++i) {
+    const float m = std::fabs(t.d[i]) * kMotionLead;
+    out[i] = m < kMotionCap ? m : kMotionCap;  // also NaN -> the cap
+    moved = moved || out[i] > 0.0f;
+  }
+  if (moved) g_moving.fetch_add(1, std::memory_order_relaxed);
 }
 
 inline uint64_t BoundsKey(const uint8_t* bounds) {  // the 24 bytes of origin and extent, as stored

@@ -105,6 +105,9 @@ class HostPathEntry : public Entry {
                                                    size_t length) override;
   void update() override;
   bool SetAttributes(uint64_t attributes) override;
+  // Port 548 (fnxf_xiii-2): the timestamps of an entry made from a quick listing, from the disk (once).
+  void LoadTimes() override;
+  void MarkTimesPending() { times_pending_ = true; }
   bool SetCreateTimestamp(uint64_t timestamp) override;
   bool SetAccessTimestamp(uint64_t timestamp) override;
   bool SetWriteTimestamp(uint64_t timestamp) override;
@@ -126,5 +129,10 @@ class HostPathEntry : public Entry {
   bool sfd_hevc_ = false;
   uint64_t disk_size_ = 0;
 };
+
+// Port 693 (Street12-NX): the game file whose host path ends with 'suffix' (compared in lower case, '/' separators, for
+// example "/data/loc/locale.big") is served from 'replacement' instead (its size too; read as a plain file). Call it
+// before the VFS is mounted (the app's OnPreSetup); key host_file_overrides (true) turns every override off.
+void SetHostFileOverride(const std::string& suffix, const std::filesystem::path& replacement);
 
 }  // namespace rex::filesystem

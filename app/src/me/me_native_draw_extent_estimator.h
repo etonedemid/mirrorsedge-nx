@@ -35,6 +35,10 @@ class NativeDrawExtentEstimator {
     // whose pixel shader writes interpolator 0 (ProvePixelColor0IsR0).
     std::array<std::array<float, 4>, 3> interpolator0{};
     bool interpolator0_valid = false;
+    // mirrorsedge-nx (water band, 2026-12-17): the first 24 words of the first vertex buffer fetched, for the frame
+    // trace (raw_words of them read).
+    std::array<float, 24> raw{};
+    uint32_t raw_words = 0;
   };
   // Clip enabled with every vertex inside the clip volume (no user planes) clips nothing, and an XY viewport
   // transform is then applied here: full-screen passes written in clip space (the depth restore) qualify.
@@ -209,6 +213,17 @@ class NativeDrawExtentEstimator {
               const uint64_t base = binding.address;
               const uint64_t end = base + binding.size;
               if (!binding.size || end > (uint64_t(0x20000000) / 4)) return reject("fetch-buffer-bounds");
+              if (!d.raw_words && PhysicalReadable(uint32_t(base * 4), 4)) {
+                const uint32_t words = uint32_t(std::min<uint64_t>(24, binding.size));
+                if (PhysicalReadable(uint32_t(base * 4), words * 4)) {
+                  for (uint32_t w = 0; w < words; ++w) {
+                    uint32_t bits;
+                    std::memcpy(&bits, memory_.physical_membase() + (base + w) * 4, 4);
+                    d.raw[w] = std::bit_cast<float>(xenos::GpuSwap(bits, binding.endian));
+                  }
+                  d.raw_words = words;
+                }
+              }
               for (uint32_t index : indices) {
                 const uint64_t first = base + uint64_t(last_full_fetch->stride()) * index + uint32_t(fetch.offset());
                 if (first < base || first + components > end) return reject("fetch-index-bounds");

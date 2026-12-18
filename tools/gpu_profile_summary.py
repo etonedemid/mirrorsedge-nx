@@ -58,7 +58,10 @@ def main():
             if cur is not None:
                 m = ITEM.match(line)
                 if m:
-                    cur[3][m.group(2)] = cur[3].get(m.group(2), 0.0) + float(m.group(1))
+                    # sasrt-nx (2026-12-03): renut_gpu_profile_counters appends "[... M pixels shaded; zcull ...]" to
+                    # each item, different every block: the item without it.
+                    name = re.sub(r'\s*\[[^\]]*pixels shaded[^\]]*\]\s*$', '', m.group(2))
+                    cur[3][name] = cur[3].get(name, 0.0) + float(m.group(1))
                 elif line.strip() and not line.startswith(' '):
                     cur = None
         print(f'== {path}: {len(blocks)} GPU profile blocks, {len(reports)} 10 s reports')

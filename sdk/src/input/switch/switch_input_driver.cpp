@@ -24,11 +24,15 @@
 #include <mutex>
 
 #include <rex/chrono/clock.h>
+#include <rex/frame_latency.h>  // port 695: input_switch_latch_presses (the frame)
+#include <rex/input/right_stick_throttle_rule.h>  // port 540
+#include <rex/input/switch/switch_pairing_plan.h>  // port 694
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/ui_event.h>
 #include <rex/ui/virtual_key.h>
+#include <rex/input/rumble_shaper.h>  // port 543
 
 #include <switch.h>
 
@@ -82,6 +86,30 @@ REXCVAR_DEFINE_STRING(input_menu_combo, "A+B+X+Y+L+R", "Input",
                       "MINUS LSTICK RSTICK UP DOWN LEFT RIGHT SL SR, joined by + (for example \"L+R+MINUS\"). A name "
                       "not known, or a single button, keeps A+B+X+Y+L+R. While two or more of its L, R, ZL and ZR are "
                       "held, its other buttons do not reach the game");
+// Port 560 (me2a-nx v1.0.2, the user there: "Remove/disable the legacy popup menu triggered by L + R + D-Pad"): the SDK's
+// developer windows on L+R and the D-pad can be turned off, for a game that uses L and R with the D-pad (the windows
+// opened mid-game). The game menu (input_menu_combo) and the L+R+ZL / ZR and L3+R3 shortcuts are not changed.
+// Port 715 (2026-12-11, the user: "make sure your extra dev menus with L+R and D-pad are turned off by default with only
+// the L+R+A+B+X+Y menu accessible by default"): OFF by default, and L+R+ZL's A/B lap below too. A player's build opens
+// the game menu (input_menu_combo, A+B+X+Y+L+R) and, on L+R+ZR, the system's controller applet (pairing a second
+// player: the game menu has no other way there). true in a toml: the developer windows on L+R and the D-pad, as before.
+REXCVAR_DEFINE_BOOL(input_lr_dpad_menus, false, "Input",
+                    "L+R with a D-pad direction opens the SDK's developer windows (debug overlay, settings, log, "
+                    "achievements; development). false (the default): they do not open; the game menu's combo opens "
+                    "the game menu")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 621 (f3-nx v1.0.0, YottaImoto/F3NX 5c276b60, its switch_input_driver.cpp; its player: the log console opened on
+// L+R+Down): for a player build, with input_lr_dpad_menus = false, L+R+ZL's GPU A/B test lap (a development tool) can go
+// too, and the achievements list keeps a combination of its own, ZL+ZR+Right (clear of Ultrahand's ZL+ZR+Down; once per
+// press, the buttons still reach the game). Both as before by default.
+REXCVAR_DEFINE_BOOL(input_lr_zl_ab_lap, false, "Input",  // (port 715: off by default)
+                    "L+R+ZL starts the GPU A/B test lap (development). false (the default): L+R+ZL goes to the game "
+                    "only")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(input_achievements_zl_zr_right, false, "Input",
+                    "ZL+ZR+Right opens the achievements list (F7), once per press; the buttons still reach the game "
+                    "(f3-nx: with input_lr_dpad_menus = false, the list keeps a combination)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // asura-nx (v1.0.0): while the whole game-menu combo is held, none of its buttons reach the game (a combo with fewer than
 // two of L, R, ZL and ZR, PLUS+MINUS for example, reached it while it opened the menu). false: only blur-nx's shoulder
@@ -105,6 +133,14 @@ REXCVAR_DEFINE_BOOL(input_joycon_sideways_stick, true, "Input",
                     "With input_joycon_sideways: a single Joy-Con's stick turned a quarter for the sideways grip (left "
                     "Joy-Con: its top points left; right Joy-Con: its top points right); false = as the Joy-Con "
                     "reports it");
+// Port 540 (pgr3-nx, its 2026-12-03 hand-off; hardened): the right stick pushed right is the right trigger, as far as it
+// is pushed (the Switch's ZR is digital: full or nothing), for a racing game whose throttle is a trigger. The game then
+// gets a centred right stick (its camera). Off by default: it takes the camera off the right stick.
+// Live (the game menu's row).
+REXCVAR_DEFINE_BOOL(input_right_stick_throttle, false, "Input",
+                    "The right stick pushed right is the right trigger (RT), as far as it is pushed: all the way is the "
+                    "whole trigger, halfway half (a 6 % dead zone at the centre); the game then gets no right stick. ZR "
+                    "still gives the whole trigger. Applied at once (the game menu's row)");
 // sasrt-nx (2026-11-03; port 52): a pad HID reports absent for a moment (a Bluetooth hiccup, a style change) reached the
 // game as a disconnect at once, and Sonic Transformed stops a race for it about once a race; shipped games wait before
 // they say so.
@@ -127,6 +163,35 @@ REXCVAR_DEFINE_BOOL(input_switch_player_numbers, true, "Input",
                     "The Switch's controllers are the players the Switch numbers them (the handheld and No1 player 1, "
                     "No2 player 2, ...: the number on the controller's lights, which the controller applet changes), "
                     "whenever they connected. false: by connection order (the first to connect is player 1), as before");
+// Port 748 (blacklight_reswitch, 2026-12-11; for scripted console runs): in handheld mode the console's own controls are
+// player 1 and a remote-control virtual controller (No1) player 2, which a game that takes one player ignores.
+REXCVAR_DEFINE_BOOL(input_switch_handheld_last, false, "Input",
+                    "Test runs: the handheld's controls do not claim player 1 (input_switch_player_numbers), so the "
+                    "controller numbered No1 (a remote-control virtual one) is player 1. false: both are player 1, as "
+                    "the Switch numbers them");
+// Port 694 (Street12-NX v0.91.0, 2026-12-05; github.com/JohnJames29/Street12-NX, GPL-3.0; its "automatic controller pairing",
+// which mirrors WOTW-NX's rules): the console mode (handheld, tabletop, docked) decides which slots are players and how the
+// system's controller applet is asked. OFF here (a behaviour change for every game: the handheld pad is ignored when docked,
+// the wireless pads are players 1-4 there and 2-4 beside the handheld, and the applet opens by itself when the last
+// controller is gone); Street12-NX turns it on in its toml.
+REXCVAR_DEFINE_BOOL(input_switch_pairing_plan, false, "Input",
+                    "Controller pairing by console mode: docked or on a table the handheld pad is not a player and No1-No4 "
+                    "are players 1-4; in handheld mode the handheld is player 1 and No1-No3 are 2-4. The controller applet "
+                    "(L+R+ZR) is asked for one player alone in handheld mode and for the wireless slots left otherwise, "
+                    "takes over the controllers already connected, and the pads are neutral until its buttons are let go. "
+                    "With no controller connected after one was (or after leaving handheld mode) the applet opens by itself "
+                    "(at most every 5 s). false: the base's own: the handheld pad always a player, an applet for 0-4 players, "
+                    "no automatic applet. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 695 (Street12-NX v0.91.0, 2026-12-05, the user there: missed inputs in fake shots and skill moves): the game reads the
+// pads once or a few times a frame (33 ms at 30 fps) and sees only the buttons held at that moment; HID keeps the controller's
+// samples of the last few dozen ms, so a press made and let go between two reads (a quick tap) was never seen, nor a right-stick
+// flick pushed and let go between them. OFF here: the game sees what the console's own XInput would (the state at each read).
+REXCVAR_DEFINE_BOOL(input_switch_latch_presses, false, "Input",
+                    "A button pressed and let go between two of the game's reads (HID keeps the samples between them) is "
+                    "reported held until the next frame, and a right-stick flick let go between them at its furthest, so a "
+                    "quick tap or flick is never lost at 30 fps. false: only the state at each read, as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Route recording for unattended test runs: the game's own pad input, written and played back here.
 // MINUS on pad 1 marks the start (and, while recording, the end), so the load time before the route does not
@@ -139,6 +204,8 @@ REXCVAR_DEFINE_STRING(input_play, "", "Input",
 // S4ep2-XBLA-nx (its ab828155, after its 0.5.1): the frame capture button (both sticks in, L3 + R3), set by the app with
 // s4ep2_capture_combo (app/src/renut_app.h); null: the combo is not looked at.
 void (*rex_switch_capture_combo)() = nullptr;
+
+REXCVAR_DECLARE(bool, input_rumble_shaped);  // input_system.cpp (port 543)
 
 namespace rex::ui {
 // rex/ui/overlay/debug_overlay.h (not included here because it pulls in ImGui).
@@ -446,6 +513,18 @@ uint64_t AnalogToKeyfield(const X_INPUT_GAMEPAD& gamepad) {
 
 }  // namespace
 
+// Port 694: the driver Setup made (none before, none after the destructor), for rex_input_show_controller_applet. An app
+// asks for the system's controller applet through it (Street12-NX: when its Select Sides screen opens).
+namespace {
+std::atomic<SwitchInputDriver*> g_rex_switch_input_driver{nullptr};
+// Port 695: input_switch_latch_presses's counts (the log, every 10 s at most).
+std::atomic<uint64_t> g_latched_taps{0}, g_latched_flicks{0};
+}  // namespace
+extern "C" void rex_input_show_controller_applet() {
+  if (SwitchInputDriver* driver = g_rex_switch_input_driver.load(std::memory_order_acquire))
+    driver->RequestControllerApplet();
+}
+
 struct SwitchInputDriver::Slot {
   HidNpadIdType npad_id = HidNpadIdType_No1;
   PadState pad{};
@@ -458,6 +537,19 @@ struct SwitchInputDriver::Slot {
   // there), and the connection count then (another pad connecting ends the grace).
   int64_t disconnected_since_ns = 0;
   uint32_t disconnected_at_count = 0;
+
+  // Port 695 (input_switch_latch_presses): the newest HID sample seen, the buttons held at the last read, and the taps made
+  // between reads, shown until the frame (Swap count) changes; the right stick's flick the same way.
+  uint64_t sampling = 0;
+  uint64_t last_held = 0;
+  uint64_t latched = 0;
+  uint64_t latch_frame = 0;
+  bool last_right_near = true;
+  bool flick_latched = false;
+  HidAnalogStickState flick{};
+  // Port 694 (input_switch_pairing_plan): after the controller applet closed, the face buttons, PLUS, MINUS, ZL and ZR
+  // do not reach the game until all are let go (the applet's own presses must not become the game's).
+  bool wait_applet_release = false;
 
   X_INPUT_STATE state{};
   bool state_changed = false;
@@ -636,15 +728,259 @@ bool RumbleThreadOn() {
 }
 }  // namespace
 
+// Port 543 (wwe2k14-nx v1.0.1, its a79e8407 + 71c3dd35, tuned in 0906b13f; hardened): input_rumble_shaped, off. The two
+// motors shaped into HD bands (rex/input/rumble_shaper.h) by a thread of their own. SetDeviceVibration only stores the
+// motor values (atomics); this thread, ticking every kTickMs while anything rumbles, steps a shaper per pad and sends
+// only when the shaped value changes; it waits on a condition variable while every pad is still, so it costs nothing
+// outside rumble. It lets a pad go: when the game sets zero (after the short release), when the game has not set
+// vibration for input_rumble_hold_ms, at once when the application leaves focus (HOME, sleep: no release), and when
+// the SDK's menus take the input (zeros are stored). At exit the driver's destructor joins it first. If the thread
+// cannot start, Set() says so and the base's own path (input_switch_rumble_thread or the game thread) sends as before.
+namespace {
+class ShapedRumble {
+ public:
+  static constexpr uint32_t kTickMs = 8;
+  static constexpr uint32_t kIdleWaitMs = 250;
+  static constexpr size_t kKeys = RumbleSender::kKeys;
+
+  // true: the values are taken (or dropped for a stopped driver); false: the thread is not running, send the old way.
+  bool Set(HidNpadIdType id, uint32_t style, const HidVibrationDeviceHandle* handles, int count, uint16_t left,
+           uint16_t right) {
+    if (!handles || count < 1 || count > 2) return false;
+    const size_t k = RumbleSender::KeyOf(id);
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      if (stop_.load(std::memory_order_relaxed)) return true;  // the driver's teardown: nothing more is sent
+      if (!started_) {
+        if (!(left | right)) return true;  // no thread until the first real vibration
+        started_ = true;
+        StartLocked();
+      }
+      if (failed_start_) return false;
+      Pad& p = pads_[k];
+      // A new controller or layout on this npad: the thread sends it the current value even if unchanged.
+      if (p.count != count || p.style != style || p.npad != uint32_t(id) ||
+          std::memcmp(handles, p.handles.data(), size_t(count) * sizeof(HidVibrationDeviceHandle)) != 0) {
+        std::copy(handles, handles + count, p.handles.begin());
+        p.count = count;
+        p.style = style;
+        p.npad = uint32_t(id);
+        ++p.generation;
+      }
+    }
+    Pad& p = pads_[k];
+    p.motors.store((uint32_t(left) << 16) | right, std::memory_order_relaxed);
+    // Highest value per motor since the thread last looked, so a pulse shorter than its tick is still felt.
+    uint32_t peaks = p.peaks.load(std::memory_order_relaxed);
+    uint32_t merged;
+    do {
+      merged = (std::max(peaks >> 16, uint32_t(left)) << 16) | std::max(peaks & 0xFFFFu, uint32_t(right));
+    } while (merged != peaks && !p.peaks.compare_exchange_weak(peaks, merged, std::memory_order_relaxed));
+    p.last_call_tick.store(armGetSystemTick(), std::memory_order_relaxed);
+    if (left | right) {
+      p.used.store(true, std::memory_order_release);
+      // The fences pair with the one before the thread's wait: either it sees the new peaks and does not wait, or this
+      // sees it sleeping and wakes it.
+      std::atomic_thread_fence(std::memory_order_seq_cst);
+      if (sleeping_.load(std::memory_order_relaxed)) {
+        std::lock_guard<std::mutex> lock(wake_m_);
+        wake_.notify_one();
+      }
+    }
+    return true;
+  }
+
+  // The thread has ended when this returns; nothing is sent after it.
+  void Stop() {
+    {
+      std::lock_guard<std::mutex> lock(m_);
+      stop_.store(true, std::memory_order_release);
+    }
+    {
+      std::lock_guard<std::mutex> lock(wake_m_);
+      wake_.notify_one();
+    }
+    if (thread_created_) {
+      threadWaitForExit(&thread_);
+      threadClose(&thread_);
+      thread_created_ = false;
+    }
+  }
+
+ private:
+  struct Pad {
+    std::atomic<uint32_t> motors{0};  // left << 16 | right, as last set
+    std::atomic<uint32_t> peaks{0};   // highest left / right set since the thread last looked
+    std::atomic<uint64_t> last_call_tick{0};
+    std::atomic<bool> used{false};  // the game has asked this pad for vibration at least once
+    // Under m_ (the game thread writes, the rumble thread copies):
+    std::array<HidVibrationDeviceHandle, 2> handles{};
+    int count = 0;
+    uint32_t style = 0;
+    uint32_t npad = 0;
+    uint32_t generation = 0;
+    // The rumble thread's own:
+    rex::input::RumbleShaper shaper;
+    rex::input::RumbleFrame sent;
+    bool sent_valid = false;
+    uint32_t seen_generation = 0;
+  };
+
+  void StartLocked() {
+    // As the base's RumbleSender (port 148): priority 0x3B (the game threads', the lowest this process may give) on the
+    // process's default core. wwe2k14-nx ran its shaper at 0x2C on the last core; the base keeps rumble from pre-empting
+    // the game's threads (renut-ultimate's hardening).
+    const int core = -2;
+    Result rc = threadCreate(&thread_, &ShapedRumble::Entry, this, nullptr, 0x8000, 0x3B, core);
+    if (R_SUCCEEDED(rc)) {
+      rc = threadStart(&thread_);
+      if (R_SUCCEEDED(rc)) {
+        thread_created_ = true;
+      } else {
+        threadClose(&thread_);  // never started: nothing to wait for
+      }
+    }
+    if (R_FAILED(rc)) {
+      failed_start_ = true;
+      REXLOG_WARN("input: the shaped rumble thread could not start (0x{:X}): rumble sent unshaped", unsigned(rc));
+    } else {
+      const rex::input::RumbleTuning t = rex::input::RumbleTuningFromCvars();
+      REXLOG_INFO(
+          "input: shaped rumble thread started on core {} (input_rumble_shaped): strength {:.2f} floor {:.2f} cap "
+          "{:.2f} gamma {:.2f} gate {:.2f} sustain {:.2f} kick {:.2f}/{:.0f} ms fade {:.0f} ms release {:.0f} ms",
+          core, t.strength, t.floor, t.cap, t.gamma, t.gate, t.sustain, t.kick, t.kick_ms, t.fade_ms, t.release_ms);
+    }
+  }
+
+  static void Entry(void* self) { static_cast<ShapedRumble*>(self)->Main(); }
+
+  static HidVibrationValue ToHid(const rex::input::RumbleValue& v) {
+    HidVibrationValue out{};
+    out.amp_low = v.amp_low;
+    out.freq_low = v.freq_low;
+    out.amp_high = v.amp_high;
+    out.freq_high = v.freq_high;
+    return out;
+  }
+
+  static bool Send(const std::array<HidVibrationDeviceHandle, 2>& handles, int count,
+                   const rex::input::RumbleFrame& frame) {
+    std::array<HidVibrationValue, 2> values{};
+    if (count == 2) {
+      // Handheld, Joy-Con pair and Pro Controller: [0] is the left actuator, [1] the right one.
+      values[0] = ToHid(frame.hand[0]);
+      values[1] = ToHid(frame.hand[1]);
+    } else {
+      values[0] = ToHid(frame.single);
+    }
+    return R_SUCCEEDED(hidSendVibrationValues(handles.data(), values.data(), count));
+  }
+
+  void Main() {
+    const uint64_t tick_hz = armGetSystemTickFreq();
+    uint64_t last_tick = armGetSystemTick();
+    uint32_t failures = 0;
+    while (!stop_.load(std::memory_order_acquire)) {
+      const uint64_t now = armGetSystemTick();
+      const float dt_ms = tick_hz ? float(double(now - last_tick) * 1000.0 / double(tick_hz)) : float(kTickMs);
+      last_tick = now;
+      const bool focused = appletGetFocusState() == AppletFocusState_InFocus;
+      const rex::input::RumbleTuning tuning = rex::input::RumbleTuningFromCvars();
+      const uint32_t hold_ms = rex::input::RumbleHoldMs();
+      bool busy = false;
+      for (size_t k = 0; k < kKeys; ++k) {
+        Pad& p = pads_[k];
+        if (!p.used.load(std::memory_order_acquire)) continue;
+        std::array<HidVibrationDeviceHandle, 2> handles{};
+        int count = 0;
+        uint32_t generation = 0;
+        {
+          std::lock_guard<std::mutex> lock(m_);
+          handles = p.handles;
+          count = p.count;
+          generation = p.generation;
+        }
+        const uint32_t motors = p.motors.load(std::memory_order_relaxed);
+        const uint32_t peaks = p.peaks.exchange(0, std::memory_order_relaxed);
+        const uint64_t last_call = p.last_call_tick.load(std::memory_order_relaxed);
+        const bool stale = hold_ms && tick_hz && now > last_call && (now - last_call) * 1000 / tick_hz > hold_ms;
+        if (!focused) {
+          p.shaper.Reset();  // out of focus: stop at once, no release
+        } else if (stale) {
+          p.shaper.Step(0, 0, 0, 0, dt_ms, tuning);  // released like a zero from the game
+        } else {
+          p.shaper.Step(uint16_t(motors >> 16), uint16_t(motors), uint16_t(peaks >> 16), uint16_t(peaks), dt_ms,
+                        tuning);
+        }
+        if (generation != p.seen_generation) {
+          p.seen_generation = generation;
+          p.sent_valid = false;  // a new controller or layout: it gets the current value
+        }
+        const rex::input::RumbleFrame frame = p.shaper.Output(tuning);
+        if (count && (!p.sent_valid || frame != p.sent)) {
+          if (Send(handles, count, frame)) {
+            p.sent = frame;
+            p.sent_valid = true;
+          } else {
+            p.sent_valid = false;  // retried on the next tick
+            if (failures++ < 4) REXLOG_WARN("input: shaped rumble send failed (pad key {})", k);
+          }
+        }
+        if (!p.shaper.idle() || (motors && focused && !stale) || (count && !p.sent_valid)) busy = true;
+      }
+      if (busy) {
+        svcSleepThread(int64_t(kTickMs) * 1000000);
+      } else {
+        // Every pad still and told so: wait for the game to set vibration again (or a periodic look, which also picks
+        // up focus changes).
+        std::unique_lock<std::mutex> lock(wake_m_);
+        sleeping_.store(true, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        bool pending = stop_.load(std::memory_order_relaxed);
+        for (const Pad& p : pads_) pending = pending || p.peaks.load(std::memory_order_relaxed) != 0;
+        if (!pending) wake_.wait_for(lock, std::chrono::milliseconds(kIdleWaitMs));
+        sleeping_.store(false, std::memory_order_release);
+        last_tick = armGetSystemTick();  // no catch-up step after a long wait
+      }
+    }
+  }
+
+  std::mutex m_;  // started_, failed_start_, the pads' handles
+  std::array<Pad, kKeys> pads_{};
+  ::Thread thread_{};
+  bool started_ = false, failed_start_ = false, thread_created_ = false;
+  std::atomic<bool> stop_{false};
+  std::atomic<bool> sleeping_{false};
+  std::mutex wake_m_;
+  std::condition_variable wake_;
+};
+
+ShapedRumble& Shaped() {
+  static ShapedRumble* shaped = new ShapedRumble;  // never destroyed: the driver stops its thread
+  return *shaped;
+}
+
+bool ShapedRumbleOn() {
+  static const bool on = REXCVAR_GET(input_rumble_shaped);
+  return on;
+}
+}  // namespace
+
 SwitchInputDriver::SwitchInputDriver(rex::ui::Window* window, size_t window_z_order)
     : InputDriver(window, window_z_order) {}
 
 SwitchInputDriver::~SwitchInputDriver() {
+  {  // port 694: no request reaches a driver that is going away
+    SwitchInputDriver* self = this;
+    g_rex_switch_input_driver.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+  }
   if (!initialized_) {
     return;
   }
   // XInput vibration holds until changed, so a pad left rumbling would keep
   // rumbling after the process exits.
+  if (ShapedRumbleOn())
+    Shaped().Stop();  // port 543: its thread ends first; the stops below silence every pad
   if (RumbleThreadOn())
     Rumble().Stop();  // blur-nx (2026-11-17, audit #6): nothing of the thread's after the stops below
   std::lock_guard<std::mutex> lock(mutex_);
@@ -685,6 +1021,16 @@ X_STATUS SwitchInputDriver::Setup() {
     padInitialize(&slot->pad, kNpadIds[i]);
     slots_[i] = std::move(slot);
   }
+  pairing_plan_ = REXCVAR_GET(input_switch_pairing_plan);  // port 694
+  latch_presses_ = REXCVAR_GET(input_switch_latch_presses);  // port 695
+  if (pairing_plan_) {
+    for (size_t i = 0; i < kSlotCount; ++i) padUpdate(&slots_[i]->pad);
+    setup_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+    std::lock_guard<std::mutex> lock(mutex_);
+    UpdateConsoleModeLocked();
+  }
+  g_rex_switch_input_driver.store(this, std::memory_order_release);  // port 694
   BuildButtonTables();
   // blur-nx (2026-11-18): the game menu's buttons.
   if (!SetGameMenuCombo(REXCVAR_GET(input_menu_combo))) {
@@ -804,7 +1150,9 @@ void SwitchInputDriver::Poll(size_t index) {
   Slot& slot = *slots_[index];
   padUpdate(&slot.pad);
 
-  const bool connected = padIsConnected(&slot.pad);
+  // Port 694 (input_switch_pairing_plan): docked, the handheld pad is not a controller (no grace for it either).
+  const bool handheld_docked = pairing_plan_ && index == 0 && appletGetOperationMode() == AppletOperationMode_Console;
+  const bool connected = !handheld_docked && padIsConnected(&slot.pad);
   // sasrt-nx (2026-11-03, input_switch_disconnect_grace_ms; port 52): a pad reported absent stays connected, with its
   // last state, until it has been absent for the grace time; a pad back within it was never gone to the game. The base
   // keeps the handheld on a slot of its own (slot 0), so a pad connecting meanwhile ends the grace: the player moved to
@@ -813,7 +1161,7 @@ void SwitchInputDriver::Poll(size_t index) {
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
-    const int64_t grace_ms = REXCVAR_GET(input_switch_disconnect_grace_ms);
+    const int64_t grace_ms = handheld_docked ? 0 : REXCVAR_GET(input_switch_disconnect_grace_ms);
     if (slot.disconnected_since_ns == 0) {
       slot.disconnected_since_ns = now;
       slot.disconnected_at_count = connection_counter_;
@@ -840,6 +1188,8 @@ void SwitchInputDriver::Poll(size_t index) {
       slot.state = {};
       slot.state_changed = true;
       slot.key_buttons = 0;
+      slot.sampling = slot.last_held = slot.latched = 0;  // port 695: from its next samples
+      slot.last_right_near = true, slot.flick_latched = false;
       slot.repeat_state = RepeatState::kIdle;
       slot.vibration_count = 0;
     } else {
@@ -853,6 +1203,86 @@ void SwitchInputDriver::Poll(size_t index) {
   uint64_t held = padGetButtons(&slot.pad);
   HidAnalogStickState left = padGetStickPos(&slot.pad, 0);
   HidAnalogStickState right = padGetStickPos(&slot.pad, 1);
+  if (slot.wait_applet_release) {  // port 694: see Slot::wait_applet_release
+    constexpr uint64_t kGateButtons = HidNpadButton_A | HidNpadButton_B | HidNpadButton_X | HidNpadButton_Y |
+                                      HidNpadButton_Plus | HidNpadButton_Minus | HidNpadButton_ZL | HidNpadButton_ZR;
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    if (now >= neutral_until_ns_ && (held & kGateButtons) == 0) {
+      slot.wait_applet_release = false;
+    } else {
+      held &= ~kGateButtons;
+      slot.last_held = held;
+      slot.latched = 0;
+    }
+  }
+  if (latch_presses_) {  // port 695 (input_switch_latch_presses)
+    // The buttons down in any of HID's samples since the last read (padUpdate reads only the newest).
+    HidNpadCommonState samples[16];
+    const uint32_t style = padGetStyleSet(&slot.pad);
+    size_t n = 0;
+    if (slot.npad_id == HidNpadIdType_Handheld)
+      n = hidGetNpadStatesHandheld(slot.npad_id, samples, 16);
+    else if (style & HidNpadStyleTag_NpadFullKey)
+      n = hidGetNpadStatesFullKey(slot.npad_id, samples, 16);
+    else if (style & HidNpadStyleTag_NpadJoyDual)
+      n = hidGetNpadStatesJoyDual(slot.npad_id, samples, 16);
+    else if (style & HidNpadStyleTag_NpadJoyLeft)
+      n = hidGetNpadStatesJoyLeft(slot.npad_id, samples, 16);
+    else if (style & HidNpadStyleTag_NpadJoyRight)
+      n = hidGetNpadStatesJoyRight(slot.npad_id, samples, 16);
+    if (n > 16) n = 16;  // never past the array
+    // The right stick's furthest sample since the last read: a skill move's flick, pushed and let go between reads.
+    auto reach = [](const HidAnalogStickState& st) { return int64_t(st.x) * st.x + int64_t(st.y) * st.y; };
+    constexpr int64_t kFar = int64_t(22937) * 22937, kNear = int64_t(9830) * 9830;  // 70 % and 30 % of full
+    uint64_t seen = 0, newest = 0;
+    HidAnalogStickState flick{};
+    for (size_t i = 0; i < n; ++i) {
+      newest = std::max(newest, samples[i].sampling_number);
+      if (samples[i].sampling_number > slot.sampling) {
+        seen |= samples[i].buttons;
+        if (reach(samples[i].analog_stick_r) > reach(flick)) flick = samples[i].analog_stick_r;
+      }
+    }
+    if (newest < slot.sampling) seen = 0, flick = {};  // the numbering began again (the controller reconnected)
+    if (n > 0) slot.sampling = newest;
+    const uint64_t frame = rex::latency::SwapCount();
+    if (frame != slot.latch_frame) slot.latched = 0, slot.flick_latched = false;  // shown for the rest of a frame: done
+    // Pressed in a sample, up at the last read and now: a tap the game has not seen.
+    if (const uint64_t tapped = seen & ~slot.last_held & ~held) {
+      slot.latched |= tapped;
+      slot.latch_frame = frame;
+      g_latched_taps.fetch_add(uint64_t(std::popcount(tapped)), std::memory_order_relaxed);
+    }
+    // Far in a sample, near the centre at the last read and now: a flick the game has not seen.
+    if (reach(flick) >= kFar && slot.last_right_near && reach(right) <= kNear) {
+      slot.flick = flick;
+      slot.flick_latched = true;
+      slot.latch_frame = frame;
+      g_latched_flicks.fetch_add(1, std::memory_order_relaxed);
+    }
+    slot.last_held = held;
+    slot.last_right_near = reach(right) <= kNear;
+    // The log, when the count moved (at most every 10 s): how often a press or a flick was only seen through this.
+    {
+      static uint64_t logged_taps = 0, logged_flicks = 0;
+      static int64_t last_log = 0;
+      const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now().time_since_epoch())
+                                 .count();
+      const uint64_t taps = g_latched_taps.load(std::memory_order_relaxed);
+      const uint64_t flicks = g_latched_flicks.load(std::memory_order_relaxed);
+      if ((taps != logged_taps || flicks != logged_flicks) && now_ms - last_log >= 10000) {
+        REXLOG_INFO("SwitchInputDriver: {} presses and {} right-stick flicks made between two of the game's reads were "
+                    "held for it (input_switch_latch_presses, since the start)",
+                    taps, flicks);
+        logged_taps = taps, logged_flicks = flicks, last_log = now_ms;
+      }
+    }
+    held |= slot.latched;
+    if (slot.flick_latched) right = slot.flick;
+  }
   // A single Joy-Con held sideways (input_joycon_sideways): its presses as a two-handed controller's, and its one
   // stick as the left stick (the right Joy-Con reports its stick as stick 1), turned a quarter for the grip
   // (input_joycon_sideways_stick; the stick values are -32767..32767, so the negation stays in range).
@@ -934,6 +1364,14 @@ void SwitchInputDriver::Poll(size_t index) {
   gamepad.thumb_ly = ClampStickAxis(left.y);
   gamepad.thumb_rx = ClampStickAxis(right.x);
   gamepad.thumb_ry = ClampStickAxis(right.y);
+  // Port 540 (input_right_stick_throttle): the right stick's push to the right as RT (rex/input/
+  // right_stick_throttle_rule.h: 0 to 255 from a 6 % dead zone, ZR's whole trigger kept); the game sees the right stick
+  // centred. After the stick's own dead zone and swaps above, so a worn stick's rest position gives no throttle.
+  if (REXCVAR_GET(input_right_stick_throttle)) {
+    gamepad.right_trigger = ::rex::input::ThrottleTrigger(gamepad.right_trigger, right.x);
+    gamepad.thumb_rx = 0;
+    gamepad.thumb_ry = 0;
+  }
   /*
    * With the debug overlay open, L+R and the right stick move it (debug_overlay.cpp,
    * on the UI thread). While L and R are held, the game sees neither those two
@@ -970,12 +1408,16 @@ extern "C" void RexSwitchPerfToggleAb(void);
  *   L + R + Right -> settings
  *   L + R + Down  -> log console
  *   L + R + Left  -> achievements
- *   L + R + ZL    -> GPU A/B test lap (for measuring, not for playing)
+ *   L + R + ZL    -> GPU A/B test lap (for measuring, not for playing; port 621: input_lr_zl_ab_lap)
+ *   ZL + ZR + Right -> achievements (port 621: with input_achievements_zl_zr_right only)
  *   L + R + right stick -> moves the debug overlay if it is open
  *                          (its position is saved; see Poll and debug_overlay.cpp)
  *
  * It fires once per press, not while held: each shortcut stores its bit in
  * slot.menu_shortcuts with the state from the previous poll.
+ *
+ * Port 423: a shortcut whose buttons are all in input_menu_combo is the game
+ * menu's alone and opens nothing here.
  */
 void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
   struct Shortcut {
@@ -990,10 +1432,23 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
       {HidNpadButton_Left, rex::ui::VirtualKey::kF7},
   };
 
+  // Port 423 (2026-11-30; Theft4-NX's game-menu combo collision, its U21 commit 135452db): a shortcut whose buttons
+  // equal the game menu's combo (input_menu_combo), or are all inside it, is the game menu's alone: holding the combo
+  // opened the game menu (F8, at the end) and that SDK menu as well (Theft4's L+R+UP: the debug overlay with it). The
+  // D-pad shortcuts below, the frame capture's sticks and the trigger shortcuts alike. Only a collision changes
+  // anything: the default combo (A+B+X+Y+L+R) holds no D-pad button, trigger or stick press, so no shortcut is inside
+  // it and every one fires as before. No key, for that reason.
+  const uint64_t game_menu_combo = g_game_menu_combo.load(std::memory_order_relaxed);
+  auto game_menus = [game_menu_combo](uint64_t buttons) {
+    return game_menu_combo != 0 && (buttons & ~game_menu_combo) == 0;
+  };
+
   const bool modifier = (held & kModifier) == kModifier;
+  static const bool lr_dpad_menus = REXCVAR_GET(input_lr_dpad_menus);  // port 560: off, none of these four open
   for (size_t i = 0; i < std::size(kShortcuts); ++i) {
     const uint64_t bit = uint64_t(1) << i;
-    const bool now = modifier && (held & kShortcuts[i].button) != 0;
+    const bool now = lr_dpad_menus && modifier && (held & kShortcuts[i].button) != 0 &&
+                     !game_menus(kModifier | kShortcuts[i].button);  // port 423
     const bool before = (slot.menu_shortcuts & bit) != 0;
     if (now && !before) {
       /*
@@ -1024,13 +1479,37 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
   if (rex_switch_capture_combo) [[unlikely]] {
     const uint64_t kBitCapture = uint64_t(1) << 20;  // a bit no other shortcut uses
     constexpr uint64_t kSticks = HidNpadButton_StickL | HidNpadButton_StickR;
-    const bool now = (held & kSticks) == kSticks;
+    const bool now = (held & kSticks) == kSticks && !game_menus(kSticks);  // port 423
     const bool before = (slot.menu_shortcuts & kBitCapture) != 0;
     if (now && !before) {
       rex_switch_capture_combo();
       REXLOG_INFO("menu shortcut: frame capture (L3 + R3)");
     }
     slot.menu_shortcuts = now ? (slot.menu_shortcuts | kBitCapture) : (slot.menu_shortcuts & ~kBitCapture);
+  }
+
+  /*
+   * Port 621 (f3-nx v1.0.0, input_achievements_zl_zr_right): the achievements list on ZL+ZR+Right (the F7 bind, as
+   * L+R+Left), once per press; the buttons still reach the game.
+   */
+  static const bool achievements_combo = REXCVAR_GET(input_achievements_zl_zr_right);
+  if (achievements_combo) {
+    const uint64_t kBitAchievements = uint64_t(1) << 21;  // a bit no other shortcut uses
+    constexpr uint64_t kAchievements = HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_Right;
+    const bool now = (held & kAchievements) == kAchievements && !game_menus(kAchievements);
+    const bool before = (slot.menu_shortcuts & kBitAchievements) != 0;
+    if (now && !before) {
+      auto press = [] {
+        rex::ui::KeyEvent keystroke(nullptr, rex::ui::VirtualKey::kF7, 1, false, false, false, false, false);
+        rex::ui::ProcessKeyEvent(keystroke);
+      };
+      rex::ui::Window* const window = window_ui_.load(std::memory_order_acquire);
+      if (!window || !window->app_context().CallInUIThread(press)) {
+        press();
+      }
+      REXLOG_INFO("menu shortcut: achievements (ZL+ZR+Right)");
+    }
+    slot.menu_shortcuts = now ? (slot.menu_shortcuts | kBitAchievements) : (slot.menu_shortcuts & ~kBitAchievements);
   }
 
   /*
@@ -1046,15 +1525,24 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
   if (!triggers && slot.trigger_seen) {
     const uint64_t seen = slot.trigger_seen;
     slot.trigger_seen = 0;
-    if (seen == HidNpadButton_ZL) {
+    static const bool ab_lap = REXCVAR_GET(input_lr_zl_ab_lap);  // port 621
+    if (game_menus(kModifier | seen)) {  // port 423
+      REXLOG_INFO("menu shortcut: none (L+R and the triggers held are in input_menu_combo: the game menu's)");
+    } else if (seen == HidNpadButton_ZL && !ab_lap) {
+      // Port 621 (input_lr_zl_ab_lap = false): the A/B lap is a development tool; L+R+ZL goes to the game.
+    } else if (seen == HidNpadButton_ZL) {
       RexSwitchPerfToggleAb();
       REXLOG_INFO("menu shortcut: GPU A/B tests");
     } else if (seen == HidNpadButton_ZR) {
       REXLOG_INFO("menu shortcut: controllers");
-      auto show = [this] { ShowControllerApplet(); };
-      rex::ui::Window* const window = window_ui_.load(std::memory_order_acquire);
-      if (!window || !window->app_context().CallInUIThread(show)) {
-        show();
+      if (pairing_plan_) {  // port 694: planned by the console mode; Poll holds mutex_ here
+        RequestControllerApplet(true, /*mutex_held=*/true);
+      } else {
+        auto show = [this] { ShowControllerApplet(); };
+        rex::ui::Window* const window = window_ui_.load(std::memory_order_acquire);
+        if (!window || !window->app_context().CallInUIThread(show)) {
+          show();
+        }
       }
     } else {
       REXLOG_INFO("menu shortcut: none (L+R+ZL+ZR goes to the game)");
@@ -1095,22 +1583,134 @@ void SwitchInputDriver::DispatchMenuShortcuts(Slot& slot, uint64_t held) {
       game_menu_now ? (slot.menu_shortcuts | kBitGameMenu) : (slot.menu_shortcuts & ~kBitGameMenu);
 }
 
-void SwitchInputDriver::ShowControllerApplet() {
+// Port 694: the console mode from the system (docked; the handheld pad connected and of the handheld style), logged when
+// it changes. Requires mutex_ (the slots are read).
+ConsoleMode SwitchInputDriver::UpdateConsoleModeLocked() {
+  const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+  Slot& hh = *slots_[0];
+  const bool hh_connected = padIsConnected(&hh.pad);
+  const bool hh_style = (padGetStyleSet(&hh.pad) & HidNpadStyleTag_NpadHandheld) != 0;
+  const ConsoleMode next = DetectConsoleMode(docked, hh_connected, hh_style);
+  if (!console_mode_known_ || next != console_mode_) {
+    if (console_mode_known_) {
+      REXLOG_INFO("[controllers] mode: {} -> {}", ConsoleModeName(console_mode_), ConsoleModeName(next));
+    } else {
+      REXLOG_INFO("[controllers] mode: {}", ConsoleModeName(next));
+    }
+    console_mode_ = next;
+    console_mode_known_ = true;
+  }
+  return next;
+}
+
+// Port 694: the system's controller applet, on the UI thread when there is one. One at a time (a second request while
+// it is open is dropped). mutex_held: the caller (Poll) holds mutex_, so with no UI thread to run it on the applet runs
+// here with that lock, as the base's own call did.
+void SwitchInputDriver::RequestControllerApplet(bool prefer_multiplayer, bool mutex_held) {
+  if (applet_busy_.exchange(true, std::memory_order_acq_rel)) {
+    REXLOG_INFO("controller applet: duplicate request ignored (applet already running)");
+    return;
+  }
+  // On the UI thread the applet takes mutex_ itself, after the caller's Poll let it go: so with the lock held it is queued
+  // (Deferred never runs inline; CallInUIThread would on the UI thread itself and wait for a lock its own thread holds).
+  // Audit: a queued call can outlive the driver (shutdown): it runs only while this driver is still the one Setup made.
+  auto show = [this, prefer_multiplayer] {
+    if (g_rex_switch_input_driver.load(std::memory_order_acquire) != this) return;
+    ShowControllerApplet(prefer_multiplayer, /*mutex_held=*/false);
+  };
+  rex::ui::Window* const window = window_ui_.load(std::memory_order_acquire);
+  const bool queued = window && (mutex_held ? window->app_context().CallInUIThreadDeferred(show)
+                                            : window->app_context().CallInUIThread(show));
+  if (!queued) {
+    ShowControllerApplet(prefer_multiplayer, mutex_held);
+  }
+}
+
+void SwitchInputDriver::ShowControllerApplet(bool prefer_multiplayer, bool mutex_held) {
   HidLaControllerSupportArg arg;
   hidLaCreateControllerSupportArg(&arg);
-  arg.hdr.player_count_min = 0;
-  arg.hdr.player_count_max = static_cast<s8>(kPlayerCount);
+  if (!pairing_plan_) {  // the base's own: 0-4 players, several allowed
+    arg.hdr.player_count_min = 0;
+    arg.hdr.player_count_max = static_cast<s8>(kPlayerCount);
+    arg.hdr.enable_take_over_connection = 1;  // the controllers already connected stay
+    arg.hdr.enable_left_justify = 1;          // players numbered without gaps
+    arg.hdr.enable_permit_joy_dual = 1;       // a Joy-Con pair is one player
+    arg.hdr.enable_single_mode = 0;           // several players (single Joy-Cons sideways allowed)
+    HidLaControllerSupportResultInfo info{};
+    const Result rc = hidLaShowControllerSupport(&info, &arg);
+    if (R_FAILED(rc)) {
+      REXLOG_WARN("controller applet: failed (0x{:08X})", rc);
+    } else {
+      REXLOG_INFO("controller applet: {} player(s), selected npad {}", int(info.player_count), int(info.selected_id));
+    }
+    applet_busy_.store(false, std::memory_order_release);
+    return;
+  }
+  ConsoleMode mode = ConsoleMode::kHandheld;
+  int wireless = 0;
+  {
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    if (!mutex_held) lock.lock();
+    for (size_t i = 0; i < kSlotCount; ++i) {
+      padUpdate(&slots_[i]->pad);
+    }
+    mode = UpdateConsoleModeLocked();
+    for (size_t i = 1; i < kSlotCount; ++i) {
+      if (padIsConnected(&slots_[i]->pad)) {
+        ++wireless;
+      }
+    }
+  }
+  const int human_count = (mode == ConsoleMode::kHandheld) ? (prefer_multiplayer ? std::max(2, 1 + wireless) : (1 + wireless))
+                                                           : std::max(1, wireless);
+  const PairingPlan plan = PlanControllerSupport(mode, static_cast<int>(kPlayerCount), human_count);
+  arg.hdr.player_count_min = static_cast<s8>(plan.min_players);
+  arg.hdr.player_count_max = static_cast<s8>(plan.max_players);
   arg.hdr.enable_take_over_connection = 1;  // the controllers already connected stay
   arg.hdr.enable_left_justify = 1;          // players numbered without gaps
   arg.hdr.enable_permit_joy_dual = 1;       // a Joy-Con pair is one player
-  arg.hdr.enable_single_mode = 0;           // several players (single Joy-Cons sideways allowed)
+  arg.hdr.enable_single_mode = plan.single_mode ? 1 : 0;
   HidLaControllerSupportResultInfo info{};
-  const Result rc = hidLaShowControllerSupport(&info, &arg);
+  REXLOG_INFO("controller applet: opening (mode={} wireless={} humans={} min={} max={} single={})", ConsoleModeName(mode),
+              wireless, human_count, plan.min_players, plan.max_players, plan.single_mode);
+  const Result rc = hidLaShowControllerSupportForSystem(&info, &arg, false);
   if (R_FAILED(rc)) {
     REXLOG_WARN("controller applet: failed (0x{:08X})", rc);
   } else {
     REXLOG_INFO("controller applet: {} player(s), selected npad {}", int(info.player_count), int(info.selected_id));
   }
+  {
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    if (!mutex_held) lock.lock();
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    last_auto_applet_ns_ = now;
+    neutral_until_ns_ = now + 250000000LL;  // 250 ms after the applet: neutral
+    const bool docked = appletGetOperationMode() == AppletOperationMode_Console;
+    for (size_t i = 0; i < kSlotCount; ++i) {
+      Slot& slot = *slots_[i];
+      padUpdate(&slot.pad);
+      const bool conn = !(i == 0 && docked) && padIsConnected(&slot.pad);
+      slot.disconnected_since_ns = 0;
+      slot.latched = 0;
+      slot.flick_latched = false;
+      slot.last_right_near = true;
+      slot.last_held = conn ? padGetButtons(&slot.pad) : 0;
+      slot.wait_applet_release = true;
+      slot.state.gamepad = {};
+      slot.state_changed = true;
+      if (conn != slot.connected) {
+        slot.connected = conn;
+        slot.id = conn ? DeviceId((uint64_t(++connection_counter_) << 32) | (kDeviceIdTag << 8) | i) : DeviceId::kInvalid;
+        slot.key_buttons = 0;
+        slot.repeat_state = RepeatState::kIdle;
+        slot.vibration_count = 0;
+      }
+    }
+    UpdateConsoleModeLocked();
+  }
+  applet_busy_.store(false, std::memory_order_release);
 }
 
 SwitchInputDriver::Slot* SwitchInputDriver::FindSlot(DeviceId id) {
@@ -1127,12 +1727,29 @@ void SwitchInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
   if (!initialized_) {
     return;
   }
-  std::lock_guard<std::mutex> lock(mutex_);
+  bool auto_pair = false;
+  std::unique_lock<std::mutex> lock(mutex_);
+  ConsoleMode mode = ConsoleMode::kDocked;
+  bool mode_to_wireless = false;
+  if (pairing_plan_) {  // port 694
+    for (size_t i = 0; i < kSlotCount; ++i) Poll(i);
+    const ConsoleMode prev_mode = console_mode_;
+    const bool was_known = console_mode_known_;
+    mode = UpdateConsoleModeLocked();
+    mode_to_wireless = was_known && prev_mode == ConsoleMode::kHandheld && mode != ConsoleMode::kHandheld;
+  }
   for (size_t i = 0; i < kSlotCount; ++i) {
-    Poll(i);
+    if (!pairing_plan_) Poll(i);
     const Slot& slot = *slots_[i];
     if (!slot.connected) {
       continue;
+    }
+    uint32_t player_num = i == 0 ? 0u : uint32_t(i - 1);
+    if (pairing_plan_) {  // port 694: the mode's own numbers (a slot the mode leaves out is no device)
+      player_num = AssignPlayerNumber(mode, i);
+      if (player_num == UINT32_MAX) {
+        continue;
+      }
     }
     DeviceInfo info;
     info.id = slot.id;
@@ -1154,8 +1771,30 @@ void SwitchInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
     info.synthetic = false;
     // ilomilo-nx (2026-11-25): the Switch's own player number (the handheld and No1 player 1, NoN player N), which
     // InputSystem makes the guest user (input_switch_player_numbers).
-    if (REXCVAR_GET(input_switch_player_numbers)) info.player_number = i == 0 ? 0u : uint32_t(i - 1);
+    if (REXCVAR_GET(input_switch_player_numbers) && !(i == 0 && REXCVAR_GET(input_switch_handheld_last)))  // port 748
+      info.player_number = player_num;
     out.push_back(std::move(info));
+  }
+  if (pairing_plan_) {  // port 694: no controller left after one was (or after leaving handheld mode): the applet
+    if (!out.empty()) {
+      had_connected_pad_ = true;
+    } else if ((had_connected_pad_ || mode_to_wireless) && mode != ConsoleMode::kHandheld &&
+               window_ui_.load(std::memory_order_acquire) && !applet_busy_.load(std::memory_order_acquire)) {
+      const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+      if (now - setup_ns_ >= 3000000000LL && now - last_auto_applet_ns_ >= 5000000000LL) {
+        last_auto_applet_ns_ = now;
+        had_connected_pad_ = false;
+        auto_pair = true;
+        REXLOG_INFO("[controllers] {} in {} mode with no pads connected: opening controller applet",
+                    mode_to_wireless ? "mode changed" : "all controllers disconnected", ConsoleModeName(mode));
+      }
+    }
+  }
+  lock.unlock();
+  if (auto_pair) {
+    RequestControllerApplet();
   }
 }
 
@@ -1287,6 +1926,17 @@ X_RESULT SwitchInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* v
                 : style == HidNpadStyleTag_NpadJoyLeft  ? "left Joy-Con"
                                                         : "right Joy-Con",
                 count, count == 1 ? "" : "s");
+  }
+
+  // Port 543 (wwe2k14-nx v1.0.1, input_rumble_shaped, off): the shaped path. The values go to the shaper thread (zeros
+  // while the SDK's menus have the input, as the pads' buttons read unpressed there); if that thread is not running
+  // the base's path below sends them as before.
+  if (vibration && ShapedRumbleOn()) {
+    const bool active = is_active();
+    if (Shaped().Set(npad_id, style, slot->vibration_handles.data(), slot->vibration_count,
+                     active ? uint16_t(vibration->left_motor_speed) : uint16_t(0),
+                     active ? uint16_t(vibration->right_motor_speed) : uint16_t(0)))
+      return X_ERROR_SUCCESS;
   }
 
   // See the vibration_sent comment in Slot: same value as the last one sent, nothing to do.

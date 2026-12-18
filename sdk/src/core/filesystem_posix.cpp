@@ -42,8 +42,17 @@
 #include <rex/string.h>
 
 #if defined(__SWITCH__)
+#include <switch.h>  // port 548: fsDirRead
 #include "guest_memory_switch.h"  // port 146: RexGmBase / RexGmSize, the guest window
 #endif
+
+// Port 548 (fnxf_xiii-2, 2026-11-18, its save menu: ~185 ms to mount each save's folder of 129 files): a folder's
+// names, types and sizes in one directory read on the Switch (filesystem.h ListFilesQuick).
+REXCVAR_DEFINE_BOOL(filesystem_quick_listing, true, "Filesystem",
+                    "Switch: a save or profile folder, and the content enumeration's folders, listed in one directory "
+                    "read (names, types and sizes; each file's times read from the disk the first time they are asked "
+                    "for). false: a stat per entry, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // renut-ultimate (2026-11-16, port 146; tw2de_nx's of 2026-10-26/27, the speed-up ON by default at the user's word): the Switch's
 // reads and writes through a host buffer (PosixFileHandle below). ON at the user's word ("port the speed ups as on by default").
@@ -661,6 +670,50 @@ bool GetInfo(const std::filesystem::path& path, FileInfo* out_info) {
     return true;
   }
   return false;
+}
+
+// Port 548 (fnxf_xiii-2, 2026-11-18): filesystem.h ListFilesQuick. On the Switch: an SD folder ("sdmc:/..." or "/...")
+// read as one directory (fsDirRead gives each entry's name, type and size), no request per entry. Any other path, a
+// path too long, the key off or any failure: ListFiles.
+std::vector<FileInfo> ListFilesQuick(const std::filesystem::path& path) {
+#if defined(__SWITCH__)
+  static const bool on = REXCVAR_GET(filesystem_quick_listing);
+  std::string p = path.string();
+  if (p.rfind("sdmc:", 0) == 0)
+    p.erase(0, 5);
+  FsFileSystem* fs = !on || p.empty() || p[0] != '/' ? nullptr : fsdevGetDeviceFileSystem("sdmc");
+  FsDir dir;
+  if (fs && p.size() < FS_MAX_PATH &&
+      R_SUCCEEDED(fsFsOpenDirectory(fs, p.c_str(), FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &dir))) {
+    std::vector<FileInfo> result;
+    std::vector<FsDirectoryEntry> entries(64);
+    bool ok = true;
+    for (;;) {
+      s64 got = 0;
+      if (R_FAILED(fsDirRead(&dir, &got, entries.size(), entries.data()))) {
+        ok = false;
+        break;
+      }
+      if (got <= 0)
+        break;
+      for (s64 i = 0; i < got && size_t(i) < entries.size(); ++i) {
+        const FsDirectoryEntry& e = entries[size_t(i)];
+        if (!std::strcmp(e.name, ".") || !std::strcmp(e.name, ".."))
+          continue;
+        FileInfo info{};
+        info.name = e.name;
+        info.path = path;
+        info.type = e.type == FsDirEntryType_Dir ? FileInfo::Type::kDirectory : FileInfo::Type::kFile;
+        info.total_size = info.type == FileInfo::Type::kFile && e.file_size > 0 ? size_t(e.file_size) : 0;
+        result.push_back(std::move(info));
+      }
+    }
+    fsDirClose(&dir);
+    if (ok)
+      return result;
+  }
+#endif
+  return ListFiles(path);
 }
 
 std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {

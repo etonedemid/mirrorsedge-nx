@@ -2592,6 +2592,26 @@ const std::array<std::pair<const uint32_t*, size_t>, 9> codes_conversion{{
   bool Present(rex::ui::Presenter* presenter, const TextureSwap& swap, uint32_t width,
                  uint32_t height) override {
     edram4_cleared_in_frame_.clear();  // redirected clear ordinals restart every frame
+    if (occ_zw_first_ != UINT32_MAX) {  // mirrorsedge_occlusion_real: where this frame's query boxes were drawn
+      const uint32_t v[6] = {occ_zw_first_, occ_zw_last_ - occ_zw_first_, occ_zw_ - occ_zw_last_,
+                             occ_col_first_, occ_col_last_ - occ_col_first_, occ_col_ - occ_col_last_};
+      for (int i = 0; i < 6; ++i) occ_where_[i] += v[i];
+      occ_depth_only_sum_ += occ_depth_only_;
+      if (++occ_where_frames_ == 300) {
+        const double n = occ_where_frames_;
+        REXLOG_INFO("[native] real occlusion: a frame's draws (300-frame mean) before the first query / between the "
+                    "queries / after the last: writing depth {:.0f} / {:.0f} / {:.0f}, colour testing depth only "
+                    "{:.0f} / {:.0f} / {:.0f}; depth-only (prepass) {:.0f}", occ_where_[0] / n, occ_where_[1] / n,
+                    occ_where_[2] / n, occ_where_[3] / n, occ_where_[4] / n, occ_where_[5] / n,
+                    occ_depth_only_sum_ / n);
+        occ_depth_only_sum_ = 0;
+        std::fill(std::begin(occ_where_), std::end(occ_where_), 0);
+        occ_where_frames_ = 0;
+      }
+    }
+    occ_zw_ = occ_col_ = occ_depth_only_ = 0;
+    occ_zw_first_ = UINT32_MAX;
+    occ_zw_last_ = occ_col_first_ = occ_col_last_ = 0;
     // The per-draw diagnostic window opens here, on the PM4 ring thread, which is the one that records the
     // draws. Inside the paint call it would be another thread and the window would catch an arbitrary piece
     // of the frame (33 of 500 shadow draws were measured).
@@ -2862,6 +2882,13 @@ const std::array<std::pair<const uint32_t*, size_t>, 9> codes_conversion{{
     // banjo_gpu_skip_dead_draws: nothing to draw (verify mode draws it and checks the write analysis afterwards).
     dead_draw_checking_ = false;
     if (occ_open_) ++occ_seen_;  // mirrorsedge_occlusion_real: the box draws are drawn, inside a query
+    else if (submission.registers) {
+      const uint32_t edram = submission.registers[gr::XE_GPU_REG_RB_MODECONTROL] & 7u;
+      const uint32_t dc = submission.registers[gr::XE_GPU_REG_RB_DEPTHCONTROL];
+      if ((edram == 4 || edram == 5) && (dc & 6) == 6) ++occ_zw_;
+      if (edram == 5 && (dc & 6) == 6) ++occ_depth_only_;
+      if (edram == 4 && (dc & 2) && !((dc & 6) == 6)) ++occ_col_;
+    }
     if (mode4 && submission.registers && !occ_open_ && DeadDrawEDRAM4(submission)) {
       static const bool verify = REXCVAR_GET(banjo_cpu_verify);
       if (!verify) {
@@ -10872,6 +10899,10 @@ const std::array<std::pair<const uint32_t*, size_t>, 9> codes_conversion{{
     namespace oc = ::me::occlusion;
     if (occlusion_ == VK_NULL_HANDLE) return;
     if (!end) {
+      if (occ_zw_first_ == UINT32_MAX) {
+        occ_zw_first_ = occ_zw_;
+        occ_col_first_ = occ_col_;
+      }
       occ_open_ = true;
       occ_incomplete_ = false;
       occ_seen_ = 0;
@@ -10888,6 +10919,8 @@ const std::array<std::pair<const uint32_t*, size_t>, 9> codes_conversion{{
       counted.frame = frame;
     }
     const uint32_t seq = counted.seq;
+    occ_zw_last_ = occ_zw_;
+    occ_col_last_ = occ_col_;
     if (!occ_open_) return;
     occ_open_ = false;
     oc::g_pairs.fetch_add(1, std::memory_order_relaxed);
@@ -11955,6 +11988,15 @@ const std::array<std::pair<const uint32_t*, size_t>, 9> codes_conversion{{
   VkQueryPool occlusion_ = VK_NULL_HANDLE;
   bool occ_open_ = false, occ_incomplete_ = false, occ_started_ = false;
   uint32_t occ_first_ = 0, occ_seen_ = 0;
+  // Where the query boxes sit in a frame (owner 2026-12-01: cop glows through a closed door with no margin): draws
+  // writing depth (depth-only or colour) and colour draws testing depth, outside queries, counted this frame, and the
+  // counts at the frame's first query begin and last query end. Summed over 300 frames for the log (Present).
+  uint32_t occ_zw_ = 0, occ_col_ = 0, occ_zw_first_ = UINT32_MAX, occ_col_first_ = 0, occ_zw_last_ = 0,
+           occ_col_last_ = 0;
+  uint64_t occ_where_[6] = {};
+  uint32_t occ_depth_only_ = 0;  // of occ_zw_: depth-only (EDRAM mode 5) draws, the prepass's
+  uint64_t occ_depth_only_sum_ = 0;
+  uint32_t occ_where_frames_ = 0;
   struct OccSeq {
     uint32_t seq = 0, frame = 0;
   };

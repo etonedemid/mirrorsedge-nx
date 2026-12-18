@@ -646,6 +646,13 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
           entry->block_list_.push_back({0, offset, block_size});
           remaining_size -= block_size;
           auto block_hash = GetBlockHash(block_index);
+          // Port 505 (dmc_devil-nx v1.0.1, 546fed5): a damaged chain's block without a hash entry ends the file's
+          // list (it read through a null pointer); the file keeps the blocks found, and the short length is reported
+          // below as before.
+          if (!block_hash) {
+            REXFS_ERROR("ReadSTFS: no block hash for file block 0x{:X}: its chain ends here", block_index);
+            break;
+          }
           block_index = block_hash->level0_next_block();
         }
 
@@ -674,6 +681,10 @@ StfsContainerDevice::Error StfsContainerDevice::ReadSTFS() {
     }
 
     auto block_hash = GetBlockHash(table_block_index);
+    if (!block_hash) {  // port 505: the directory table's chain ends at a block without a hash entry
+      REXFS_ERROR("ReadSTFS: no block hash for directory table block 0x{:X}: the table ends here", table_block_index);
+      break;
+    }
     table_block_index = block_hash->level0_next_block();
     if (table_block_index == kEndOfChain) {
       break;

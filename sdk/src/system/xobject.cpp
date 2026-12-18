@@ -9,10 +9,13 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <mutex>
 #include <vector>
+#include <rex/latched_switch.h>  // port 459
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/logging.h>  // port 534
 #include <rex/memory/utils.h>
 #include <rex/stream.h>
 #include <rex/system/thread_state.h>
@@ -20,6 +23,7 @@
 #include <rex/system/util/string_utils.h>  // For TranslateAnsiStringAddress
 #include <rex/system/wait_registry.h>
 #include <rex/system/xobject.h>
+#include <rex/system/stale_stash_rule.h>  // port 534 (tested)
 // #include <rex/kernel/xboxkrnl/private.h>  // TODO: JIT only
 #include <rex/system/xenumerator.h>
 #include <rex/system/xevent.h>
@@ -33,6 +37,42 @@
 #include <rex/sys_counters.h>
 
 #include "global_lock_spin.h"
+
+// Port 534 (wwe2k14-nx, its 7a289a92; rex/system/stale_stash_rule.h): a stashed handle is answered for an event,
+// mutant or semaphore header only when it names a live object of that kind; a critical section's initialisation clears
+// the wait list words (kernel/xboxkrnl/xboxkrnl_rtl.cpp).
+REXCVAR_DEFINE_BOOL(kernel_stale_stash_check, true, "Kernel",
+                    "A dispatcher header's stashed handle (memory that once held a kernel object) is used for an "
+                    "event, mutant or semaphore only when it names a live object of that kind, else a new object "
+                    "replaces it; a critical section's initialisation clears its stash, as the 360 kernel's does. "
+                    "false: any stash is used as it is (a reused section could signal another object)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 472: see SetMutexReleasedDuringGuestWaits (rex/system/xobject.h).
+namespace {
+thread_local std::mutex* t_mutex_released_during_waits = nullptr;
+// Gives the thread's mutex up for one blocking wait (none for a poll, which does not block).
+class GuestWaitRelease {
+ public:
+  explicit GuestWaitRelease(bool blocks) : mutex_(blocks ? t_mutex_released_during_waits : nullptr) {
+    if (mutex_)
+      mutex_->unlock();
+  }
+  ~GuestWaitRelease() {
+    if (mutex_)
+      mutex_->lock();
+  }
+  GuestWaitRelease(const GuestWaitRelease&) = delete;
+  GuestWaitRelease& operator=(const GuestWaitRelease&) = delete;
+
+ private:
+  std::mutex* mutex_;
+};
+}  // namespace
+
+void rex::system::SetMutexReleasedDuringGuestWaits(std::mutex* mutex) {
+  t_mutex_released_during_waits = mutex;
+}
 
 // Port 166 (from fnxf_xiii): a wait with an absolute timeout (a guest system time) waits until that time; it timed out
 // at once before (0 ms). A fix, so off by default here.
@@ -65,6 +105,8 @@ void rex::system::waitreg::WaitGuestCallers(uint32_t out[5]) {
     frame = prev;
   }
 }
+
+REXCVAR_DECLARE(bool, kernel_handle_lookup_striped);  // port 401: system/util/object_table.cpp
 
 namespace rex::system {
 
@@ -243,6 +285,7 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
                        uint64_t* opt_timeout) {
   ApplyGuestCoreLayoutAtWait();  // dishonored-nx (sa2-nx's; port 103)
   REX_SYS_CENSUS(rex::syscount::kCensusWait, 1);
+  if (type_ == Type::Mutant) REX_SYS_CENSUS(rex::syscount::kCensusMutantWait, 1);  // port 405
   auto wait_handle = GetWaitHandle();
   if (!wait_handle) {
     // Object doesn't support waiting.
@@ -257,7 +300,18 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
   // blur-nx (2026-11-14, rex/system/wait_registry.h): the stall dumps' record of a blocked wait (polls are not marked).
   waitreg::Begin(handles_.empty() ? 0u : uint32_t(handles_[0]), uint32_t(type_), 1, waitreg::kWaitOne,
                  opt_timeout ? int64_t(timeout_ms.count()) : -1);
-  auto result = rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
+  // Port 592 (Theft4-NX U45): the object's guest address (an event inside a guest critical section: the dump names the
+  // section's owner) and this thread's KTHREAD, while the watchdog notes the waits (timeout 0: Begin noted nothing).
+  if (waitreg::ObjectNotesOn() && timeout_ms.count() != 0) [[unlikely]] {
+    XThread* self = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+    waitreg::NoteObjectSlow(guest_object_ptr_,
+                            guest_object_ptr_ ? memory()->TranslateVirtual<const uint8_t*>(guest_object_ptr_) : nullptr,
+                            self ? self->guest_object() : 0u);
+  }
+  auto result = [&] {
+    const GuestWaitRelease release(timeout_ms.count() != 0);  // port 472
+    return rex::thread::Wait(wait_handle, alertable ? true : false, timeout_ms);
+  }();
   waitreg::End();
   XThread::CheckTitleTermination();
   // blur-nx (2026-11-13, #57 / #34's census, PC): polls, and their timeouts.
@@ -286,6 +340,10 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
                                 uint32_t processor_mode, uint32_t alertable,
                                 uint64_t* opt_timeout) {
   ApplyGuestCoreLayoutAtWait();  // dishonored-nx (sa2-nx's; port 103)
+  if (wait_object->type() == Type::Event) {  // port 405: thread_event_pulse_exact's arm acts on these
+    REX_SYS_CENSUS(rex::syscount::kCensusSignalWaitEvent, 1);
+    REX_SYS_SWITCH_COUNT(rex::syscount::kSwitchSignalWaitEvent, 1);
+  }
   auto timeout_ms = opt_timeout ? std::chrono::milliseconds(chrono::Clock::ScaleGuestDurationMillis(
                                       TimeoutTicksToMs(*opt_timeout)))
                                 : std::chrono::milliseconds::max();
@@ -295,9 +353,11 @@ X_STATUS XObject::SignalAndWait(XObject* signal_object, XObject* wait_object, ui
                         signal_object->type() == Type::Event ? uint32_t(waitreg::kSet) : uint32_t(waitreg::kRelease));
   waitreg::Begin(wait_object->handles_.empty() ? 0u : uint32_t(wait_object->handles_[0]), uint32_t(wait_object->type_), 1,
                  waitreg::kSignalAndWait, opt_timeout ? int64_t(timeout_ms.count()) : -1);
-  auto result =
-      rex::thread::SignalAndWait(signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
-                                 alertable ? true : false, timeout_ms);
+  auto result = [&] {
+    const GuestWaitRelease release(timeout_ms.count() != 0);  // port 472
+    return rex::thread::SignalAndWait(signal_object->GetWaitHandle(), wait_object->GetWaitHandle(),
+                                      alertable ? true : false, timeout_ms);
+  }();
   waitreg::End();
   switch (result) {
     case rex::thread::WaitResult::kSuccess:
@@ -345,8 +405,10 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
                  count == 0 ? 0u : uint32_t(objects[0]->type_), count, wait_type ? waitreg::kWaitAny : waitreg::kWaitAll,
                  opt_timeout ? int64_t(timeout_ms.count()) : -1);
   if (wait_type) {
-    auto result =
-        rex::thread::WaitAny(wait_handles, count, alertable ? true : false, timeout_ms);
+    auto result = [&] {
+      const GuestWaitRelease release(timeout_ms.count() != 0);  // port 472
+      return rex::thread::WaitAny(wait_handles, count, alertable ? true : false, timeout_ms);
+    }();
     waitreg::End();
     XThread::CheckTitleTermination();
     switch (result.first) {
@@ -367,8 +429,10 @@ X_STATUS XObject::WaitMultiple(uint32_t count, XObject** objects, uint32_t wait_
         return X_STATUS_UNSUCCESSFUL;
     }
   } else {
-    auto result =
-        rex::thread::WaitAll(wait_handles, count, alertable ? true : false, timeout_ms);
+    auto result = [&] {
+      const GuestWaitRelease release(timeout_ms.count() != 0);  // port 472
+      return rex::thread::WaitAll(wait_handles, count, alertable ? true : false, timeout_ms);
+    }();
     waitreg::End();
     XThread::CheckTitleTermination();
     switch (result) {
@@ -440,6 +504,31 @@ void XObject::SetNativePointer(uint32_t native_ptr, bool uninitialized) {
   guest_object_ptr_ = native_ptr;
 }
 
+namespace {
+
+// Port 534: the stash rule's kind of an XObject (null: none).
+StashKind StashKindOfObject(const XObject* object) {
+  if (!object)
+    return StashKind::kUnchecked;
+  switch (object->type()) {
+    case XObject::Type::Event:
+      return StashKind::kEvent;
+    case XObject::Type::Mutant:
+      return StashKind::kMutant;
+    case XObject::Type::Semaphore:
+      return StashKind::kSemaphore;
+    default:
+      return StashKind::kUnchecked;
+  }
+}
+
+bool StaleStashCheckOn() {
+  static const bool on = REXCVAR_GET(kernel_stale_stash_check);
+  return on;
+}
+
+}  // namespace
+
 object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* native_ptr,
                                              int32_t as_type) {
   assert_not_null(native_ptr);
@@ -454,9 +543,35 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
   // We identify this by setting wait_list_flink to a magic value. When set,
   // wait_list_blink will hold a handle to our object.
 
-  auto global_lock = AcquireGlobalSpin(rex::thread::global_critical_region::mutex());
-
   auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
+  // Port 401 (sleeping-dogs-nx; with kernel_handle_lookup_striped, off): a header that already carries the stashed
+  // handle's signature (StashHandle publishes it with a release store after the handle) is answered without the global
+  // critical region.
+  static std::atomic<int8_t> lock_free_latch{0};  // port 459: latched without a guard
+  const bool lock_free = ::rex::LatchedFlag(lock_free_latch, [&] { return bool(REXCVAR_GET(kernel_handle_lookup_striped)); });
+  constexpr uint32_t kSigBe = rex::byte_swap(static_cast<uint32_t>(kXObjSignature));
+  if (lock_free && (reinterpret_cast<uintptr_t>(header) & 3u) == 0u) {
+#if defined(__GNUC__) || defined(__clang__)
+    const uint32_t flink_be =
+        __atomic_load_n(reinterpret_cast<const uint32_t*>(&header->wait_list_flink),
+                        __ATOMIC_ACQUIRE);
+#else
+    const uint32_t flink_be =
+        std::atomic_ref<const uint32_t>(*reinterpret_cast<const uint32_t*>(&header->wait_list_flink))
+            .load(std::memory_order_acquire);
+#endif
+    if (flink_be == kSigBe) {
+      uint32_t handle = header->wait_list_blink;
+      auto object = kernel_state->object_table()->LookupObject<XObject>(handle);
+      // Port 534: a stash of the wrong kind, or naming nothing, goes to the locked path below, which replaces it.
+      const int32_t kind_type = as_type == -1 ? int32_t(header->type) : as_type;
+      if (StashAnswers(StaleStashCheckOn(), StashKindOfHeader(kind_type), bool(object),
+                       StashKindOfObject(object.get())))
+        return object;
+    }
+  }
+
+  auto global_lock = AcquireGlobalSpin(rex::thread::global_critical_region::mutex());
 
   if (as_type == -1) {
     as_type = header->type;
@@ -464,14 +579,23 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state, void* na
 
   if (header->wait_list_flink == kXObjSignature) {
     // Already initialized.
-    // TODO: assert if the type of the object != as_type
     uint32_t handle = header->wait_list_blink;
     auto object = kernel_state->object_table()->LookupObject<XObject>(handle);
-
-    // TODO(benvanik): assert nothing has been changed in the struct.
-    return object;
-  } else {
-    // First use, create new.
+    // Port 534 (wwe2k14-nx, kernel_stale_stash_check): an event, mutant or semaphore header's stash is answered only
+    // when it names a live object of that kind. Memory that once held a kernel object keeps its stash when the game
+    // places a new one there without initialising it through the kernel, and the typed callers cast without checking
+    // (WWE 2K14: a critical section's release signalled another object, a deadlock; then an XEvent::Set ran a file
+    // handle's Read). Otherwise a new object replaces the stash below.
+    if (StashAnswers(StaleStashCheckOn(), StashKindOfHeader(as_type), bool(object), StashKindOfObject(object.get())))
+      return object;
+    static std::atomic<uint32_t> replaced{0};
+    if (replaced.fetch_add(1, std::memory_order_relaxed) < 16)
+      REXKRNL_WARN("[kobj] stale stashed handle {:08X} (object type {}) on a type {} header: a new object replaces it "
+                   "(kernel_stale_stash_check)",
+                   handle, object ? uint32_t(object->type()) : 0u, as_type);
+  }
+  {
+    // First use (or a stale stash), create new.
     // https://www.nirsoft.net/kernel_struct/vista/KOBJECTS.html
     XObject* object = nullptr;
     switch (as_type) {

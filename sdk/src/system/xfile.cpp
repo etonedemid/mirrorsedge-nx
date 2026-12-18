@@ -9,7 +9,9 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>  // port 630: std::min
 #include <rex/cvar.h>
+#include <rex/filesystem/read_filter.h>  // port 630
 #include <rex/filesystem/vfs.h>
 #include <rex/logging.h>
 #include <rex/math.h>
@@ -176,6 +178,15 @@ X_STATUS XFile::ReadInternal(uint32_t buffer_guest_address, uint32_t buffer_leng
                   buffer_length),
               size_t(byte_offset), &bytes_read);
           if (XSUCCEEDED(result)) {
+            // Port 630 (nier-nx, rex/filesystem/read_filter.h): the app's filter sees the bytes read, before the watches.
+            if (const auto filter = rex::filesystem::GetReadFilter(); filter && bytes_read && file_->entry()) {
+              filter(*file_->entry(), byte_offset,
+                     std::span<uint8_t>(buffer_physical_heap
+                                            ? memory()->TranslatePhysical(
+                                                  buffer_physical_heap->GetPhysicalAddress(buffer_guest_address))
+                                            : memory()->TranslateVirtual(buffer_guest_address),
+                                        std::min<size_t>(bytes_read, buffer_length)));
+            }
             if (buffer_physical_heap) {
               buffer_physical_heap->TriggerCallbacks(
                   rex::thread::global_critical_region::AcquireDirect(), buffer_guest_address,

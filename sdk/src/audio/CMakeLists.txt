@@ -6,6 +6,7 @@ add_library(rexaudio OBJECT
     audio_driver.cpp
     audio_system.cpp
     downmix.cpp
+    wma_player.cpp
     xma_context.cpp
     xmo_opus.cpp  # culdcept-nx (2026-11-20): Opus for NAME.xmo / NAME.xmop frames (base port 259)
     xma_decoder.cpp

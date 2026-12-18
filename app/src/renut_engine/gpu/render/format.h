@@ -148,6 +148,9 @@ plume::RenderFormat DepthTargetFormat();
 // banjo-nx (2026-10-19, banjo_deko3d_depth24): the host format of a depth target of D3D format 'd3d_format': 24-bit
 // unorm with stencil (4 bytes a pixel, the Xenos D24S8's own) for D24S8 on deko3d, else DepthTargetFormat().
 plume::RenderFormat DepthTargetFormat(u32 d3d_format);
+// Port 543 (wwe2k14-nx v1.0.1, banjo_deko3d_float_depth_unorm24, off, not exact): a D24FS8 depth target is made D24S8's
+// 24-bit unorm too (deko3d with banjo_deko3d_depth24 only). The view-format check in surfaces.cpp reads it too.
+bool FloatDepthAsUnormOn();
 
 plume::RenderBlend ConvertBlendFactor(u32 factor);
 plume::RenderBlendOperation ConvertBlendOp(u32 op);

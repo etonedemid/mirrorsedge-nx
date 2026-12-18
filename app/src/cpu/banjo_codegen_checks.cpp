@@ -49,6 +49,34 @@ REXCVAR_DEFINE_BOOL(banjo_diag_runtime_census, false, "Banjo/Enhancements",
                     "10 s report")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 425 (2026-11-30; Theft4-NX's per-site stack-forward lines, its U5a commit 5000be55): the stack-forward and
+// call-reload mismatch hooks' calling sites. The guest address alone does not say which forwarded load was wrong
+// (Theft4 in GTA IV: one stack slot, 60,434 differences in 120 s, all in the first 16 lines). Each new site (the hook's
+// return address: in the generated function or copy whose check it was) is logged once, up to 32 a hook, beside the
+// count-capped lines; the hook's own address is the anchor (its symbol in renut.pdb, or the NRO's map, gives the
+// image's offset), as the stale readers' census does. Diagnostic only (the lines), no key.
+namespace {
+struct MismatchSites {
+  static constexpr uint32_t kMax = 32;
+  std::mutex mutex;
+  const void* site[kMax] = {};
+  std::atomic<uint32_t> count{0};
+};
+MismatchSites g_stack_fwd_sites, g_call_fwd_sites;
+// True the first time 'site' is seen, for the first kMax sites; once kMax are kept, no lock is taken.
+bool NewMismatchSite(MismatchSites& t, const void* site) {
+  if (t.count.load(std::memory_order_acquire) >= MismatchSites::kMax) return false;
+  std::lock_guard<std::mutex> lock(t.mutex);
+  const uint32_t n = t.count.load(std::memory_order_relaxed);
+  if (n >= MismatchSites::kMax) return false;
+  for (uint32_t i = 0; i < n; ++i)
+    if (t.site[i] == site) return false;
+  t.site[n] = site;
+  t.count.store(n + 1, std::memory_order_release);
+  return true;
+}
+}  // namespace
+
 #if !REX_PLATFORM_SWITCH
 
 extern "C" {
@@ -266,8 +294,14 @@ extern "C" void RexLrWriteMismatch(unsigned long long held, unsigned long long w
 
 // sasrt-nx (2026-11-12, its idea 2; port 121): a vector load tools/stack_forward.py forwards from four stores read
 // something else for real (REX_STACK_FWD_VERIFY: the hooked builds compare each forward with the real load).
-extern "C" void RexStackFwdMismatch(unsigned address) noexcept {
+// Port 425: noinline, so the return address is the generated code's; each new one logged once (NewMismatchSite).
+extern "C" [[gnu::noinline]] void RexStackFwdMismatch(unsigned address) noexcept {
   ::me::native::VerifyDifference();
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_stack_fwd_sites, site)) {  // port 425
+    REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: a new site, return address {} (RexStackFwdMismatch at "
+                 "{:#x}; the stack slot at {:08X})",
+                 site, reinterpret_cast<uintptr_t>(&RexStackFwdMismatch), address);
+  }
   if (g_stack_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
     REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: the vector load of the stack slot at {:08X} does not read "
                  "the four words its stores wrote (tools/stack_forward.py)",
@@ -276,9 +310,15 @@ extern "C" void RexStackFwdMismatch(unsigned address) noexcept {
 }
 
 // ssasr-nx (2026-11-27, loads batch, idea 4): a guest reload after a call tools/call_reloads.py forwards read something
-// else for real (the callee's write summary, or the block's records, wrong).
-extern "C" void RexCallFwdMismatch(unsigned address, unsigned long long kept, unsigned long long loaded) noexcept {
+// else for real (the callee's write summary, or the block's records, wrong). Port 425: its sites as the stack forwards'.
+extern "C" [[gnu::noinline]] void RexCallFwdMismatch(unsigned address, unsigned long long kept,
+                                                     unsigned long long loaded) noexcept {
   ::me::native::VerifyDifference();
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_call_fwd_sites, site)) {  // port 425
+    REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: a new site, return address {} (RexCallFwdMismatch "
+                 "at {:#x}; the reload of {:08X}: {:X}, kept {:X})",
+                 site, reinterpret_cast<uintptr_t>(&RexCallFwdMismatch), address, loaded, kept);
+  }
   if (g_call_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
     REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: the reload of {:08X} after a call reads {:X}, the "
                  "value kept from before the call is {:X} (tools/call_reloads.py)",
@@ -493,6 +533,13 @@ void RuntimeCensusReport(int seconds) {
               "objects looked up {:.0f}; timestamp ticks {:.0f}",
               clock, clock_blocked, enter, recursive, try_enter, cs_wait, set, sem, wait, lookup, lookup_blocked,
               native, stamp);
+  // renut-ultimate (2026-11-30, port 405): what ports 403 and 404 act on (401 and 402: the handle lookups and the
+  // critical-section waits above; the Switch's own case of 404 is its profiler's system line).
+  const double mutant_wait = per_s(kCensusMutantWait), mutant_release = per_s(kCensusMutantRelease);
+  const double pulse = per_s(kCensusEventPulse), sigwait_event = per_s(kCensusSignalWaitEvent);
+  REXLOG_INFO("[census] threading per second: mutant waits {:.0f}, releases {:.0f} (thread_mutant_acquire_fast); "
+              "PulseEvent {:.1f}, SignalObjectAndWait on an event {:.1f} (thread_event_pulse_exact)",
+              mutant_wait, mutant_release, pulse, sigwait_event);
 }
 
 }  // namespace
@@ -640,7 +687,14 @@ std::atomic<uint64_t> g_stack_fwd_mismatches{0};
 std::atomic<uint64_t> g_call_fwd_mismatches{0};
 }
 
-extern "C" void RexCallFwdMismatch(unsigned address, unsigned long long kept, unsigned long long loaded) noexcept {
+// Port 425: the sites as on the PC (NewMismatchSite; noinline for the return address).
+extern "C" [[gnu::noinline]] void RexCallFwdMismatch(unsigned address, unsigned long long kept,
+                                                     unsigned long long loaded) noexcept {
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_call_fwd_sites, site)) {
+    REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: a new site, return address {} (RexCallFwdMismatch "
+                 "at {:#x}; the reload of {:08X}: {:X}, kept {:X})",
+                 site, reinterpret_cast<uintptr_t>(&RexCallFwdMismatch), address, loaded, kept);
+  }
   if (g_call_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
     REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: the reload of {:08X} after a call reads {:X}, the "
                  "value kept from before the call is {:X} (tools/call_reloads.py)",
@@ -648,7 +702,12 @@ extern "C" void RexCallFwdMismatch(unsigned address, unsigned long long kept, un
   }
 }
 
-extern "C" void RexStackFwdMismatch(unsigned address) noexcept {
+extern "C" [[gnu::noinline]] void RexStackFwdMismatch(unsigned address) noexcept {
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_stack_fwd_sites, site)) {  // port 425
+    REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: a new site, return address {} (RexStackFwdMismatch at "
+                 "{:#x}; the stack slot at {:08X})",
+                 site, reinterpret_cast<uintptr_t>(&RexStackFwdMismatch), address);
+  }
   if (g_stack_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
     REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: the vector load of the stack slot at {:08X} does not read "
                  "the four words its stores wrote (tools/stack_forward.py)",

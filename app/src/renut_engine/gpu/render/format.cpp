@@ -8,6 +8,18 @@
 #include "renut_engine/gpu/ultimate.h"  // renut-ultimate: Fixed16FloatOn
 
 #include <cstring>
+// Port 530 (mw3-nx v1.0.1, its Round 8): SwapEndian's loops take 16 bytes at a time with NEON's byte reverses on the
+// Switch (the same permutation as the 8-byte loops after them, which finish the rest). RENUT_NEON_SWAP=0 at build
+// time: the 8-byte loops only, as before.
+#ifndef RENUT_NEON_SWAP
+#define RENUT_NEON_SWAP 1
+#endif
+#if defined(__aarch64__) && RENUT_NEON_SWAP
+#include <arm_neon.h>
+#define RENUT_NEON_SWAP_ON 1
+#else
+#define RENUT_NEON_SWAP_ON 0
+#endif
 
 #include <rex/cvar.h>
 
@@ -19,6 +31,15 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_native_16bit, true, "Banjo/Renut",
                     "expanded on the CPU to RGBA8 at upload, twice the memory and the GPU's reads, as before. deko3d only")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 543 (wwe2k14-nx v1.0.1, its e62b532c, wwe2k14_depth_unorm24; hardened): off, not exact.
+REXCVAR_DEFINE_BOOL(banjo_deko3d_float_depth_unorm24, false, "Banjo/Renut",
+                    "wwe2k14-nx (NOT exact, deko3d only, needs banjo_deko3d_depth24): a D24FS8 (20e4 float, D3D format "
+                    "23) depth target as 24-bit unorm with stencil (D24_UNORM_S8_UINT, 4 bytes a sample) instead of "
+                    "D32_FLOAT_S8_UINT (8): WWE 2K14's scene depth, GPU 22.1 -> 19.6-20.6 ms. What the game writes is "
+                    "rounded to 1/2^24 steps and clamped to 0-1 (the float's finer steps near 0 and values over 1 are "
+                    "lost: precision near the near plane of a non-reversed depth). false: 32-bit float, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace renut::gpu {
 
 namespace {
@@ -28,6 +49,12 @@ bool Native16Bit() {
   return on;
 }
 }  // namespace
+
+// Port 543: see banjo_deko3d_float_depth_unorm24 above. Also false off deko3d (the other backends keep the float).
+bool FloatDepthAsUnormOn() {
+  static const bool on = IsDeko3D() && REXCVAR_GET(banjo_deko3d_float_depth_unorm24);
+  return on;
+}
 
 // sasrt-nx (2026-11-11, port 75; its formats batch, row 38 and the diagnostic): the 32-bit float formats the Xenos
 // cannot filter (renut_float32_point_filter), and the formats' names for renut_diag_formats' lines.
@@ -121,7 +148,10 @@ plume::RenderFormat DepthTargetFormat(u32 d3d_format) {
   // banjo-nx (2026-10-19, banjo_deko3d_depth24): the Xenos stores D24S8 depth as 24-bit unorm; a host Z24S8 target
   // holds the same values (a resolve or a fetch gives the unorm as a float, as the Xenos's does) in half the bytes of
   // D32_FLOAT_S8_UINT. The 20e4 float format (D24FS8) has no host equivalent and stays 32-bit float.
-  if ((d3d_format & 0x3F) == u32(GpuTextureFormat::Fmt24_8) && IsDeko3D() && banjo::renut_gpu::Depth24On())
+  // Port 543 (wwe2k14-nx v1.0.1, its e62b532c; banjo_deko3d_float_depth_unorm24, off): D24FS8 (format 23) the same.
+  const u32 f = d3d_format & 0x3F;
+  if ((f == u32(GpuTextureFormat::Fmt24_8) || (f == u32(GpuTextureFormat::Fmt24_8_Float) && FloatDepthAsUnormOn())) &&
+      IsDeko3D() && banjo::renut_gpu::Depth24On())
     return plume::RenderFormat::D24_UNORM_S8_UINT;
   return DepthTargetFormat();
 }
@@ -467,6 +497,10 @@ void SwapEndian(u32 endian, const void *src, void *dst, size_t bytes) {
   size_t i = 0;
   switch (endian & 3) {
   case 1:  // 8in16
+#if RENUT_NEON_SWAP_ON
+    for (; i + 16 <= bytes; i += 16)
+      vst1q_u8(d + i, vrev16q_u8(vld1q_u8(s + i)));
+#endif
     for (; i + 8 <= bytes; i += 8) {
       uint64_t v;
       std::memcpy(&v, s + i, 8);
@@ -480,6 +514,10 @@ void SwapEndian(u32 endian, const void *src, void *dst, size_t bytes) {
     }
     break;
   case 2:  // 8in32
+#if RENUT_NEON_SWAP_ON
+    for (; i + 16 <= bytes; i += 16)
+      vst1q_u8(d + i, vrev32q_u8(vld1q_u8(s + i)));
+#endif
     for (; i + 8 <= bytes; i += 8) {
       uint64_t v;
       std::memcpy(&v, s + i, 8);
@@ -495,6 +533,10 @@ void SwapEndian(u32 endian, const void *src, void *dst, size_t bytes) {
     }
     break;
   case 3:  // 16in32
+#if RENUT_NEON_SWAP_ON
+    for (; i + 16 <= bytes; i += 16)
+      vst1q_u8(d + i, vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(vld1q_u8(s + i)))));
+#endif
     for (; i + 8 <= bytes; i += 8) {
       uint64_t v;
       std::memcpy(&v, s + i, 8);

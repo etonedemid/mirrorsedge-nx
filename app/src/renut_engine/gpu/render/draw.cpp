@@ -2,16 +2,26 @@
  * @file    gpu/render/draw.cpp
  */
 #include "renut_engine/gpu/render/draw.h"
+#include "renut_engine/gpu/render/oob_triangles.h"  // ssasr-nx (ssasr_oob_triangles; port 394)
+#include "renut_engine/gpu/render/texture_layout.h"  // ssasr-nx (2026-11-28): TiledOffset2D (small readbacks)
+#include "renut_engine/gpu/render/texture_int_rule.h"  // port 569
+#include "renut_engine/gpu/render/render_thread_rules.h"  // ports 570-572 (pgr4-nx)
 #include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 #include "renut_engine/gpu/render/smaa.h"
+#include "renut_engine/gpu/render/fxaa.h"  // pgr4-nx (2026-12-11, FXAA: renut_aa_*)
 #include "renut_engine/gpu/render/ui_scale.h"  // banjo-nx (2026-10-21, internal resolution)  // banjo-nx (2026-10-21): banjo_renut_smaa
+
+#if defined(__aarch64__)
+#include <arm_acle.h>  // port 637: __crc32cd
+#endif
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <atomic>
 #include <bit>
+#include <cfenv>  // ssasr-nx (2026-12-01): PushPreshaderLocked's rounding mode
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -42,6 +52,8 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 
 #include "renut_engine/gpu/backend/backend.h"
 #include "renut_engine/gpu/backend/gpu_profile.h"
+#include "renut_engine/gpu/backend/render_thread.h"  // port 549: render_thread::Drain
+#include <rex/kernel/xboxkrnl/io_hooks.h>  // port 549: SetBeforeReadHook
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/d3d/d3d_native.h"  // banjo-nx (2026-11-23): the predication words (banjo_renut_diag_tile_twins)
@@ -51,6 +63,12 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/guest/guest_records.h"
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/render/pipeline.h"
+#include "renut_engine/gpu/render/interval_memo_gate.h"  // port 760 (tested: tools/tests/interval_memo_gate_test.cpp)
+#include "renut_engine/gpu/render/stream_cache_math.h"  // ports 514-515 (tested: tools/tests/stream_cache_math_test.cpp)
+#include "renut_engine/gpu/render/tile_rules.h"  // port 546 (tested: tools/tests/tile_rules_test.cpp)
+#include "renut_engine/gpu/render/read_wait_rule.h"  // port 549 (tested: tools/tests/read_wait_rule_test.cpp)
+#include "renut_engine/gpu/render/edram_stencil_rule.h"  // port 550 (tested: tools/tests/edram_stencil_rule_test.cpp)
+#include "renut_engine/gpu/render/fetch_by_base.h"  // port 544 (tested: tools/tests/fetch_by_base_test.cpp)
 #include "renut_engine/gpu/guest/resources.h"
 #include "renut_engine/gpu/render/shader_library.h"  // banjo-nx: ShaderBoolSpecMask
 #include "renut_engine/gpu/render/surfaces.h"
@@ -97,8 +115,9 @@ REXCVAR_DEFINE_BOOL(asura_shadow_dirty_rect, false, "Banjo/Renut",
                     "(asura-nx; not exact). false: as before. Read at start")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 static inline bool AsuraShadowDirtyRectOn() {
+  RENUT_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsAsuraShadowDirtyRectOn);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(asura_shadow_dirty_rect);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsAsuraShadowDirtyRectOn, on);
 }
 // sasrt-nx (2026-11-08): renut-ultimate's keys this file reads (defined in gpu/ultimate.cpp).
 REXCVAR_DECLARE(bool, sasrt_renut_texture_memo_fetch_only);
@@ -113,6 +132,13 @@ REXCVAR_DEFINE_BOOL(banjo_renut_diag_no_stream_convert, false, "Banjo/Renut",
 REXCVAR_DEFINE_STRING(banjo_renut_diag_stream_dump_vs, "", "Banjo/Renut",
                       "Diagnostic: log the vertex streams of draws with this vertex shader (hex hash): guest and "
                       "converted words of the first vertices ([streamdump], first 16 binds)");
+// Port 444 (2026-11-30; Theft4-NX's U12 / U13, the audit's F6): see LogPsConstants.
+REXCVAR_DEFINE_STRING(renut_diag_ps_constants, "", "Renut",
+                      "Diagnostic: \"HASH:FIRST-LAST\" logs every 5 s the float constants FIRST..LAST (0-255) the draws "
+                      "of pixel shader HASH (hex) read, as the game wrote them ([psconst]), then that shader's texture "
+                      "slots as the draw binds them ([pstex]); empty: off. While set, every draw takes the full path, "
+                      "as with the draw log (slower: not for timing runs)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(banjo_renut_diag_draw_log_s, 0, "Banjo/Renut",
                      "Diagnostic: this many seconds after the first draw, log every draw of the next two frames "
                      "([drawlog]: shaders, counts, target, state; 0 = off)");
@@ -128,6 +154,37 @@ REXCVAR_DEFINE_BOOL(banjo_renut_tile_screen_viewports, true, "Banjo/Renut",
                     "tile's screen rect keeps its screen coordinates (as the GPU's per-tile window offset does); off, "
                     "every one-tile draw smaller than the target is moved by its tile's corner (N&B's per-tile command "
                     "buffers), which put Katamari's collection objects of columns 2 and 4 off their cells");
+// Port 546 (fnxf_xiii-2, 2026-11-10; hardened): a one-tile draw with the viewport transform off.
+REXCVAR_DEFINE_BOOL(renut_tile_window_coords, true, "Renut",
+                    "Renut's renderer, predicated tiling: a draw predicated to one tile with the viewport transform off "
+                    "(PA_CL_VTE_CNTL's scale and offset bits all 0) keeps its positions as screen coordinates: they are "
+                    "window coordinates, which the GPU's per-tile window offset already places. Off: moved by its tile's "
+                    "corner as a tile-local draw (FF XIII-2's post passes showed the left half of the picture twice)");
+// Port 549 (fnxf_xiii-2, 2026-11-10; render/read_wait_rule.h): file reads into memory the GPU's exports write.
+REXCVAR_DEFINE_BOOL(renut_read_waits_exports, false, "Renut",
+                    "A file read into guest memory first runs the render queue and waits for the memexports pending over "
+                    "its buffer (only while export draws were recorded in the last 2 s): the console's kernels were done "
+                    "long before the game reused the memory (FF XIII-2's save cards showed over the next picture). Off "
+                    "by default: each such read waits for the render thread. false: read at once, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 550 (fnxf_xiii-2, 2026-11-26; render/edram_stencil_rule.h): a depth target's stencil from the colour over its
+// EDRAM.
+REXCVAR_DEFINE_BOOL(renut_edram_stencil, true, "Renut",
+                    "deko3d renderer: before a stencil-tested draw with only a depth target, when a colour target over "
+                    "the same EDRAM was written after that target's stencil last was, the stencil is taken from the "
+                    "colour's red (the 360's D24S8 word keeps its stencil where an 8-bit colour word keeps its red: FF "
+                    "XIII-2's brightness histogram). Same width, scale and size, single-sampled 8-bit RGBA colour only. "
+                    "false: that stencil left as the host has it (0 unless the game wrote it)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 611 (pgr4-nx, 2026-12-08): the census of the features that cost every draw and act on few games
+// (ActedCensusReport, below; tools/acted_census.py reads the lines).
+REXCVAR_DEFINE_BOOL(renut_acted_census, true, "Renut",
+                    "Every 10 s, a '[census] acted since the start' line: how often renut_edram_stencil and "
+                    "sasrt_gpu_skip_cull_both acted in this run, 0 included ('off' when not live here). "
+                    "tools/acted_census.py reads every log of a game: a key that never acted in any goes off in its "
+                    "toml (each costs every draw: pgr4-nx measured ~1.4 % and ~0.4 % of its render thread). false: "
+                    "no line")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // katamari-nx (2026-11-24, the collection screen's columns 2 and 4): the tiles set and the draws taken as one tile's.
 REXCVAR_DEFINE_INT32(katamari_diag_tiles, 0, "Katamari/Debug",
                      "Diagnostic: log this many tile sets (BeginTiling's rects) and draws PredicatedTile takes as one "
@@ -135,6 +192,9 @@ REXCVAR_DEFINE_INT32(katamari_diag_tiles, 0, "Katamari/Debug",
 
 REXCVAR_DEFINE_STRING(banjo_renut_diag_blend_skip_exclude, "", "Banjo/Renut",
                       "Diagnostic: pixel shader hashes (hex, comma separated) banjo_gpu_blend_skip leaves alone");
+REXCVAR_DEFINE_STRING(banjo_renut_diag_skip_shaders, "", "Banjo/Renut",
+                      "Diagnostic: the draws of these vertex or pixel shaders (hex hashes, comma separated) are left "
+                      "out, to find which draw paints something");
 
 // banjo-nx (2026-10-20, from sa2-nx): see DrawStateLocked.
 REXCVAR_DEFINE_BOOL(banjo_renut_chain_reuse, true, "Banjo/Enhancements",
@@ -181,9 +241,10 @@ REXCVAR_DEFINE_BOOL(deadpool_rs_key_words, true, "Banjo/Enhancements",
                     "depth target (or a dropped one), the bools only through the shaders' BoolSpecMask. A draw that "
                     "changes other bits keeps its pipeline instead of making its key again. false: every bit, the base's")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-inline bool RsKeyWordsOn() {
+RENUT_SWITCH_HOT(RsKeyWordsOn, ::banjo::renut_gpu::kDsRsKeyWords)  // pgr4-nx (2026-12-09, the inlining pass)
+bool RsKeyWordsOn_slow_() {
   static const bool on = REXCVAR_GET(deadpool_rs_key_words);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRsKeyWords, on);
 }
 REXCVAR_DEFINE_BOOL(banjo_renut_texture_defaults_copy, true, "Banjo/Enhancements",
                     "Renut's renderer: a draw's default texture and sampler words are one copy of a block made once")
@@ -196,9 +257,10 @@ REXCVAR_DEFINE_BOOL(deadpool_whole_sparse_streams, false, "Banjo/Renut",
                     "gives it) and a stride-0 stream as one vertex at stride 0, instead of giving the draw to the per-draw "
                     "conversion. false: the base's path")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-inline bool SparseStreamsOn() {
+RENUT_SWITCH_HOT(SparseStreamsOn, ::banjo::renut_gpu::kDsSparseStreams)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SparseStreamsOn_slow_() {
   static const bool on = REXCVAR_GET(deadpool_whole_sparse_streams);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSparseStreams, on);
 }
 // renut-ultimate (2026-11-16, port 145; tw2de_nx's seen19, ON at the user's word: "port the speed ups as on by default"): RedeemQuietStream below.
 REXCVAR_DEFINE_BOOL(banjo_renut_stream_redeem, true, "Banjo/Renut",
@@ -215,9 +277,10 @@ REXCVAR_DEFINE_BOOL(deadpool_rs_id_4way, true, "Banjo/Enhancements",
                     "(each eviction a new number: a FastPipeline miss, MakeKey and a pipeline map lookup). false: the "
                     "base's 256 slots")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-inline bool RsIdWaysOn() {
+RENUT_SWITCH_HOT(RsIdWaysOn, ::banjo::renut_gpu::kDsRsIdWays)  // pgr4-nx (2026-12-09, the inlining pass)
+bool RsIdWaysOn_slow_() {
   static const bool on = REXCVAR_GET(deadpool_rs_id_4way);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRsIdWays, on);
 }
 // renut-ultimate (2026-11-16, port 145; tw2de_nx's, off by default at the user's word): FetchFiltersOn below.
 REXCVAR_DEFINE_BOOL(banjo_renut_fetch_filters, false, "Banjo/Renut",
@@ -237,9 +300,10 @@ REXCVAR_DEFINE_BOOL(deadpool_drop_unused_depth, false, "Banjo/Renut",
                     "the fast path gathers its targets again when such a draw follows one that kept its depth target. "
                     "The port's reason is not written down. false: the bound depth target always, the base's")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-inline bool DropUnusedDepthOn() {
+RENUT_SWITCH_HOT(DropUnusedDepthOn, ::banjo::renut_gpu::kDsDropUnusedDepth)  // pgr4-nx (2026-12-09, the inlining pass)
+bool DropUnusedDepthOn_slow_() {
   static const bool on = REXCVAR_GET(deadpool_drop_unused_depth);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDropUnusedDepth, on);
 }
 REXCVAR_DEFINE_BOOL(banjo_deko3d_stage_swap, true, "Banjo/Enhancements",
                     "deko3d command stage (2026-11-21, item 3): a float constant run goes into the stage's stream as the "
@@ -269,9 +333,10 @@ REXCVAR_DEFINE_BOOL(deadpool_edram_inherit_view_sync, false, "Banjo/Renut",
                     "(InheritEdramSurfaceLocked, as a draw into it does), where the view sync carries nothing over. "
                     "false: the draws alone take them, the base's")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-inline bool EdramInheritViewSyncOn() {
+RENUT_SWITCH_HOT(EdramInheritViewSyncOn, ::banjo::renut_gpu::kDsEdramInheritViewSync)  // pgr4-nx (2026-12-09, the inlining pass)
+bool EdramInheritViewSyncOn_slow_() {
   static const bool on = REXCVAR_GET(deadpool_edram_inherit_view_sync);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsEdramInheritViewSync, on);
 }
 REXCVAR_DEFINE_BOOL(banjo_renut_fetch_data_unread, true, "Banjo/Enhancements",
                     "Renut's renderer on deko3d: a draw whose shaders fetch nothing by address gets fetch data address "
@@ -599,8 +664,17 @@ REXCVAR_DEFINE_BOOL(banjo_renut_diag_edram_carry_always, false, "Banjo/Renut",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DECLARE(bool, banjo_renut_neon_compare);  // banjo-nx (2026-10-20, from sa2-nx): backend/queued.cpp
+REXCVAR_DECLARE(bool, banjo_renut_diag_resolve_trace);  // pgr4-nx (A/B 555): banjo_renut_tuning.cpp
+REXCVAR_DECLARE(int32_t, prototype_report_seconds);  // port 744: banjo_renut_tuning.cpp
 
 namespace renut::gpu {
+
+// pgr4-nx (2026-12-09, A/B 548): the back end from the switch table (fixed once resolved): IsDeko3D read a byte of its
+// own (ActiveBackend's, behind a GOT entry) at every draw (0.4 % of the line bench's render thread in e84).
+[[gnu::always_inline]] static inline bool IsDeko3DSw() {
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsIsDeko3D, [] { return IsDeko3D(); });
+}
+bool S4CaptureOn();  // pgr4-nx (A/B 555): below
 
 // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling / A/B 87): a colour clear of 's' (its writes counted already): its
 // rect goes with the sibling, or the sibling ends when four are taken.
@@ -668,14 +742,22 @@ static_assert(FieldsOfRange(d3d::kDeviceOffsetRenderTargets, 20) == kFieldTarget
               FieldsOfRange(1152, 1776 - 1152) == kFieldFetch &&
               FieldsOfRange(d3d::kDeviceOffsetTextures, 4 * d3d::kTextureFetchSlots) == kFieldTexWords);
 // banjo-nx (2026-10-26): banjo_renut_chain_reuse as configured, and not in the off half of its in-run A/B (target 20).
-inline bool ChainReuseOn() {
+RENUT_SWITCH_HOT(ChainReuseOn, ::banjo::renut_gpu::kDsChainReuseOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ChainReuseOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_chain_reuse);
-  return on && banjo::renut_gpu::g_ab_off_plain != 20;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChainReuseOn, on && banjo::renut_gpu::g_ab_off_plain != 20);
 }
 
 // sasrt-nx's game-frame count (defined further down, where SasrtNoteExport uses it): declared here for the fourth round's
 // sasrt_gpu_diag_export_order, which reads it earlier in the file (rr6-nx, 2026-11-09).
 extern std::atomic<uint64_t> g_sasrt_game_frames;
+
+// pgr3-nx (2026-12-01, renut_occlusion_real's units; d3d/hooks/state.cpp): BindTargets records, inside an occlusion
+// query, the host samples per guest sample of the targets the query's draws go to.
+namespace native {
+extern bool g_occlusion_query_open;
+extern float g_occlusion_draw_ratio;
+}  // namespace native
 
 namespace {
 
@@ -685,8 +767,8 @@ namespace {
 // thread in the call with its static's guard, three calls a draw).
 int8_t g_diag_counts = 0;  // 1 on, -1 off, 0 not read yet
 bool DiagCountsInit() {
-  bool on = true;
-  if (REXCVAR_GET(banjo_renut_lean_diagnostics)) {
+  bool on = REXCVAR_GET(prototype_report_seconds) > 0;  // port 744: no report, no counts for it
+  if (on && REXCVAR_GET(banjo_renut_lean_diagnostics)) {
     auto *logger = ::rex::GetLoggerRaw(::rex::log::core());
     on = logger && logger->should_log(spdlog::level::info);
   }
@@ -717,6 +799,27 @@ bool BlendSkipExcluded(const void *pixel_shader) {
   }();
   const auto *entry = static_cast<const ShaderCacheEntry *>(pixel_shader);
   return entry && !excluded.empty() && excluded.count(entry->hash);
+}
+
+// ssasr-nx (2026-11-28, Icicle Valley's coloured wedges): banjo_renut_diag_skip_shaders, the draws of these vertex or
+// pixel shaders (hex hashes, comma separated) left out, to find which draw paints something. Read once.
+bool DiagSkipShaders(uint64_t vs, uint64_t ps) {
+  static const std::unordered_set<uint64_t> skip = [] {
+    std::unordered_set<uint64_t> set;
+    const std::string list = REXCVAR_GET(banjo_renut_diag_skip_shaders);
+    size_t at = 0;
+    while (at < list.size()) {
+      const size_t comma = list.find(',', at);
+      const std::string item = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+      if (!item.empty())
+        set.insert(std::strtoull(item.c_str(), nullptr, 16));
+      if (comma == std::string::npos)
+        break;
+      at = comma + 1;
+    }
+    return set;
+  }();
+  return !skip.empty() && (skip.count(vs) || skip.count(ps));
 }
 
 constexpr u32 kMaxDrawVertices = 1u << 21;
@@ -798,7 +901,9 @@ struct SharedConstants {
   // 1504, sasrt-nx (2026-10-20, port 31; 1352 there): g_DepthRemap, a backwards depth range done in the vertex shader on the
   // PC (ComputeViewportSlow), in the room after the clip plane.
   float depth_remap[2];
-  float pad_1512[10];  // to 1552: the 16-byte tail
+  // to 1552: the 16-byte tail. ssasr-nx (2026-12-01): [1] (1516, v[94].w) is -FLT_MAX in every draw (kNegFltMax: the
+  // Xenos clamps' lower bound read as it is, tools/deko3d_glsl_opt.py pass fltneg); banjo-nx's tile twins use [0], [2-9].
+  float pad_1512[10];
 };
 static_assert(offsetof(SharedConstants, sampler_indices) == 384);
 static_assert(offsetof(SharedConstants, booleans) == 512);
@@ -852,7 +957,16 @@ private:
 // with the same bytes.
 // banjo-nx (2026-10-28, cache-miss audit 2): the fields every push reads first, ahead of the 4 KB copy (they followed it:
 // a line of their own a stage, about 0.5 % of the render thread in loads in the c4 console run).
-struct ConstantUpload {
+// pgr4-nx (2026-12-09): the groups' model's fields (below) first, with replay and literals, in the first line (they
+// followed the 4 KB of bytes and the 2 KB of lit_owner: a line of their own a stage at every push).
+struct alignas(64) ConstantUpload {
+  // pgr4-nx (2026-12-07, renut_constants_by_group, A/B 486): the groups' model. 'pending': the groups whose bytes in the
+  // pushed buffer may not be the device's (written since their push, or holding another shader's literals); every other
+  // group holds the device's bytes, but for the literal registers of 'literals' (in 'literal_groups'). 'model': which
+  // model the fields were last kept by (0 the registers', 1 the groups'); a change starts both over.
+  uint64_t pending = ~uint64_t(0);
+  uint64_t literal_groups = 0;
+  u8 model = 0xFF;
   UploadAllocation alloc;
   u32 valid[8] = {};  // registers written to alloc, bit i = register i
   // The replay (ReplayConstants::replay) whose draw last made 'valid' match
@@ -885,6 +999,12 @@ struct Bound {
   const plume::RenderFramebuffer *framebuffer = nullptr;
   const plume::RenderPipeline *pipeline = nullptr;
   bool layout = false;
+  // pgr4-nx (2026-12-09, A/B 589): UploadFloatConstants ran since FastDrawLocked last cleared vs_constants' and
+  // ps_constants' replay (only it sets them).
+  bool upload_replay_set = false;
+  // pgr4-nx (2026-12-10, A/B 590): the zero stream (zero_stream at kZeroStreamSlot) is bound in this list: only the
+  // two zero binds use that slot, both with the same view.
+  bool zero_bound = false;
   UploadAllocation zero_stream;
   UploadAllocation empty_stream;  // deadpool-nx (deadpool_whole_sparse_streams): kEmptyStreamSize zeros
   ConstantUpload vs_constants, ps_constants;
@@ -892,6 +1012,12 @@ struct Bound {
   // uploads' (point-sprite draws keep those, and the two must not share one model: emulator verify run 60).
   ConstantUpload pushed_vs, pushed_ps;
   bool blend_constant_set = false;
+  // pgr4-nx (2026-12-08, A/B 502): the sample mask SetSampleMaskLocked last recorded on this list (UINT32_MAX: none).
+  uint32_t sample_mask = UINT32_MAX;
+  // pgr4-nx (2026-12-08, A/B 504): the memexport buffer the fast path last bound on this list (storage slot 14, which
+  // nothing else binds) and its address then (null: not known; the full path's binds clear it).
+  const plume::RenderBuffer *memexport = nullptr;
+  uint64_t memexport_address = 0;
   // rr6-nx (2026-11-03, rr6_depth_bias): the device words SetDrawDepthBias last set.
   bool depth_bias_set = false;
   u32 depth_bias_scale = 0, depth_bias_offset = 0, depth_bias_float24 = 0;
@@ -960,7 +1086,7 @@ inline bool S4ep2MergeShaderInputsOn() {
   return on;
 }
 
-bool SameReference(const plume::RenderBufferReference &a, const plume::RenderBufferReference &b) {
+inline bool SameReference(const plume::RenderBufferReference &a, const plume::RenderBufferReference &b) {
   return a.ref == b.ref && a.offset == b.offset;
 }
 
@@ -980,17 +1106,21 @@ REXCVAR_DEFINE_INT32(sasrt_gpu_exp_export_parts, 0, "SASRT/GPU",
 REXCVAR_DEFINE_BOOL(sasrt_gpu_exp_export_twice, false, "SASRT/GPU",
                     "EXPERIMENT (2026-11-08), same pixels: every memexport draw is drawn twice (the second writes the "
                     "same bytes): what the export draws themselves cost the GPU, apart from the waits around them");
-bool SasrtExpShadowNofill() {
+RENUT_SWITCH_HOT(SasrtExpShadowNofill, ::banjo::renut_gpu::kDsSasrtExpShadowNofill)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SasrtExpShadowNofill_slow_() {
   static const bool on = REXCVAR_GET(sasrt_gpu_exp_shadow_nofill);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSasrtExpShadowNofill, on);
 }
 bool SasrtExpNoExports() {
+  RENUT_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsSasrtExpNoExports);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(sasrt_gpu_exp_no_exports);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSasrtExpNoExports, on);
 }
 
-void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewport &viewport,
-                 const plume::RenderRect &scissor_in, uint32_t color_count) {
+// pgr4-nx (2026-12-09, the inlining pass): always inline (two callers, the fast and the full path; GCC called it out
+// of line: 748 bytes, 1.49 % of PGR4's line-bench render thread in e95, mostly its entry).
+[[gnu::always_inline]] inline void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewport &viewport,
+                        const plume::RenderRect &scissor_in, uint32_t color_count) {
   plume::RenderRect scissor = scissor_in;
   if (SasrtExpShadowNofill() && color_count == 0 && viewport.width == 1024.0f && viewport.height == 1024.0f) [[unlikely]]
     scissor = plume::RenderRect(0, 0, 1, 1);
@@ -1003,25 +1133,25 @@ void SetViewport(plume::RenderCommandList *cmd, const plume::RenderViewport &vie
   const bool more = count > g_bound.viewport_count;
   if (!g_bound.viewport_set || more || v.x != viewport.x || v.y != viewport.y ||
       v.width != viewport.width || v.height != viewport.height ||
-      v.minDepth != viewport.minDepth || v.maxDepth != viewport.maxDepth) {
+      v.minDepth != viewport.minDepth || v.maxDepth != viewport.maxDepth) [[unlikely]] {
     const plume::RenderViewport viewports[d3d::kMaxRenderTargets] = {viewport, viewport, viewport,
                                                                      viewport};
     cmd->setViewports(viewports, count);
     g_bound.viewport = viewport;
   }
   if (!g_bound.viewport_set || more || r.left != scissor.left || r.top != scissor.top ||
-      r.right != scissor.right || r.bottom != scissor.bottom) {
+      r.right != scissor.right || r.bottom != scissor.bottom) [[unlikely]] {
     const plume::RenderRect scissors[d3d::kMaxRenderTargets] = {scissor, scissor, scissor, scissor};
     cmd->setScissors(scissors, count);
     g_bound.scissor = scissor;
   }
-  if (!g_bound.viewport_set || more)
+  if (!g_bound.viewport_set || more) [[unlikely]]
     g_bound.viewport_count = count;
   g_bound.viewport_set = true;
 }
 
-void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::RenderBufferReference &ref,
-                       uint32_t index) {
+inline void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::RenderBufferReference &ref,
+                              uint32_t index) {
   if (g_bound.root_set[index] && SameReference(g_bound.roots[index], ref))
     return;
   cmd->setGraphicsRootDescriptor(ref, index);
@@ -1029,24 +1159,55 @@ void SetRootDescriptor(plume::RenderCommandList *cmd, const plume::RenderBufferR
   g_bound.root_set[index] = true;
 }
 
-void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
-                     const plume::RenderInputSlot &slot) {
+// pgr4-nx (2026-12-09, renut_record_ops_inline, A/B 588): the draws' and the stream and index binds' commands emitted
+// inline on the proxy recorder (banjo_renut_record.h detail::Draw and its kin), not by a virtual call each.
+REXCVAR_DEFINE_BOOL(renut_record_ops_inline, true, "Renut",
+                    "Renut's renderer, deko3d command stage: a draw's draw command and its stream and index binds "
+                    "recorded inline, not through the recorder's virtual calls. The same commands. In-run A/B 588")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(RecordOpsInlineOn, ::banjo::renut_gpu::kDsRecordOpsInline)  // pgr4-nx (A/B 588)
+bool RecordOpsInlineOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_record_ops_inline);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRecordOpsInline,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 588);
+}
+[[gnu::always_inline]] inline bool OpsInline(plume::RenderCommandList *cmd) {
+#if defined(PLUME_DEKO3D)
+  return banjo::renut_gpu::record::InlineOps(cmd) && RecordOpsInlineOn();
+#else
+  (void)cmd;
+  return false;
+#endif
+}
+inline void SetVertexBuffer(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
+                            const plume::RenderInputSlot &slot) {
   Bound::Stream &b = g_bound.streams[slot.index];
   if (b.set && SameReference(b.view.buffer, view.buffer) && b.view.size == view.size &&
       b.slot.stride == slot.stride && b.slot.classification == slot.classification)
     return;
-  cmd->setVertexBuffers(slot.index, &view, 1, &slot);
+#if defined(PLUME_DEKO3D)
+  if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+    banjo::renut_gpu::record::detail::SetVertexBuffer(slot.index, view, slot);
+  else
+#endif
+    cmd->setVertexBuffers(slot.index, &view, 1, &slot);
   b.set = true;
   b.view = view;
   b.slot = slot;
 }
 
-void SetIndexBuffer(plume::RenderCommandList *cmd, const plume::RenderIndexBufferView &view) {
+// pgr4-nx (2026-12-09, the inlining pass): always inline (two callers; out of line in e95: 172 bytes, 0.43 %).
+[[gnu::always_inline]] inline void SetIndexBuffer(plume::RenderCommandList *cmd, const plume::RenderIndexBufferView &view) {
   const plume::RenderIndexBufferView &b = g_bound.index;
   if (g_bound.index_set && SameReference(b.buffer, view.buffer) && b.size == view.size &&
       b.format == view.format)
     return;
-  cmd->setIndexBuffer(&view);
+#if defined(PLUME_DEKO3D)
+  if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+    banjo::renut_gpu::record::detail::SetIndexBuffer(view);
+  else
+#endif
+    cmd->setIndexBuffer(&view);
   g_bound.index = view;
   g_bound.index_set = true;
 }
@@ -1180,6 +1341,12 @@ struct PendingCopy {
 std::vector<PendingStreamFill> g_stream_fills;
 std::vector<HostVertexElement> g_fill_elements;  // banjo-nx (2026-10-23, batch 6): the fills' elements, emptied with them
 std::vector<PendingCopy> g_copy_fills;
+uint64_t g_kick_copies_off_jobs = 0, g_kick_copies_off_bytes = 0;  // pgr4-nx (A/B 526): the 10 s line's
+// pgr4-nx (2026-12-08, the census): the kicks' big fetch copies: [0] copies, [1] pages, [2] pages written (cards), [3] bytes.
+uint64_t g_kick_written_census[4];
+// pgr4-nx (2026-12-08, the census): the kicks' range conversions: [0] fills, [1] guest bytes, [2] host bytes, [3] ticks
+// converting, [4] ticks tracking (TrackConvertedStream / RedeemQuietStream).
+uint64_t g_kick_convert_census[5];
 
 // banjo-nx (2026-10-17): FlushVertexFillsLocked's calls (every kick, and the end of every command list): the points
 // after which the game may learn the GPU is done with what the draws before read, and write those buffers again.
@@ -1215,6 +1382,152 @@ uint64_t g_fetch_copy_generation = 1;
 FetchCopy &FetchCopyFor(const u8 *src, u32 size) {
   const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(src)) ^ (uint64_t(size) << 40);
   return g_fetch_copies[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchCopyBits)];
+}
+
+// pgr4-nx (2026-12-05, the user: "Yes, the copies"): a draw's fetch copy found INSIDE one already queued this kick.
+// PGR4 draws from one big dynamic vertex buffer with a fetch constant per draw that starts at the draw's own offset and
+// runs to the buffer's end (renut_fetch_copy_census, Ryujinx: five draws copying 2,520,000 / 2,519,916 / 2,519,888 /
+// 2,519,664 / 2,519,412 bytes ending at the same address; Tokyo on the console: 2.4 MB a draw, 14-37 MB a frame in
+// the slow stretches). Every copy queued since the last kick reads guest memory at the kick (FlushVertexFillsLocked),
+// so a range inside a queued one holds the same bytes there: the draw points into it. Kept per end address and per
+// 16-byte phase of the start: tools/deko3d_glsl_opt.py's aw4 pass needs every slot base a multiple of 16, which an
+// offset of a multiple of 16 into a copy keeps (at most four copies of a buffer a kick, one per phase of its 4-byte
+// aligned starts, instead of one a draw). Same upload chunk only (the slots count from the chunk). Exact.
+REXCVAR_DEFINE_BOOL(renut_fetch_copy_contained, true, "Renut",
+                    "Renut's renderer, deko3d: a draw whose vertex fetch data lies inside a copy another draw queued "
+                    "since the last kick (the same end, a start a multiple of 16 bytes on) reads that copy instead of "
+                    "making its own (PGR4's draws each copied a dynamic buffer from their offset to its end, about "
+                    "2.4 MB a draw). Exact: every queued copy reads guest memory at the kick")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct ContainedCopy {
+  const u8 *src = nullptr;  // the copy's first byte (the lead included)
+  const u8 *end = nullptr;
+  const plume::RenderBuffer *buffer = nullptr;
+  u32 offset = 0;  // in the chunk, as FetchCopy::offset
+  uint64_t generation = 0;
+};
+constexpr u32 kContainedBits = 8;
+ContainedCopy g_contained_copies[1u << kContainedBits];
+uint64_t g_contained_draws = 0, g_contained_bytes = 0;  // the 10 s line's
+
+// Port 647 (the base's hardening of pgr4-nx's second round): one key for its five small keeps that came without one,
+// each exact and each still under its own A/B: the fast path's texture memo prefetch only for slots its last answer
+// does not hold (501), the sample mask recorded only when it changes on the list (502), the texel step test at scale
+// code 0 from a byte kept with the slot's sizes (503), the memexport binding recorded only when it changes on the list
+// (504), FillTextures' first pass asking for the memo set's lines (506). false: each as before.
+REXCVAR_DEFINE_BOOL(renut_draw_small_keeps, true, "Renut",
+                    "Renut's renderer: five small keeps of pgr4-nx's second render-thread round (the sample mask and "
+                    "the memexport binding recorded only when they change on the list, the texel step test at scale "
+                    "code 0 from the slot's kept sizes, two texture memo prefetches only where they pay). Exact. "
+                    "false: each as before; in-run A/B 501-504 and 506 each")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// (Port 658: a hot switch, as the inlining pass made the others: the answer inline, the fill cold.)
+RENUT_SWITCH_HOT(DrawSmallKeepsOn, ::banjo::renut_gpu::kDsSmallKeeps)
+bool DrawSmallKeepsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_draw_small_keeps);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSmallKeeps, on);
+}
+
+// Port 696 (Street12-NX v0.91.0, its street12_fetch_suffix_align, GPL-3.0): the phase a range must keep inside the copy it is
+// read in: 16 bytes (the base's; tools/deko3d_glsl_opt.py's aw4 pass loads 16 bytes at every slot base) or 4 (a word). 4 is for
+// a shader package with no shader of that pass (FIFA Street: 0 of its 19 address-window shaders), where it lets the crowd's
+// records, 12 bytes apart, read inside one copy. Exact either way (the same guest bytes). Read once, with the switch below.
+REXCVAR_DEFINE_INT32(street12_fetch_suffix_align, 16, "Street12",
+                     "Renut's renderer, deko3d: the byte phase a vertex fetch range keeps inside the queued copy it is read in "
+                     "(renut_fetch_copy_contained): 16 (the base's; the aw4 shader pass needs it) or 4 (a word: only for a "
+                     "shader package with no aw4 shader, FIFA Street's). 8 is taken as 8, anything under 8 as 4, over 16 as 16")
+    .range(4, 16)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint32_t g_contained_phase_mask = 15;  // set by FetchContainedOn_slow_, before the first lookup
+RENUT_SWITCH_HOT(FetchContainedOn, ::banjo::renut_gpu::kDsFetchContainedOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchContainedOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_copy_contained);
+  {
+    const int32_t align = REXCVAR_GET(street12_fetch_suffix_align);
+    g_contained_phase_mask = align >= 16 ? 15u : align >= 8 ? 7u : 3u;
+  }
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchContainedOn, on && banjo::renut_gpu::g_ab_off_plain != 247);  // A/B 247
+}
+REXCVAR_DEFINE_BOOL(renut_fetch_pool_skip_contained, true, "Renut",
+                    "Renut's renderer, deko3d: a draw whose vertex fetch data lies inside a copy queued since the last "
+                    "kick does not try the fetch cache (a new entry a draw, whose whole range's cards were read to find "
+                    "it written). Exact. false: tried, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchPoolSkipContainedOn, ::banjo::renut_gpu::kDsFetchPoolSkipContainedOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchPoolSkipContainedOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_pool_skip_contained);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchPoolSkipContainedOn, on && FetchContainedOn() && banjo::renut_gpu::g_ab_off_plain != 505);  // A/B 505
+}
+uint64_t g_fetch_pool_skipped = 0;  // the 10 s line's
+// pgr4-nx (2026-12-08): see UploadVertexFetchData (A/B 515).
+REXCVAR_DEFINE_BOOL(renut_fetch_contained_first, true, "Renut",
+                    "Renut's renderer, deko3d: a vertex fetch copy inside one queued since the last kick is read there "
+                    "before the fetch copies' table is asked (whose entry for the range is an earlier flush's copy, "
+                    "proven by the whole range's cards). Exact. In-run A/B 515")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchContainedFirstOn, ::banjo::renut_gpu::kDsFetchContainedFirstOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchContainedFirstOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_contained_first);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchContainedFirstOn, on && banjo::renut_gpu::g_ab_off_plain != 515);
+}
+uint64_t g_contained_first = 0;  // the 10 s line's: copies read inside a queued one before the table was asked
+// pgr4-nx (2026-12-08, the census of run e51_steady; A/B 522): the fetch cache's try cost 1.0-2.4 us a fetch data
+// upload on average, of ~5 us. The ranges it kept were PGR4's rewritten buffer's (a draw's offset to the buffer's end,
+// ~2.4 MB): one entry, one ~2.4 MB copy and hash and one card proof of its ~600 pages for every offset, 220-300 MB held,
+// for 6-12k draws a 10 s, while ~100k draws a 10 s of the same buffer read the one copy queued each kick. A range over
+// kFetchCacheMaxBytes is not tried there: it is read inside a copy queued this kick, or queued, as without the cache.
+// Exact: both hold the range's guest bytes as the kick reads them.
+// Off by default: console e53 (36 cycles) +5.6 % a draw and -0.4 fps (about four standard errors): the cache's big
+// copies spared kicks their ~2.4 MB copies of the range; A/B 525 widens them instead.
+REXCVAR_DEFINE_BOOL(renut_fetch_cache_small_only, false, "Renut",
+                    "Renut's renderer, deko3d: a vertex fetch range over 512 KB (PGR4's rewritten buffer, from a draw's "
+                    "offset to its end) is not kept in the fetch cache: it is read from the copy queued each kick. "
+                    "Exact. In-run A/B 522")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kFetchCacheMaxBytes = 512u << 10;
+RENUT_SWITCH_HOT(FetchCacheSmallOnlyOn, ::banjo::renut_gpu::kDsFetchCacheSmallOnlyOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchCacheSmallOnlyOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_cache_small_only);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchCacheSmallOnlyOn, on && banjo::renut_gpu::g_ab_off_plain != 522);
+}
+uint64_t g_fetch_cache_big_skipped = 0;  // the 10 s line's: draws whose big range did not try the fetch cache
+
+ContainedCopy &ContainedFor(const u8 *src, u32 size) {
+  const uintptr_t end = reinterpret_cast<uintptr_t>(src) + size;
+  const uint64_t key = uint64_t(end) ^ (uint64_t(reinterpret_cast<uintptr_t>(src) & g_contained_phase_mask) << 52);  // port 696
+  return g_contained_copies[(key * 0x9E3779B97F4A7C15ull) >> (64 - kContainedBits)];
+}
+
+// The offset of [src, src + size) inside a copy queued this kick into 'chunk', or UINT32_MAX.
+u32 FetchContainedOffset(const u8 *src, u32 size, const plume::RenderBuffer *chunk) {
+  if (!FetchContainedOn() || !src || !chunk)
+    return UINT32_MAX;
+  const ContainedCopy &e = ContainedFor(src, size);
+  if (e.generation != g_fetch_copy_generation || e.buffer != chunk)
+    return UINT32_MAX;
+  // Port 570 (render_thread_rules.h): the same end, at or after the start, a multiple of 16 bytes on.
+  return ContainedOffsetOf(reinterpret_cast<uintptr_t>(e.src), reinterpret_cast<uintptr_t>(e.end), e.offset,
+                           reinterpret_cast<uintptr_t>(src), size, g_contained_phase_mask);  // port 696
+}
+
+// pgr4-nx (2026-12-07, renut_range_census): whether [guest, guest + bytes) lies inside a fetch copy queued this kick (its
+// raw bytes already on their way to the GPU). Census only: a walk of the whole table.
+bool RangeRawQueued(const u8 *guest, size_t bytes) {
+  for (const ContainedCopy &e : g_contained_copies)
+    if (e.generation == g_fetch_copy_generation && e.src && e.src <= guest && guest + bytes <= e.end)
+      return true;
+  return false;
+}
+
+// A copy just queued: the one later draws of this kick look for (the earliest start of its end and phase wins).
+void FetchContainedNote(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 offset) {
+  if (!FetchContainedOn() || !src || !chunk)
+    return;
+  ContainedCopy &e = ContainedFor(src, size);
+  if (e.generation == g_fetch_copy_generation && e.buffer == chunk && e.end == src + size && e.src <= src &&
+      ((src - e.src) & g_contained_phase_mask) == 0)  // port 696: the phase the lookup keeps
+    return;  // a larger one of the same phase is already there
+  e = {src, src + size, chunk, offset, g_fetch_copy_generation};
 }
 
 // Streams queued in g_stream_fills since the last flush. The fills all read
@@ -1407,6 +1720,116 @@ REXCVAR_DEFINE_BOOL(sasrt_stream_cache_drain, true, "SASRT/Graphics",
                     "needed), so the chunk empties and goes back (SASRT's run mem14: 104-146 MB of copies in a 288 MB "
                     "pool)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// sasrt-nx (2026-12-02, the user: "also please figure out why the gpu region keeps growing"): the 1.0.1 console runs
+// (out/console_runs/c1124_101 s2-s6) had the pool at 512-736 MB holding 160-379 MB of copies within 4-5 minutes: the
+// drain fired once a run, dropped 0.2 MB and gave up, because the copies drawn every frame, the whole-buffer copies
+// and the fetch copies (never drained) kept every chunk. The pool's chunks are GPU region blocks, and the region gives
+// back only its bottom, so the region stayed at its high-water mark (942-1448 MB at a player's crashes).
+REXCVAR_DEFINE_BOOL(sasrt_stream_cache_drain_hot, true, "SASRT/Graphics",
+                    "sasrt_stream_cache_drain: the chunk being drained also loses its copies drawn in the last frame, its "
+                    "whole-buffer copies and its fetch copies (their entries go, as the idle pass's do; the draws convert "
+                    "into the upload ring until a copy is made again in another chunk), up to "
+                    "sasrt_stream_cache_drain_hot_kb a pass. The same pixels. false: only copies idle for a frame, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(sasrt_stream_cache_drain_hot_kb, 2048, "SASRT/Graphics",
+                     "sasrt_stream_cache_drain_hot: the bytes of drawn copies a drain pass (every 60 frames) may drop, in "
+                     "KB (each is converted again once: a few ms of the render thread a MB on the console)")
+    .range(64, 65536)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// sasrt-nx (2026-12-02, the user: Sanctuary Falls in World Tour at fixed 720p crashes; console run c1202_round_sf): the
+// track's intro made 507 MB of whole-buffer copies in 10 s (banjo_renut_whole_over_cap_mb lets them pass the 256 MB cap
+// by 256 MB), then every range copy was refused at the cap (220,000-450,000 a 10 s) and each draw converted its
+// vertices again: the render thread 90-137 ms a frame, 7-10 fps for 40 s after each load; the pressure pass (every 60
+// frames, copies idle 150 frames: 8.5 and 21 s at 7 fps) made room only late, and the pool's chunks held 544-784 MB of
+// the GPU region (1.07-1.33 GB; the release build's crashes: the heap out with the region at 1.37-1.6 GB).
+REXCVAR_DEFINE_BOOL(sasrt_stream_cache_evict, true, "SASRT/Graphics",
+                    "In a frame with copies refused at the stream cache's cap (or with the cache past it), the least "
+                    "recently drawn copies not drawn for sasrt_stream_cache_evict_idle_frames go at once (at most every "
+                    "4 frames) until the cache is an eighth under its cap, instead of waiting for the 60-frame pass. "
+                    "The same pixels (a copy dropped is converted again when drawn)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(sasrt_stream_cache_evict_idle_frames, 10, "SASRT/Graphics",
+                     "sasrt_stream_cache_evict: frames a copy must have gone undrawn to be dropped for room")
+    .range(1, 600)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(sasrt_whole_over_cap_low, false, "SASRT/Graphics",
+                    "Whether whole-buffer copies may pass the stream cache's cap (banjo_renut_whole_over_cap_mb) while "
+                    "the memory governor reports memory low or critical. false: not then (the cap is the governor's)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(sasrt_whole_no_overlap, true, "SASRT/Graphics",
+                    "A stream's whole-buffer copy is not made when a live whole copy of the same stride holds at least "
+                    "half of its guest range (Sanctuary Falls: each mesh's fetch constant runs from the mesh to its "
+                    "pool's end, and every mesh made a copy of nearly the whole pool, 511 MB of copies of ~4 MB); those "
+                    "draws take the range copies. The same pixels")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(sasrt_whole_overlap_min_kb, 1024, "SASRT/Graphics",
+                     "sasrt_whole_no_overlap: only whole copies of at least this many KB (host bytes) are refused for "
+                     "overlapping a live one (Ocean View's pools are 0.4-0.6 MB and drawing them whole is 5 % faster; "
+                     "Sanctuary Falls' 3.4 MB ones are the waste). 0: every size")
+    .range(0, 65536)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(sasrt_whole_overlap_cache_pct, 75, "SASRT/Graphics",
+                     "sasrt_whole_no_overlap: while the stream cache is evicting for room (an eviction pass in the last "
+                     "3600 frames), overlapping whole copies of any size are refused once it holds this share of its cap "
+                     "(percent; Sanctuary Falls' pools made hundreds of 0.3-0.9 MB ones, made and evicted again and "
+                     "again). Without evictions (Ocean View: its cache 80-96 % of the cap, never full) only those that "
+                     "would take it past the cap. 100: only sasrt_whole_overlap_min_kb and the cap")
+    .range(0, 100)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 520 (sasrt-nx's 2026-12-03 patch 6): how long after an eviction pass the cache counts as evicting for room.
+REXCVAR_DEFINE_INT32(sasrt_whole_overlap_pressure_frames, 3600, "SASRT/Graphics",
+                     "sasrt_whole_no_overlap: sasrt_whole_overlap_cache_pct's share rule holds for this many frames after "
+                     "an eviction pass for room (Sanctuary Falls made bursts of overlapping copies each time 300 frames "
+                     "lapsed; Ocean View never evicts and keeps its whole copies). -1: at all times (port 515's rule, "
+                     "which took Ocean View from 82 % of its draws whole to 30 %); 0: never (the size and the cap only)")
+    .range(-1, 1000000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(sasrt_diag_whole_census, false, "SASRT/Diagnostics",
+                    "Every 10 s on the render thread: the whole-buffer copies made (guest and host bytes, layouts a "
+                    "buffer, the largest buffers) and what the stream cache holds by how long since each copy was drawn")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 541 (wwe2k14-nx v1.0.1, its 0906b13f wwe2k14_stream_volatile; hardened): the vertex streams converted at every
+// flush are guest buffers the game rewrites (WWE 2K14, its console run: 22-48 a frame hashed whole after their
+// conversion, almost none ever promoted to a copy). A stream whose bytes changed at 8 conversions in a row is hashed
+// again only at every 16th (stream_cache_math.h VolatileStreamSkip); a probe that finds the bytes held puts it back on
+// the normal path. Only the caching decision changes: a skipped stream keeps stable 0 and no copy, so its next draw
+// converts it at the flush exactly as after a differing hash. Exact.
+REXCVAR_DEFINE_BOOL(renut_stream_volatile_skip, true, "Renut",
+                    "A vertex stream whose bytes changed at 8 conversions in a row is not hashed after each "
+                    "conversion, only at every 16th (a probe that finds the bytes held puts it back on the cache path); "
+                    "the converted geometry is unchanged. false: hashed at every conversion, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 541 (wwe2k14-nx v1.0.1, its 0906b13f wwe2k14_handover_min_texels; hardened): WWE 2K14 resolves each character's
+// wetness map (the ones it has none of: 1x1) from a 1x1 colour target; handed over (left in the target's image), the
+// map read high and the characters came out dark to black. A copy that small costs nothing, so a colour resolve into a
+// destination under this many texels is copied as before the hand-over existed. Exact (the copy is what the resolve
+// writes), and a hand-over of a tiny destination saves nothing.
+// Port 761 (2026-12-13, from NFSMW-Renut's e9944a4e): 4,097, was 4,096. The small resolves the game's CPU reads back are up to
+// 64x64 (port 626), which is 4,096 texels: one of exactly that size was still left in the target's image and so never read
+// (NFSMW's exposure burnt white that way, its resolves handed over).
+REXCVAR_DEFINE_INT32(renut_handover_min_texels, 4097, "Renut",
+                     "Colour hand-over (the resolve left in the target's image) only for destinations of at least this "
+                     "many texels (width x height); smaller colour resolves are drawn or copied. 0: any size (as "
+                     "before)")
+    .range(0, 268435456)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 544 (wwe2k14-nx v1.0.1, its ee55418a; hardened): WWE 2K14 draws with texture fetch constants whose type bits are
+// 0 and nothing in the device's slot (the crowd's light map in the crowd atlas, the blur and shadow passes). The base
+// address and format stay in the constant and the console's GPU samples them; Renut binds by header, so those draws
+// sampled nothing (a dark crowd, missing arena lights). On: such a slot takes the header last bound at, or resolved to,
+// its base page (fetch_by_base.h), treated as type 2. Closer to the 360, but the header may be stale (checked: still a
+// texture at that page; the bind falls back to the constant when it describes other data), so OFF.
+REXCVAR_DEFINE_BOOL(renut_fetch_by_base, false, "Renut",
+                    "Texture fetch constants with type bits 0 and no texture in the device's slot (WWE 2K14's crowd "
+                    "atlas, blur and shadow passes) are sampled from their base page: the header last bound or resolved "
+                    "to there is used, as type 2. The 360's GPU samples them; false: nothing is sampled for them")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_fetch_by_base_census, true, "Renut",
+                    "A count, whatever renut_fetch_by_base is, of the draws that met a fetch constant of type 0 with no "
+                    "texture and a base page, and of how many the header-by-page map could have answered (a \"[renut] "
+                    "fetch by base\" line, at most 12, 10 s apart). The map is kept from the first such draw. false: "
+                    "no count, and the map is kept only with renut_fetch_by_base")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // banjo-nx (package 28, banjo_renut_diag_resolve_trace): draws since the last change of targets.
 uint32_t g_trace_draws = 0;
 
@@ -1473,7 +1896,7 @@ public:
       Insert(chunk, span.offset, span.size);
       // Spans hold their chunk's index, so the entry stays for AddChunk to
       // reuse. The other slot may still draw from it: retired, not freed.
-      if (span.chunk != 0 && chunk.free.size() == 1 && chunk.free.begin()->second == chunk.size) {
+      if (span.chunk != 0 && chunk.free.size() == 1 && chunk.free.begin()->second == chunk.size - kChunkGuard) {
         Video::RetireLocked(std::move(chunk.buffer));
         chunk.cpu = nullptr;
         chunk.free.clear();
@@ -1512,7 +1935,7 @@ public:
     return best;
   }
   u32 draining_ = UINT32_MAX;
-  u32 drain_passes_ = 0;
+  u32 drain_passes_ = 0;  // passes in a row that dropped nothing (sasrt-nx 2026-12-02; every pass before)
   uint64_t drained_ = 0;
 
   // Host memory the chunks hold.
@@ -1530,6 +1953,9 @@ private:
   // fetch buffers are kept together only in one chunk: not smaller than this.)
   static constexpr uint64_t kChunkSize = 32ull << 20;
   static constexpr uint64_t kAlign = 256;
+  // fable2-nx (2026-11-19): each chunk's first 64 KB stay unused, as the upload ring's (upload_ring.cpp, kChunkGuard):
+  // a vertex shader's fetch at a small negative offset from a chunk's start read the unmapped page below it (MMU fault).
+  static constexpr uint64_t kChunkGuard = 64ull << 10;
   // banjo-nx (2026-10-28, night_gpu2 console freeze): see Allocate.
   static constexpr uint64_t kSmallChunkSize = 8ull << 20;
   static constexpr uint64_t kNoChunkFrames = 600;
@@ -1543,7 +1969,7 @@ private:
 
   // The index of a new chunk of at least 'min_size' bytes (and 'chunk_size'), or UINT32_MAX.
   u32 AddChunk(uint64_t min_size, uint64_t chunk_size = kChunkSize) {
-    const uint64_t size = std::max(chunk_size, min_size);
+    const uint64_t size = std::max(chunk_size, min_size + kChunkGuard);
     auto buffer = State().device->createBuffer(plume::RenderBufferDesc::UploadBuffer(
         size, plume::RenderBufferFlag::VERTEX | plume::RenderBufferFlag::INDEX));
     void *mapped = buffer ? buffer->map() : nullptr;
@@ -1559,7 +1985,7 @@ private:
     chunk.buffer = std::move(buffer);
     chunk.cpu = static_cast<u8 *>(mapped);
     chunk.size = size;
-    chunk.free.emplace(0, size);
+    chunk.free.emplace(kChunkGuard, size - kChunkGuard);  // fable2-nx (2026-11-19): see kChunkGuard
     return index;
   }
 
@@ -1682,18 +2108,26 @@ private:
   Slot slots_[1u << kBits];
 };
 
+// pgr4-nx (2026-12-08, the 16.5 ms goal): line 0 of the record is what a mesh object's hit and its kick interval's
+// proof read (the copy it binds, its size, the idle passes' frame, the interval it was proven in), the rest after: those
+// fields sat 72-144 bytes into the map's node, over two or three lines (MeshObjectHit's reproof loop, ~0.8 % of the
+// render thread in run e54, on its first line). A layout change, no switch.
+// pgr4-nx (2026-12-08 ~21:50): without the alignas(64) it had then (build e66): an over-aligned value makes every map
+// node an aligned allocation (newlib's memalign) padded to whole lines, in maps whose entries come and go every frame.
+// The fields keep their order. (2026-12-09, the line bench: e66 10.87 us a draw against e65's 11.02; builds differ by up
+// to ~6 % from where their code and data land alone, see the plan.)
 struct CachedStream {
+  PoolSpan copy;
+  u32 bytes = 0;
+  uint64_t last_used = 0;               // g_stream_cache_frame
+  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t whole_seen = UINT64_MAX;  // banjo-nx (2026-10-26, stage 2): g_flush_serial its whole range was clean from
   uint64_t hash = 0;  // guest bytes at the last conversion, or of the copy
   u32 stable = 0;     // flushes in a row that converted the same bytes
   u32 drops = 0;      // copies dropped because the guest bytes changed
   bool dynamic = false;
   bool whole = false;  // banjo-nx (2026-10-28): a whole buffer's entry (WholeStreamCopy): objects and memos may hold it
-  PoolSpan copy;
-  u32 bytes = 0;
-  uint64_t last_used = 0;               // g_stream_cache_frame
   uint64_t checked_frame = UINT64_MAX;  // g_stream_cache_frame the copy was last checked in
-  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
   // bangaio-nx (2026-10-29, v5): kicks in a row at which its bytes differed from the kick before (ForgetChangingRanges),
   // and whether they were hashed yet.
@@ -1705,7 +2139,19 @@ struct CachedStream {
   uint64_t quiet_flush = UINT64_MAX;
   u32 quiet = 0;
   u32 redeemed = 0;
+  // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): g_stream_cache_frame its whole copy was last refused for overlapping
+  // a live one (not looked at again for kWholeOverlapFrames).
+  uint64_t overlap_frame = UINT64_MAX;
+  // pgr4-nx (2026-12-07, renut_whole_written_backoff): a whole stream's refusals for written pages in a row (one a
+  // frame at most: the frame of the last), and the wait they bought (from 'written_from', 'written_wait' frames).
+  uint64_t written_last = UINT64_MAX, written_from = UINT64_MAX, written_wait = 0;
+  u32 written_streak = 0;
+  // Port 541 (renut_stream_volatile_skip): the conversions TrackConvertedStream counted, and the run of hashed ones whose
+  // bytes had changed (stream_cache_math.h VolatileStreamSkip, VolatileChangesAfter).
+  u32 volatile_seen = 0;
+  u8 volatile_changes = 0;
 };
+static_assert(offsetof(CachedStream, proven_flush) + sizeof(uint64_t) <= 64, "the hit's fields on line 0");
 using StreamCache = std::unordered_map<StreamKey, CachedStream, StreamKeyHash>;
 StreamCache g_stream_cache;
 EntryMemo<StreamCache, StreamKeyHash, 14> g_stream_memo;  // banjo-nx: 16,384 slots (2026-10-23; 4,096 before)
@@ -1738,6 +2184,22 @@ public:
     return false;
   }
   void MarkChanging(size_t hash) { tags_[Index(hash)] = Tag(hash) | kChanging; }
+  // pgr4-nx (2026-12-07, renut_range_changing_first): whether the range's slot holds its changing mark (SeenBefore says
+  // no then, and changes nothing).
+  bool Changing(size_t hash) const {
+    const u32 slot = tags_[Index(hash)];
+    return (slot & 0xFFFF0000u) == Tag(hash) && slot != 0 && (slot & kChanging);
+  }
+  // pgr4-nx (2026-12-07, renut_range_census): why a range had no entry, read before SeenBefore: 0 an empty slot, 1
+  // another range's, 2 this range's changing mark, 3 this range's sighting in this frame.
+  u32 Why(size_t hash, uint64_t frame) const {
+    const u32 slot = tags_[Index(hash)];
+    if (slot == 0)
+      return 0;
+    if ((slot & 0xFFFF0000u) != Tag(hash))
+      return 1;
+    return (slot & kChanging) ? 2u : (slot == (Tag(hash) | u32(frame & kFrameBits)) ? 3u : 1u);
+  }
 
 private:
   static constexpr u32 kFrameBits = 0x7FFFu;  // the frame's low 15 bits
@@ -1765,21 +2227,219 @@ size_t g_range_age_head = 0;
 constexpr uint64_t kRangeAgeFrames = 8;
 std::vector<StreamKey> g_doomed_ranges;
 uint64_t g_ranges_forgotten = 0;
+uint64_t g_stream_volatile_skipped = 0;  // port 541: conversions whose hash was skipped (the 10 s line's)
 
-inline bool SecondSightingOn() {
+RENUT_SWITCH_HOT(SecondSightingOn, ::banjo::renut_gpu::kDsSecondSightingOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SecondSightingOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_stream_second_sighting);
-  return on && banjo::renut_gpu::g_ab_off_plain != 71;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSecondSightingOn, on && banjo::renut_gpu::g_ab_off_plain != 71);
 }
 
-// The cache entry BindStreams reads a range through: null on its first sighting (no entry made).
-CachedStream *RangeEntry(const StreamKey &key) {
+// pgr4-nx (2026-12-07, the user's part 2; renut_range_census): a census of the ranges drawn without an entry. Driven
+// Tokyo and St Petersburg on the console draw 55-60 % of their draws from such ranges (466k and 432k a 10 s), converted
+// afresh at every draw, while the race standing still in Ryujinx draws almost none: their vertex data moves or changes
+// while the car drives (streaming?). Which one decides what can be skipped: bytes seen before at another address (a
+// per-frame ring of the same content) can take a converted copy by their content; bytes new each time cannot, and only
+// the bookkeeping around them can go. The census says, a 10 s at a time: why no entry (an empty sightings slot,
+// another range's, a changing mark, a sighting in this frame), whether the range's buffer (its fetch constant's
+// address) was drawn in the frame before and at the same offset, and whether its bytes (hashed whole) were drawn
+// before in an earlier frame, at the same address or another. Diagnostics only: nothing it finds changes a draw.
+REXCVAR_DEFINE_BOOL(renut_range_changing_first, true, "Renut",
+                    "Renut's renderer: a vertex range marked changing (its bytes new at 3 kicks in a row) is drawn "
+                    "without looking for its cache entry, which the mark means it has none of. Exact. false: looked up "
+                    "in the memo and the map first, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_changing_first = 0;  // the 10 s line's: lookups not made
+RENUT_SWITCH_HOT(ChangingFirstOn, ::banjo::renut_gpu::kDsChangingFirstOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ChangingFirstOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_range_changing_first);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChangingFirstOn, on && banjo::renut_gpu::g_ab_off_plain != 481);  // A/B 481
+}
+REXCVAR_DEFINE_BOOL(renut_range_census, false, "Renut/Diagnostics",
+                    "Renut's renderer: a 10 s census of the vertex ranges drawn without a cache entry (why none, "
+                    "whether their buffer and their bytes were drawn in an earlier frame, at the same address or "
+                    "another). Hashes each such range's guest bytes: a measurement, not for play")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct RangeCensus {
+  uint64_t draws = 0, bytes = 0;
+  uint64_t why[4] = {};                // RangeSightings::Why's
+  uint64_t buffer_last = 0;            // the buffer drawn in the frame before (a first sighting's)
+  uint64_t buffer_same_offset = 0;     // and at the same offset
+  // The conversions of such ranges (no queued conversion of the same key taken), by where their bytes were met before
+  // (the same content and layout): [0] in this kick at the same address, [1] in an earlier kick of the frame at the
+  // same address, [2] in this frame at another address, [3] in an earlier frame at the same address, [4] in an
+  // earlier frame at another address, [5] new. Counts and guest bytes.
+  uint64_t conv[6] = {}, conv_bytes[6] = {};
+};
+RangeCensus g_range_census;
+struct RangeCensusBuffer {
+  const u8 *data = nullptr;
+  uint64_t frame = UINT64_MAX;
+  uint64_t offset = 0;
+};
+struct RangeCensusContent {
+  uint64_t hash = 0;
+  const u8 *guest = nullptr;
+  uint64_t frame = UINT64_MAX, flush = UINT64_MAX;
+};
+RENUT_SWITCH_HOT(RangeCensusOn, ::banjo::renut_gpu::kDsRangeCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool RangeCensusOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_range_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRangeCensusOn, on);
+}
+[[gnu::noinline, gnu::cold]] void RangeCensusFirst(const StreamKey &key, u32 why, const u8 *buffer) {
+  static std::vector<RangeCensusBuffer> buffers(4096);
+  RangeCensus &c = g_range_census;
+  const uint64_t frame = g_stream_cache_frame;
+  ++c.draws;
+  c.bytes += size_t(key.count) * key.stride;
+  ++c.why[why & 3];
+  if (buffer) {
+    RangeCensusBuffer &b = buffers[(uintptr_t(buffer) >> 4) * 0x9E3779B1u >> 20 & 4095];
+    const uint64_t offset = uint64_t(key.guest - buffer);
+    if (b.data == buffer && b.frame + 1 == frame) {
+      ++c.buffer_last;
+      c.buffer_same_offset += b.offset == offset;
+    }
+    if (b.data != buffer || b.frame != frame) {  // the frame's first sighting of the buffer stays its mark
+      b.data = buffer;
+      b.frame = frame;
+      b.offset = offset;
+    }
+  }
+}
+// pgr4-nx (2026-12-07, the census for phase 7, the shader form): the converted ranges by vertex shader and host layout:
+// how many of their elements the CPU decodes (ExpandFloat) and how many it only swaps (Copy32), and whether the layout
+// converts in one pass (the guest's own layout, swaps only: SwapWords). What a shader form would take off.
+struct RangeCensusShader {
+  uint64_t vs = 0;
+  u32 stride = 0, guest_stride = 0, copy = 0, expand = 0;
+  bool one_pass = false;
+  uint64_t draws = 0, bytes = 0;
+  uint64_t raw_bytes = 0;  // of those, inside a fetch copy queued this kick (the raw bytes already on their way)
+};
+RangeCensusShader g_range_census_shaders[64];
+bool RangeRawQueued(const u8 *guest, size_t bytes);  // below, with the fetch copies (census only)
+// A range with no entry converted afresh (BindStreams, no queued conversion of its key taken): where its bytes were met.
+[[gnu::noinline, gnu::cold]] void RangeCensusConverted(const StreamKey &key, uint64_t vs_hash, const HostVertexStream &hs) {
+  static std::vector<RangeCensusContent> contents(65536);
+  const size_t bytes = size_t(key.count) * key.stride;
+  if (!bytes || !key.guest)
+    return;
+  {
+    const uint64_t k = vs_hash ^ (uint64_t(hs.host_stride) << 48) ^ (uint64_t(key.stride) << 56);
+    for (u32 probe = 0; probe < 64; ++probe) {
+      RangeCensusShader &s = g_range_census_shaders[(k + probe) & 63];
+      if (s.draws && (s.vs != vs_hash || s.stride != hs.host_stride || s.guest_stride != key.stride))
+        continue;
+      if (!s.draws) {
+        s.vs = vs_hash;
+        s.stride = hs.host_stride;
+        s.guest_stride = key.stride;
+        bool copy_only = true, same = hs.host_stride == key.stride && key.stride % 4 == 0;
+        for (const HostVertexElement &el : hs.elements) {
+          const bool copy = el.conversion != ElementConversion::ExpandFloat && !el.swap_halves;
+          s.copy += copy;
+          s.expand += !copy;
+          copy_only &= el.conversion == ElementConversion::Copy32 && !el.swap_halves;
+          same &= el.host_offset == el.guest_offset;
+        }
+        s.one_pass = copy_only && same;
+      }
+      ++s.draws;
+      s.bytes += bytes;
+      if (RangeRawQueued(key.guest, bytes))
+        s.raw_bytes += bytes;
+      break;
+    }
+  }
+  RangeCensus &c = g_range_census;
+  const uint64_t frame = g_stream_cache_frame;
+  const uint64_t h = banjo::renut_gpu::ContentHash64(key.guest, bytes) ^ (uint64_t(bytes) * 0xD6E8FEB86659FD93ull) ^
+                     key.layout_hash;
+  RangeCensusContent &e = contents[(h * 0x9E3779B97F4A7C15ull) >> 48];
+  u32 k = 5;
+  if (e.hash == h && e.frame != UINT64_MAX) {
+    const bool same_address = e.guest == key.guest;
+    if (e.frame == frame)
+      k = same_address ? (e.flush == g_flush_serial ? 0u : 1u) : 2u;
+    else
+      k = same_address ? 3u : 4u;
+  }
+  ++c.conv[k];
+  c.conv_bytes[k] += bytes;
+  e.hash = h;
+  e.guest = key.guest;
+  e.frame = frame;
+  e.flush = g_flush_serial;
+}
+std::string RangeCensusReport() {
+  if (!RangeCensusOn())
+    return {};
+  RangeCensus c = std::exchange(g_range_census, RangeCensus{});
+  if (!c.draws)
+    return {};
+  const double mb = 1.0 / 1048576.0;
+  // The phase 7 census: the shaders and layouts converted most (by guest bytes).
+  std::string shaders;
+  {
+    std::vector<RangeCensusShader> list;
+    for (RangeCensusShader &s : g_range_census_shaders) {
+      if (s.draws)
+        list.push_back(s);
+      s = RangeCensusShader{};
+    }
+    std::sort(list.begin(), list.end(), [](const auto &a, const auto &b) { return a.bytes > b.bytes; });
+    for (size_t i = 0; i < list.size() && i < 8; ++i)
+      shaders += fmt::format("{}VS {:016X} {}->{} bytes ({} swapped, {} decoded{}) {} draws {:.1f} MB ({:.1f} MB raw "
+                             "already queued)",
+                             i ? "; " : " by shader and layout: ", list[i].vs, list[i].guest_stride, list[i].stride,
+                             list[i].copy, list[i].expand, list[i].one_pass ? ", one pass" : "", list[i].draws,
+                             double(list[i].bytes) * mb, double(list[i].raw_bytes) * mb);
+  }
+  return fmt::format(
+      "\nrange census (renut_range_census): {} streams drawn without an entry, {:.1f} MB; why: an empty sightings slot "
+      "{}, another range's {}, a changing mark {}, seen in this frame only {}; their buffer drawn in the frame before "
+      "{} (at the same offset {}); converted afresh, their bytes met before: in this kick at the same address {} "
+      "({:.1f} MB), in an earlier kick of the frame at the same address {} ({:.1f} MB), in this frame at another "
+      "address {} ({:.1f} MB), in an earlier frame at the same address {} ({:.1f} MB), at another address {} ({:.1f} "
+      "MB); new {} ({:.1f} MB)",
+      c.draws, double(c.bytes) * mb, c.why[0], c.why[1], c.why[2], c.why[3], c.buffer_last, c.buffer_same_offset,
+      c.conv[0], double(c.conv_bytes[0]) * mb, c.conv[1], double(c.conv_bytes[1]) * mb, c.conv[2],
+      double(c.conv_bytes[2]) * mb, c.conv[3], double(c.conv_bytes[3]) * mb, c.conv[4], double(c.conv_bytes[4]) * mb,
+      c.conv[5], double(c.conv_bytes[5]) * mb) + shaders;
+}
+
+// The cache entry BindStreams reads a range through: null on its first sighting (no entry made). 'buffer': the
+// stream's buffer (its fetch constant's address), for renut_range_census only.
+CachedStream *RangeEntry(const StreamKey &key, const u8 *buffer = nullptr) {
   if (!SecondSightingOn())
     return &g_stream_memo.Get(g_stream_cache, key, true)->second;
   const size_t hash = StreamKeyHash{}(key);
+  // pgr4-nx (2026-12-07, the user's part 2; renut_range_changing_first, A/B 481): a range marked changing (its bytes new
+  // at kRangeChanges kicks in a row: ForgetChangingRanges dropped its entry and marked it) has no entry while the mark
+  // holds, since SeenBefore makes none: it is not looked up in the memo and the map (an unordered_map find that misses,
+  // its bucket and nodes, at every draw of PGR4's rewritten buffer: 432k-466k such draws a 10 s in the driven races).
+  // Exact: no entry means the draw converts afresh, the general path; the one entry it could miss is a whole buffer's
+  // of the very same key (a range that runs to the buffer's end), whose draw then converts afresh as well.
+  // (After the memo's own slot, which answers the ranges that have entries without the sightings' line: only the map's
+  // find is what the mark stands in for.)
+  if (StreamCache::value_type *entry = g_stream_memo.Find(key, hash))
+    return &entry->second;
+  if (ChangingFirstOn() && g_range_sightings.Changing(hash)) {
+    ++g_first_sightings;
+    ++g_changing_first;
+    if (RangeCensusOn()) [[unlikely]]
+      RangeCensusFirst(key, 2, buffer);
+    return nullptr;
+  }
   if (StreamCache::value_type *entry = g_stream_memo.Get(g_stream_cache, key, hash, false))
     return &entry->second;
+  const u32 census_why = RangeCensusOn() ? g_range_sightings.Why(hash, g_stream_cache_frame) : 0u;
   if (!g_range_sightings.SeenBefore(hash, g_stream_cache_frame)) {
     ++g_first_sightings;
+    if (RangeCensusOn()) [[unlikely]]
+      RangeCensusFirst(key, census_why, buffer);
     return nullptr;
   }
   g_range_ages.push_back({key, g_stream_cache_frame});  // bangaio-nx (2026-10-29, v6): AgeRanges looks at it
@@ -1815,6 +2475,157 @@ IntervalHash g_interval_hashes[4096];
 // byte's page only, so an unaligned store that runs into the next page leaves that page's cards clean: a page also
 // counts as written when the page before it was.
 uint32_t g_page_serial[0x20000];
+// pgr4-nx (2026-12-07, renut_page_serial_groups, A/B 493): each 16 pages' newest serial, set with every page's (the
+// serials only grow, and PagesClean, on the render thread, is their one writer): a group older than a proof's interval
+// holds no page written since, so its 16 serials are not read. A range whose cards are clean read its serials as well,
+// 64 bytes a 16 pages: the textures' content checks (~500 a frame in the console's Tokyo race, each its whole extent's
+// cards and serials, mostly cold) and the mesh objects' reproofs (~1,300 a frame) went that way.
+uint32_t g_page_serial_group[0x20000 / 16];
+// pgr4-nx (2026-12-09, renut_page_serial_supers, A/B 568): each 256 pages' newest serial (2 KB: it stays in the cache),
+// set with every page's like the groups'. PagesCleanImpl's card-groups path read each range's 16-page group first, a
+// line of a 32 KB array mostly out of L1 (its one load held 1.1 % of the line bench's render thread in e95); a range
+// whose 256 pages are all older than the proof now reads neither its groups nor its pages. Exact (serials only grow).
+uint32_t g_page_serial_super[0x20000 / 256];
+REXCVAR_DEFINE_BOOL(renut_page_serial_groups, true, "Renut",
+                    "Renut's renderer: the store cards' page serials kept with each 16 pages' newest, so a range whose "
+                    "cards are clean reads only its groups' newest serials where they are older than the proof. Exact "
+                    "(the serials only grow). false: every page's serial read")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_page_serial_supers, true, "Renut",
+                    "Renut's renderer: the store cards' page serials kept with each 256 pages' newest too (2 KB), read "
+                    "before the 16-page groups' when a range's cards are clean. Exact (the serials only grow). In-run "
+                    "A/B 568")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(PageSerialSupersOn, ::banjo::renut_gpu::kDsPageSerialSupers)  // pgr4-nx (A/B 568)
+bool PageSerialSupersOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_page_serial_supers);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPageSerialSupers,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 568);
+}
+RENUT_SWITCH_HOT(PageSerialGroupsOn, ::banjo::renut_gpu::kDsPageSerialGroups)  // pgr4-nx (2026-12-09, the inlining pass)
+bool PageSerialGroupsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_page_serial_groups);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPageSerialGroups, on && banjo::renut_gpu::g_ab_off_plain != 493);  // A/B 493
+}
+
+// pgr4-nx (2026-12-08, the user's 24.4 ms goal; renut_card_groups, A/B 532): the card groups (rex/system/xmemory.h), a
+// byte for each 64 cards (one card line), which every writer zeroes after a card it zeroes, behind a store barrier. A
+// check reads its range's groups in the four views instead of their cards: a group still 1 holds no card written since
+// the check that set it, which first set the group, then (a full barrier) read the line's 64 cards, set those it found
+// written back to 1 and recorded their pages' serials, as the cards' own check does for its range. Then the serials as
+// before. The cards' lines (1,600 a view in the race, written by the game's cores, past the L1 between two checks of a
+// page) were PagesCleanImpl's and PrefetchCards' misses (~4 % of the render thread in cmp_e62); the groups a view takes
+// ~25 lines. A group found written again within kCardGroupWait intervals of its setting (a line that also holds pages
+// the game rewrites) is left to the cards' check for that range until then: each setting sets the line's written cards
+// too, whose next store then costs the writer a barrier. Exact: a write after the group's setting zeroes it (the
+// writer's barrier keeps the card's zero visible before the group's, the setting's keeps the group's 1 before its
+// reads); one before is in the line's cards when they are read.
+// Port 655 (the base): the Switch's only (rex/system/xmemory.h: on Windows the runtime holding them is a DLL), and only
+// when every card mark of the build also zeroes its group (g_banjo_card_groups, app/src/cpu/banjo_hot_guest.cpp: the
+// generated tree's macros from tools/store_cards.py of 2026-12-09 on; a tree made before marks cards alone).
+#if defined(__SWITCH__)
+extern "C" u8 rex_card_groups[0x4000];
+[[gnu::always_inline]] inline u8 *CardGroupBytes() { return rex_card_groups; }
+#else
+alignas(64) u8 g_card_groups_host[0x4000];  // never set: CardGroupsOn is false off the Switch
+[[gnu::always_inline]] inline u8 *CardGroupBytes() { return g_card_groups_host; }
+#endif
+REXCVAR_DEFINE_BOOL(renut_card_groups, true, "Renut",
+                    "Renut's renderer: the store cards' checks read a byte for each 64 cards (zeroed by every writer "
+                    "after a card) instead of the cards, and read and set a line's cards only when its byte says one "
+                    "was written. Exact. In-run A/B 532")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(CardGroupsOn, ::banjo::renut_gpu::kDsCardGroups)  // pgr4-nx (2026-12-09, the inlining pass)
+bool CardGroupsOn_slow_() {
+  // Port 655: and only with writers that zero the groups (g_banjo_card_groups), said once.
+  static const bool on = [] {
+    const bool key = REXCVAR_GET(renut_card_groups);
+    if (key && !g_banjo_card_groups)
+      REXLOG_INFO("[renut] renut_card_groups: off in this build (its card marks do not zero the groups: the Switch "
+                  "only, tools/store_cards.py of 2026-12-09 on, the views-only cards)");
+    return key && g_banjo_card_groups;
+  }();
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsCardGroups, on && banjo::renut_gpu::g_ab_off_plain != 532);
+}
+constexpr u32 kCardGroupWait = 256;  // intervals (~1.5 s in the race) before a group written again is set again
+u32 g_card_group_set_at[0x4000];     // the serial + 1 each group was last set at (0: never)
+// The 10 s line's: ranges answered by their groups, groups set, written cards found while setting, ranges left to the
+// cards (a group set lately).
+uint64_t g_card_group_ranges = 0, g_card_group_sets = 0, g_card_group_written = 0, g_card_group_left = 0;
+
+// The physical page of card offset 'c' (UINT32_MAX for a card no check reads): the view's offset, the 0xE0000000
+// view's cards a page lower (draw.cpp's PagesCleanImpl reads page p's at 0xE0000 + p - 1).
+[[gnu::always_inline]] inline u32 PageOfCard(u32 c) {
+  if (c >= 0xA0000u && c < 0xC0000u)
+    return c - 0xA0000u;
+  if (c >= 0xC0000u && c < 0xE0000u)
+    return c - 0xC0000u;
+  if (c >= 0xE0000u && c < 0xFFFFFu)
+    return c - 0xE0000u + 1u;
+  if (c >= 0x7F000u && c < 0x80000u)
+    return c - 0x7F000u;
+  return UINT32_MAX;
+}
+
+// Group g set back to 1, then its line's written cards back to 1 with their pages' serials (the check's own steps).
+[[gnu::noinline]] void CardGroupSet(u8 *cards, u32 g, u32 serial) {
+  __atomic_store_n(&CardGroupBytes()[g], u8(1), __ATOMIC_RELAXED);
+#if defined(__aarch64__)
+  __asm__ volatile("dmb ish" ::: "memory");  // the group's 1 before the cards are read
+#else
+  std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+  u8 *const line = cards + size_t(g) * 64u;
+#if defined(__aarch64__)
+  const uint8x16_t m = vminq_u8(vminq_u8(vld1q_u8(line), vld1q_u8(line + 16)),
+                                vminq_u8(vld1q_u8(line + 32), vld1q_u8(line + 48)));
+  const bool any_written = vminvq_u8(m) == 0;
+#else
+  bool any_written = false;
+  for (u32 i = 0; i < 64; ++i)
+    any_written |= line[i] == 0;
+#endif
+  if (any_written) {
+    for (u32 i = 0; i < 64; ++i) {
+      if (__atomic_load_n(line + i, __ATOMIC_RELAXED))
+        continue;
+      __atomic_store_n(line + i, u8(1), __ATOMIC_RELAXED);
+      ++g_card_group_written;
+      const u32 page = PageOfCard(g * 64u + i);
+      if (page < 0x20000u) {
+        g_page_serial[page] = serial;
+        g_page_serial_group[page >> 4] = serial;  // (the group's newest: serials only grow)
+        g_page_serial_super[page >> 8] = serial;  // pgr4-nx (A/B 568): the 256 pages' newest
+      }
+    }
+  }
+  g_card_group_set_at[g] = serial + 1u;
+  ++g_card_group_sets;
+}
+
+// Pages first..last's cards in the four views by their groups (as PagesCleanImpl's loop reads them: 0xA0000 + p,
+// 0xC0000 + p, 0xE0000 + p - 1 for p >= 1, 0x7F000 + p below 0x1000): true when every group is (or was just set)
+// clean; false when one was written again within kCardGroupWait of its setting (the cards' check then).
+bool CardGroupsClean(u8 *cards, u32 first, u32 last, u32 serial) {
+  u32 lo[4], hi[4], n = 0;
+  lo[n] = 0xA0000u + first, hi[n++] = 0xA0000u + last;
+  lo[n] = 0xC0000u + first, hi[n++] = 0xC0000u + last;
+  if (last >= 1)
+    lo[n] = 0xE0000u + (first ? first : 1u) - 1u, hi[n++] = 0xE0000u + last - 1u;
+  if (first < 0x1000u)
+    lo[n] = 0x7F000u + first, hi[n++] = 0x7F000u + std::min<u32>(last, 0xFFFu);
+  for (u32 k = 0; k < n; ++k) {
+    for (u32 g = lo[k] >> 6; g <= (hi[k] >> 6); ++g) {
+      if (__atomic_load_n(&CardGroupBytes()[g], __ATOMIC_RELAXED))
+        continue;
+      const u32 at = g_card_group_set_at[g];
+      if (at && serial + 1u - at < kCardGroupWait)
+        return false;
+      CardGroupSet(cards, g, serial);
+    }
+  }
+  return true;
+}
 
 // banjo_renut_store_cards_verify (PC): what the checks found. [0] pages read, [1] found written, [2..5] by the view
 // 0xA0000000 / 0xC0000000 / 0xE0000000 / 0x7F000000, [6] copies written only through the page before theirs,
@@ -1827,7 +2638,7 @@ bool LogLimited(uint32_t &counter, uint32_t limit);
 
 // The cards: the guest window's first MB (rex::memory::g_store_cards, a runtime variable this file cannot link to on
 // Windows, where the runtime is a DLL).
-u8 *StoreCards() {
+[[gnu::always_inline]] inline u8 *StoreCards() {
   static u8 *const cards = REX_KERNEL_MEMORY()->virtual_membase();
   return cards;
 }
@@ -1835,7 +2646,7 @@ u8 *StoreCards() {
 // The physical address of the guest memory at 'data' (a pointer into the raw physical view, or into the guest window at
 // a guest address of one of the views of physical memory: a vertex or index buffer's CPU address, where the game wrote
 // it), or UINT32_MAX for anything else.
-u32 PhysicalOf(const u8 *data) {
+[[gnu::always_inline]] inline u32 PhysicalOf(const u8 *data) {
   static const u8 *const physical = GuestPhysicalPtr<const u8>(0);
   const uintptr_t raw = uintptr_t(data) - uintptr_t(physical);
   if (raw < 0x20000000u)
@@ -1867,6 +2678,12 @@ void PrefetchCardLines(u32 offset) {
   if (!cards)
     return;
   const u32 page = (offset >> 12) - ((offset >> 12) != 0);
+  // pgr4-nx (2026-12-08, A/B 532): with the card groups the check reads the groups (a few lines, kept in the cache) and
+  // the 16-page serial groups, not the cards.
+  if (CardGroupsOn()) {
+    __builtin_prefetch(&g_page_serial_group[page >> 4]);
+    return;
+  }
   __builtin_prefetch(cards + 0xA0000u + page);
   __builtin_prefetch(cards + 0xC0000u + page);
   __builtin_prefetch(cards + 0xE0000u + page);
@@ -1875,7 +2692,43 @@ void PrefetchCardLines(u32 offset) {
   __builtin_prefetch(&g_page_serial[page]);
 }
 
+// pgr4-nx (2026-12-08, renut_steady_census): the card proofs timed while the census is on (the fast path sets the
+// switch at each draw): calls, pages, ticks; and the mesh objects' reproofs (MeshObjectHit).
+bool g_cards_census = false;
+uint64_t g_cards_census_calls = 0, g_cards_census_pages = 0, g_cards_census_ticks = 0;
+uint64_t g_mesh_reprove_census_n = 0, g_mesh_reprove_census_ticks = 0;
+// pgr4-nx (2026-12-08, the census's "fetch data uploaded" ~9 us a draw): UploadVertexFetchData's parts timed while the
+// census is on: [0] the copies gathered, [1] the contained lookups, [2] the fetch cache's try, [3] the copies' table
+// (held or contained), [4] the allocation, [5] the copies placed (queued, notes); and the copies by how they were
+// answered: [0] all, [1] contained first, [2] the fetch cache, [3] held, [4] contained after the table, [5] queued,
+// [6] the bytes queued, [7] calls.
+uint64_t g_fetch_census_part_ticks[6];
+uint64_t g_fetch_census_copies[8];
+[[gnu::always_inline]] inline uint64_t CardTicks() {
+#if defined(__aarch64__)
+  uint64_t v;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(v));
+  return v;
+#else
+  return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+bool PagesCleanImpl(const u8 *data, size_t bytes, uint64_t proven);
 bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
+  // pgr4-nx (A/B 557): the census' switch from its byte of the table (FastDrawLocked stored it in g_cards_census at
+  // every draw; the table has it once a fast draw asked SteadyCensusOn this half: a diagnostic's timer only).
+  if (!g_cards_census && !(banjo::renut_gpu::g_ab_off_plain != 557 &&
+                           ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsSteadyCensusOn] == 2)) [[likely]]
+    return PagesCleanImpl(data, bytes, proven);
+  const uint64_t t0 = CardTicks();
+  const bool clean = PagesCleanImpl(data, bytes, proven);
+  const uint64_t t1 = CardTicks();
+  ++g_cards_census_calls;
+  g_cards_census_pages += (bytes + 4095) >> 12;
+  g_cards_census_ticks += t1 - t0;
+  return clean;
+}
+bool PagesCleanImpl(const u8 *data, size_t bytes, uint64_t proven) {
   u8 *cards = StoreCards();
   const u32 offset = cards && bytes ? PhysicalOf(data) : UINT32_MAX;
   const bool diag = banjo::renut_gpu::StoreCardsVerifyOn();
@@ -1891,6 +2744,42 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
   bool clean = true;
   const u32 own_first = offset >> 12;
   bool own_written = false;
+  // pgr4-nx (A/B 493): pages first..last's groups all older than the proof: none of their serials is.
+  const bool groups = PageSerialGroupsOn();
+  const auto groups_older = [&](u32 first, u32 last_page) {
+    if (!groups)
+      return false;
+    for (u32 g = first >> 4; g <= (last_page >> 4); ++g)
+      if (g_page_serial_group[g] >= u32(proven))
+        return false;
+    return true;
+  };
+  // pgr4-nx (2026-12-08, renut_card_groups, A/B 532): the cards by their groups (set where written), then the pages'
+  // serials as the loop below reads them (a page, or its 16-page group's newest, in or after the proof's interval).
+  // Under the cards' verify too (CardsProve hashes every range the groups find clean); its census is the cards' loop's.
+  if (CardGroupsOn()) {
+    if (CardGroupsClean(cards, page, last, serial)) {
+      ++g_card_group_ranges;
+      const u32 pr = u32(proven);
+      const bool supers = PageSerialSupersOn();  // pgr4-nx (A/B 568)
+      for (u32 p = page; p <= last;) {
+        if (supers && g_page_serial_super[p >> 8] < pr) {
+          p = (p | 255u) + 1u;  // its 256 pages all older than the proof (p <= 0x1FFFF: no wrap)
+          continue;
+        }
+        const u32 group_end = std::min<u32>(last, p | 15u);
+        if (!groups || g_page_serial_group[p >> 4] >= pr) {
+          for (; p <= group_end; ++p)
+            if (g_page_serial[p] >= pr)
+              return false;
+        } else {
+          p = group_end + 1;
+        }
+      }
+      return true;
+    }
+    ++g_card_group_left;
+  }
   for (; page <= last; ++page) {
 #if defined(__aarch64__)
     // banjo-nx (2026-10-23, render-thread round): sixteen pages at a time where none of their cards is written (all
@@ -1901,6 +2790,10 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x16_t ce = vld1q_u8(cards + 0xE0000u + page - 1);
       const uint8x16_t cf = page < 0x1000u ? vld1q_u8(cards + 0x7F000u + page) : ca;
       if (vminvq_u8(vminq_u8(vminq_u8(ca, cc), vminq_u8(ce, cf))) != 0) {
+        if (groups_older(page, page + 15)) {
+          page += 15;  // pgr4-nx (A/B 493): clean cards, serials all older (the loop's ++page makes 16)
+          continue;
+        }
         const uint32x4_t p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p)),
@@ -1918,6 +2811,10 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x8_t ce = vld1_u8(cards + 0xE0000u + page - 1);
       const uint8x8_t cf = page < 0x1000u ? vld1_u8(cards + 0x7F000u + page) : ca;
       if (vminv_u8(vmin_u8(vmin_u8(ca, cc), vmin_u8(ce, cf))) != 0) {
+        if (groups_older(page, page + 7)) {
+          page += 7;  // pgr4-nx (A/B 493)
+          continue;
+        }
         const uint32x4_t p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer = vorrq_u32(vcgeq_u32(vld1q_u32(serials), p), vcgeq_u32(vld1q_u32(serials + 4), p));
@@ -1940,6 +2837,11 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       const uint8x8_t ce = vld1_u8(cards + 0xE0000u + page - 1);
       const uint8x8_t cf = page < 0x1000u ? vld1_u8(cards + 0x7F000u + page) : ca;
       if (vminv_u8(vorr_u8(vmin_u8(vmin_u8(ca, cc), vmin_u8(ce, cf)), outside)) != 0) {
+        if (groups_older(page, page + n - 1)) {
+          sasrt::gpu_round::Count(sasrt::gpu_round::kRt2PagesTail);
+          page += n - 1;  // pgr4-nx (A/B 493)
+          continue;
+        }
         const uint32x4_t nn = vdupq_n_u32(n), p = vdupq_n_u32(u32(proven));
         const u32 *serials = g_page_serial + page;
         const uint32x4_t newer =
@@ -1977,8 +2879,10 @@ bool PagesClean(const u8 *data, size_t bytes, uint64_t proven) {
       __atomic_store_n(e, u8(1), __ATOMIC_RELAXED);
       __atomic_store_n(f, u8(1), __ATOMIC_RELAXED);
       g_page_serial[page] = serial;
+      g_page_serial_group[page >> 4] = serial;  // pgr4-nx (A/B 493): the group's newest (serials only grow)
+      g_page_serial_super[page >> 8] = serial;  // pgr4-nx (A/B 568): the 256 pages' newest
     }
-    if (g_page_serial[page] >= u32(proven))
+    if ((!groups || g_page_serial_group[page >> 4] >= u32(proven)) && g_page_serial[page] >= u32(proven))
       clean = false;
   }
   if (diag && !clean && !own_written && own_first != 0 && g_page_serial[own_first - 1] >= u32(proven))
@@ -2040,6 +2944,8 @@ bool FetchCopyHeld(FetchCopy &known, const u8 *src, u32 size, const plume::Rende
   if (!KickHeld(src, size, known.made_serial, known.ring_resets, known.checked_serial))
     return false;
   if (first) {
+    if (banjo::renut_gpu::StoreCardsVerifyOn() && known.host)
+      render_thread::KickCopiesWait(UINT64_MAX);  // pgr4-nx (A/B 526): the copy made before it is read back
     if (banjo::renut_gpu::StoreCardsVerifyOn() && known.host && std::memcmp(known.host, src, size) != 0) {
       banjo::renut_gpu::CountKickReuse(2, size);
       known.checked_serial = 0;
@@ -2060,6 +2966,34 @@ bool QueuedStillHeld(QueuedStream &q) {
   return true;
 }
 
+// Port 760 (NFSMW-Renut; render/interval_memo_gate.h): the memo asked for a small range only while it answers some.
+REXCVAR_DEFINE_BOOL(renut_interval_memo_gate, true, "Renut",
+                    "Renut's renderer: the checks of small cached ranges (under 8 KB) leave the memo of the interval's "
+                    "hashes alone while it answers fewer than one in eight (tried again now and then). The same "
+                    "answers. false: always asked, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+IntervalMemoGate g_interval_memo_gate;
+uint64_t ExactHash(const void *data, size_t size);
+uint64_t SmallExactHash(const void *data, size_t size) {
+  static const bool on = REXCVAR_GET(renut_interval_memo_gate);
+  if (!on)
+    return ExactHash(data, size);
+  if (!g_interval_memo_gate.Ask())
+    return banjo::renut_gpu::ContentHash64(data, size);
+  const uintptr_t k = (reinterpret_cast<uintptr_t>(data) >> 4) ^ (uintptr_t(size) * 0x9E3779B1u);
+  const IntervalHash &e = g_interval_hashes[(k ^ (k >> 12)) & 4095];
+  const bool hit = e.serial == g_flush_serial && e.data == data && e.size == size;
+  if (g_interval_memo_gate.Answered(hit)) [[unlikely]] {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      RGPU_INFO("[renut] renut_interval_memo_gate: the interval memo answered {} of {} small ranges: hashed straight "
+                "away while it is so", g_interval_memo_gate.last_hits(), IntervalMemoGate::kWindow);
+    }
+  }
+  return ExactHash(data, size);
+}
+
 uint64_t ExactHash(const void *data, size_t size) {
   const uintptr_t k = (reinterpret_cast<uintptr_t>(data) >> 4) ^ (uintptr_t(size) * 0x9E3779B1u);
   IntervalHash &e = g_interval_hashes[(k ^ (k >> 12)) & 4095];
@@ -2069,6 +3003,90 @@ uint64_t ExactHash(const void *data, size_t size) {
   }
   e = {data, size, g_flush_serial, banjo::renut_gpu::ContentHash64(data, size)};
   return e.hash;
+}
+
+// pgr3-nx (2026-12-02, the console's race start grid: ~66 cached copies a frame, ~213 KB each, hashed whole because
+// their store cards showed a written page, 0 of them changed: PmullHash 9 % and PagesClean 3 % of the render thread at
+// 1020 MHz). pgr3_renut_page_hashes: a copy's range also keeps one hash per 4 KB page (built the first time a whole
+// hash finds it unchanged), and a later check rehashes only the pages found written since the copy was last proven
+// (g_page_serial, which PagesClean has just brought up to date), comparing each with its kept hash. Exact by the same
+// argument as the whole hash: a page not written since the copy was proven is the cards' proof (the rule CardsProve
+// already uses); a written page is compared with the bytes the copy was made from. The page before the range counts as
+// its first page (a store marks its first byte's page only: PagesClean's rule). Ranges outside the physical views, a
+// copy never proven, or a table slot another range holds: the whole hash, as before.
+REXCVAR_DEFINE_BOOL(pgr3_renut_page_hashes, true, "Banjo/Renut",
+                    "pgr3-nx: a cached vertex / index / fetch range whose store cards show a written page rehashes only "
+                    "its written pages (a hash per 4 KB page kept with it) instead of the whole range. Exact. false: "
+                    "the whole range, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 499 (hardened 2026-12-02): the page answer checked against the whole hash, as heap_used_bitmap_verify does.
+REXCVAR_DEFINE_BOOL(pgr3_renut_page_hashes_verify, false, "Banjo/Renut",
+                    "pgr3_renut_page_hashes: each range the pages call unchanged is hashed whole as well; a difference "
+                    "is logged and the copy dropped (the whole hash's answer). A check: every range hashed whole again")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct PageHashed {
+  const u8 *data = nullptr;
+  size_t size = 0;
+  uint64_t whole = 0;            // the whole range's hash these pages were taken from (the copy's)
+  std::vector<uint64_t> pages;   // the range's bytes within each page it touches, in order
+};
+PageHashed g_page_hashed[8192];
+uint64_t g_page_hash_stats[4] = {};  // [0] checks by pages, [1] bytes rehashed, [2] bytes not rehashed, [3] built
+
+// Whether [data, data + size) still holds the bytes whose whole hash is 'hash', given that the cards were read for it
+// in this interval (CardsProve, false) and it was last proven in interval 'proven'.
+bool SameAsProven(const u8 *data, size_t size, uint64_t proven, uint64_t hash) {
+  static const bool on = REXCVAR_GET(pgr3_renut_page_hashes);
+  // (CardsProve read this range's cards, and so updated its pages' serials, only with the store cards on.)
+  const u32 offset = on && size && proven != UINT64_MAX && banjo::renut_gpu::StoreCardsOn() ? PhysicalOf(data)
+                                                                                            : UINT32_MAX;
+  if (offset == UINT32_MAX || size > 0x20000000u - offset || size < 8192)
+    return (size < 8192 ? SmallExactHash(data, size) : ExactHash(data, size)) == hash;  // port 760
+  const uintptr_t k = (reinterpret_cast<uintptr_t>(data) >> 4) ^ (uintptr_t(size) * 0x9E3779B1u);
+  PageHashed &e = g_page_hashed[(k ^ (k >> 13)) & 8191];
+  const u32 first = offset >> 12, last = u32((uint64_t(offset) + size - 1) >> 12);
+  if (e.data == data && e.size == size && e.whole == hash && e.pages.size() == last - first + 1) {
+    const u32 lo = u32(proven);
+    size_t rehashed = 0;
+    bool same = true;
+    for (u32 page = first; page <= last && same; ++page) {
+      const bool written = g_page_serial[page] >= lo || (page == first && page != 0 && g_page_serial[page - 1] >= lo);
+      if (!written)
+        continue;
+      const size_t begin = page == first ? 0 : size_t(page) * 4096u - offset;
+      const size_t end = page == last ? size : size_t(page + 1) * 4096u - offset;
+      rehashed += end - begin;
+      same = banjo::renut_gpu::ContentHash64(data + begin, end - begin) == e.pages[page - first];
+    }
+    ++g_page_hash_stats[0];
+    g_page_hash_stats[1] += rehashed;
+    g_page_hash_stats[2] += size - rehashed;
+    static const bool verify = REXCVAR_GET(pgr3_renut_page_hashes_verify);  // port 499
+    if (same && verify && ExactHash(data, size) != hash) {
+      static uint32_t differed = 0;
+      if (differed < 8 || (differed & (differed - 1)) == 0)
+        RGPU_WARN("pgr3_renut_page_hashes_verify: a range of {} bytes the pages called unchanged differs from its "
+                  "copy ({} so far): dropped", size, differed + 1);
+      ++differed;
+      same = false;
+    }
+    if (!same)
+      e.data = nullptr;  // the range changed: the copy is dropped, and the slot with it
+    return same;
+  }
+  if (ExactHash(data, size) != hash)
+    return false;
+  e.data = data;
+  e.size = size;
+  e.whole = hash;
+  e.pages.resize(last - first + 1);
+  for (u32 page = first; page <= last; ++page) {
+    const size_t begin = page == first ? 0 : size_t(page) * 4096u - offset;
+    const size_t end = page == last ? size : size_t(page + 1) * 4096u - offset;
+    e.pages[page - first] = banjo::renut_gpu::ContentHash64(data + begin, end - begin);
+  }
+  ++g_page_hash_stats[3];
+  return true;
 }
 
 uint64_t HashGuestStream(const StreamKey &key) {
@@ -2212,13 +3230,28 @@ void RedeemQuietStream(const PendingStreamFill &f) {
 
 // After a flush converted 'f': count how long its bytes have held, and give a
 // stream that has held long enough its persistent copy.
-void TrackConvertedStream(const PendingStreamFill &f) {
+// sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies): 'src', when given, holds the bytes the fill converted (the
+// kick's copy); the hash and the cached copy are made from it.
+void TrackConvertedStream(const PendingStreamFill &f, const u8 *src = nullptr) {
   auto it = g_stream_cache.find(f.key);
   if (it == g_stream_cache.end())
     return;
   CachedStream &c = it->second;
   if (c.dynamic || c.copy)
     return;
+  // Port 541 (renut_stream_volatile_skip; wwe2k14-nx's wwe2k14_stream_volatile): a stream whose bytes changed at 8
+  // conversions in a row is hashed again only at every 16th. Skipped, it keeps stable 0 (its last hash differed) and no
+  // copy: its next draw converts it at the flush as after a differing hash. A probe that finds the bytes held clears the
+  // run, so from then on it is hashed at every conversion and promoted as before. This is the whole-stream counterpart
+  // of the range entries' kRangeChanges (below), which drops a changing range entry instead; the two counts are separate
+  // and neither changes the other's rule.
+  static const bool volatile_skip = REXCVAR_GET(renut_stream_volatile_skip);
+  const u32 volatile_seen = volatile_skip ? c.volatile_seen++ : 0u;
+  if (VolatileStreamSkip(volatile_skip, c.volatile_changes, volatile_seen)) {
+    ++g_stream_volatile_skipped;
+    c.stable = 0;
+    return;
+  }
   // banjo-nx (2026-10-23, batch 5): at the cap a stream gets no copy whatever its hash says: the hash (its guest bytes,
   // every flush) is not made then. Its count of stable flushes starts again once there is room.
   const u32 bytes = f.count * f.host_stride;
@@ -2227,13 +3260,16 @@ void TrackConvertedStream(const PendingStreamFill &f) {
     c.stable = 0;
     return;
   }
-  const uint64_t hash = HashGuestStream(f.key);
+  const uint64_t hash = src ? banjo::renut_gpu::ContentHash64(src, size_t(f.key.count) * f.key.stride)
+                            : HashGuestStream(f.key);
   // bangaio-nx (2026-10-29, v5, banjo_renut_stream_second_sighting): a range entry (no copy, see above) whose bytes were
   // new at kRangeChanges kicks in a row is dropped at the frame's start (ForgetChangingRanges): Bangai-O rewrites its
   // sprite buffers at the same places every frame, so those ranges recur with new bytes and were never cached, but
   // kept ~100,000 entries that the replaced-range and idle passes walked (the v4 console storm). Not here: a kick may
   // come in the middle of a draw's BindStreams, which holds its entry.
   const bool same = hash == c.hash;
+  if (volatile_skip)  // port 541: a first conversion has nothing to hold against
+    c.volatile_changes = u8(VolatileChangesAfter(c.volatile_changes, same && c.hashed));
   if (same)
     c.changes = 0;
   else if (c.hashed && !c.whole && ++c.changes == kRangeChanges && SecondSightingOn())
@@ -2248,8 +3284,8 @@ void TrackConvertedStream(const PendingStreamFill &f) {
     return;
   // Converted again rather than copied from f.host: upload memory is
   // write-combined, slow to read back.
-  ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, f.guest, f.stride, f.count,
-                  f.endian, copy.cpu);
+  ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, src ? src : f.guest,
+                  f.stride, f.count, f.endian, copy.cpu);
   c.copy = copy;
   c.bytes = bytes;
   c.checked_frame = g_stream_cache_frame;
@@ -2259,8 +3295,31 @@ void TrackConvertedStream(const PendingStreamFill &f) {
 
 // banjo-nx (2026-10-27, render thread night): the reset out of line and cold: Bound is about 25 KB, and inlined into the
 // draw functions its temporary made FastDrawLocked's stack frame 31 KB (3.4 KB before; b12's objdump).
+// pgr4-nx (2026-12-09, renut_reset_bound_in_place, A/B 585): value-initialised where it is, not a 25 KB temporary on the
+// stack value-initialised and then copied over it (~17 % of the render thread's memcpy samples on the line). The
+// same object.
+REXCVAR_DEFINE_BOOL(renut_reset_bound_in_place, true, "Renut",
+                    "Renut's renderer: a new command list's bound state reset in place, not built on the stack and "
+                    "copied (25 KB). The same state. In-run A/B 585")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static_assert(std::is_trivially_destructible_v<Bound>, "ResetBound's placement new ends the old one's lifetime");
+// pgr4-nx (2026-12-10, A/B 590): see Bound::zero_bound.
+REXCVAR_DEFINE_BOOL(renut_zero_stream_once, true, "Renut",
+                    "Renut's renderer: the zero stream (the missing vertex inputs' defaults) bound once a command "
+                    "list, not looked at at every draw. Exact. In-run A/B 590")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ZeroStreamOnceOn, ::banjo::renut_gpu::kDsZeroStreamOnce)  // pgr4-nx (A/B 590)
+bool ZeroStreamOnceOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_zero_stream_once);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsZeroStreamOnce,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 590);
+}
 [[gnu::cold, gnu::noinline]] void ResetBound(uint64_t generation) {
-  g_bound = Bound{};
+  static const bool in_place = REXCVAR_GET(renut_reset_bound_in_place);
+  if (in_place && banjo::renut_gpu::g_ab_off_plain != 585)
+    ::new (static_cast<void *>(&g_bound)) Bound{};
+  else
+    g_bound = Bound{};
   g_bound.generation = generation;
 }
 [[gnu::always_inline]] inline void SyncBound(VideoState &s) {  // banjo-nx (2026-10-27): inline (a call a draw)
@@ -2299,6 +3358,12 @@ plume::RenderPrimitiveTopology Topology(u32 primitive) {
 // Render targets
 // ---------------------------------------------------------------------------
 
+// pgr4-nx (2026-12-09, A/B 547): sasrt_renut_depth_restore (latched at start) from the switch table at the draw path's
+// sites.
+RENUT_SWITCH_HOT(DepthRestoreSw, ::banjo::renut_gpu::kDsDepthRestore)  // pgr4-nx (2026-12-09, the inlining pass)
+bool DepthRestoreSw_slow_() {
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDepthRestore, banjo::renut_gpu::DepthRestoreOn());
+}
 struct Targets {
   HostSurface *colors[d3d::kMaxRenderTargets] = {};
   uint32_t color_count = 0;
@@ -2314,6 +3379,10 @@ struct Targets {
   // key keeps the draw's depth and stencil words, so its shader variants are the ones it had with the target bound
   // (constant 909 is decided by them; without a depth format the pipeline takes no depth state from them).
   bool depth_dropped = false;
+  // Port 458 (2026-11-30; the cache-key audit, gap 4): DropSmallerDepth kept a depth target smaller than the colour
+  // target (the draw tests it; no UI target to take): a later draw whose depth control no longer uses it would have it
+  // dropped, so FastDrawLocked gathers again when the depth control may have changed, as after a drop.
+  bool depth_kept_smaller = false;
 };
 
 // ssasr-nx (2026-11-25, with sasrt_renut_depth_restore): a draw that writes both a colour target over its depth target's
@@ -2324,7 +3393,7 @@ struct Targets {
 // stencil pass in the same draws), then tests its bloom source pass (the waterfalls' glow) against that depth; without it
 // the glow showed through the stands' roofs. The colour is made the newer write again here.
 static void SsasrAliasedColorWinsLocked(const Targets &targets, u32 color_count, u32 color_mask) {
-  if (!targets.depth || !banjo::renut_gpu::DepthRestoreOn())
+  if (!targets.depth || !DepthRestoreSw())
     return;
   const std::vector<HostSurface *> &candidates = targets.depth->sasrt_restore_candidates;
   if (candidates.empty())
@@ -2410,6 +3479,41 @@ inline bool HandOverSourceIsDrawTarget(const HostSurface *source) {
   return false;
 }
 void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags);
+// ssasr-nx (2026-11-28, ssasr_handover_pingpong): DepthHandOverBeforeBindLocked's 'clear_rect' is a draw's proven cover.
+constexpr u32 kPingPongCoverFlag = 0x80000000u;
+extern uint64_t g_pingpong[6];
+bool SsasrPingPongOn();
+bool SsasrPingPongKeyOn();  // port 454: the key alone (no A/B), latched
+void PingPongReport();
+// The draw being recorded writes every pixel of g_pp_cover_rect (guest pixels) of g_pp_cover_surface, and only there.
+HostSurface *g_pp_cover_surface = nullptr;
+plume::RenderRect g_pp_cover_rect{};
+// 'r' inside 'c'; an empty 'r' (a whole clear's token: the same everywhere) is inside any rect.
+inline bool PingPongWithin(const plume::RenderRect &r, const plume::RenderRect &c) {
+  return r.right <= r.left || r.bottom <= r.top ||
+         (c.left <= r.left && r.right <= c.right && c.top <= r.top && r.bottom <= c.bottom);
+}
+// A whole clear's colour as a token (the same colour, the same token; never 0).
+uint64_t PingPongClearToken(const float color[4]) {
+  static std::vector<std::array<uint32_t, 4>> seen;
+  std::array<uint32_t, 4> k;
+  std::memcpy(k.data(), color, sizeof(k));
+  for (size_t i = 0; i < seen.size(); ++i)
+    if (seen[i] == k)
+      return 0x8000000000000000ull | (i + 1);
+  if (seen.size() >= 4096)
+    return 0;
+  seen.push_back(k);
+  return 0x8000000000000000ull | seen.size();
+}
+// A draw's write of colour target 'c' accounted for: inside the proven cover only, the token stays (its rect the cover).
+inline void PingPongNoteDrawWrite(HostSurface *c) {
+  if (c == g_pp_cover_surface && c->pp_strip && c->pp_strip_writes + 1 == c->writes &&
+      PingPongWithin(c->pp_strip_rect, g_pp_cover_rect)) {
+    c->pp_strip_writes = c->writes;
+    c->pp_strip_rect = g_pp_cover_rect;
+  }
+}
 // banjo-nx (2026-10-28, GPU block, diagnostic): why the next MaterialiseLocked draws (the hand-over line's causes): 7 a
 // bind for a draw writing depth or stencil, 8 a draw sampling it with its target bound, 9 other.
 int g_materialise_cause = 9;
@@ -2447,10 +3551,396 @@ REXCVAR_DEFINE_BOOL(dmc_renut_color_handover_readonly, true, "Banjo/Renut",
                     "left in its image instead of drawing it into its destination first. The same pixels. false: "
                     "drawn out at every bind, as before. Read at start")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
-inline bool DmcColorHandOverReadonlyOn() {
+RENUT_SWITCH_HOT(DmcColorHandOverReadonlyOn, ::banjo::renut_gpu::kDsDmcColorHandOverReadonlyOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool DmcColorHandOverReadonlyOn_slow_() {
   static const bool on = REXCVAR_GET(dmc_renut_color_handover_readonly);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDmcColorHandOverReadonlyOn, on);
+}
+// ssasr-nx (2026-12-01, the shader-cost goal's batch 2; A/B 317): a single-sample colour resolve copies only what its
+// target's known writes changed since the same resolve into the same destination (HostSurface::rr, surfaces.h). The
+// post chain resolves its whole 1280x720 after each of nine passes that draw a shrinking rectangle in a corner. Exact:
+// the destination still holds that earlier resolve (its resolve_signature, which every other write of it resets, as
+// banjo_renut_resolve_skip relies on), the target's image is the same (generation) and every write of it since is a
+// draw whose pixels lie in its viewport (clip-space clipping; two pixels wider for the edges) and its scissor, so the
+// texels outside the union are the destination's already.
+REXCVAR_DEFINE_BOOL(ssasr_resolve_dirty_rect, true, "SSASR/GPU",
+                    "deko3d renderer: a colour resolve copies only the rect its target's draws changed since the same "
+                    "resolve into the same destination (same texels; A/B 317). false: the whole rect every time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_diag_ui_depth_rect, false, "SSASR/GPU",
+                    "Diagnostic: the rect the draws after the composite use of the UI depth target, every 10 s")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool SsasrResolveDirtyOn() {
+  static const bool on = REXCVAR_GET(ssasr_resolve_dirty_rect) && IsDeko3DSw();
+  return on && banjo::renut_gpu::g_ab_off_plain != 317 && banjo::renut_gpu::g_ab_off_plain != 327;
+}
+uint64_t g_rr_partial = 0, g_rr_partial_px = 0, g_rr_full_px = 0, g_rr_none = 0;  // the resolves so (the 10 s line)
+// ssasr-nx (2026-12-01, diagnostic for a partial UI depth upscale): the draws after the composite that test or write the
+// UI depth target (made whole by UiDepthAfterCompositeLocked at the first of them): the union of their viewports and
+// scissors a frame, reported every 10 s. A frame's union much smaller than the target would let the upscale cover it
+// alone.
+HostSurface *g_ui_depth_diag = nullptr;
+struct UiDepthDiag {
+  int32_t l = 0, t = 0, r = 0, b = 0;  // this frame's union (r <= l: none yet)
+  uint64_t frames = 0, draws = 0, area = 0, max_area = 0, target_area = 0;
+  int32_t wl = 0, wt = 0, wr = 0, wb = 0;  // the window's union
+  // Depth clears after the composite (of the scene depth before the redirect, of the UI depth after), whole or in part,
+  // and what a frame did first with depth after the composite: a whole clear, a clear in part, a draw testing it.
+  uint64_t clear_scene[2] = {0, 0}, clear_ui[2] = {0, 0}, first[3] = {0, 0, 0};
+  uint64_t event_frame = ~0ull;
+} g_uid;
+void UiDepthDiagFrameEnd() {
+  UiDepthDiag &u = g_uid;
+  if (u.r > u.l && u.b > u.t) {
+    const uint64_t a = uint64_t(u.r - u.l) * uint64_t(u.b - u.t);
+    ++u.frames;
+    u.area += a;
+    u.max_area = std::max(u.max_area, a);
+    if (u.wr <= u.wl) {
+      u.wl = u.l, u.wt = u.t, u.wr = u.r, u.wb = u.b;
+    } else {
+      u.wl = std::min(u.wl, u.l), u.wt = std::min(u.wt, u.t), u.wr = std::max(u.wr, u.r), u.wb = std::max(u.wb, u.b);
+    }
+  }
+  u.l = u.t = u.r = u.b = 0;
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  if (const auto now = std::chrono::steady_clock::now(); now >= next) {
+    next = now + std::chrono::seconds(10);
+    if (u.frames)
+      RGPU_INFO("[renut] UI depth (diagnostic): {} frames, {} draws testing or writing it; a frame's union of their "
+                "rects {:.1f} % of the target on average, {:.1f} % at most; the window's union ({},{})-({},{}); depth "
+                "clears after the composite: the scene depth's {} whole / {} in part, the UI depth's {} / {}; a frame's "
+                "first depth use after it: a whole clear {}, a clear in part {}, a draw {}",
+                u.frames, u.draws, 100.0 * double(u.area) / double(u.frames * std::max<uint64_t>(u.target_area, 1)),
+                100.0 * double(u.max_area) / double(std::max<uint64_t>(u.target_area, 1)), u.wl, u.wt, u.wr, u.wb,
+                u.clear_scene[0], u.clear_scene[1], u.clear_ui[0], u.clear_ui[1], u.first[0], u.first[1], u.first[2]);
+    u.clear_scene[0] = u.clear_scene[1] = u.clear_ui[0] = u.clear_ui[1] = 0;
+    u.first[0] = u.first[1] = u.first[2] = 0;
+    u.frames = u.draws = u.area = u.max_area = 0;
+    u.wl = u.wt = u.wr = u.wb = 0;
+  }
+}
+// ssasr-nx (2026-12-01, the shader-cost goal; A/B 319): the UI depth target filled from the scene's depth only where the
+// draws after the composite use it. UiDepthAfterCompositeLocked filled all of it (0.58 ms a frame at 1280x736 on the
+// console) for the first draw that tests depth after the composite. Now that draw only begins it (the stencil cleared and
+// the frame's lookups redirected, as before), and each draw that tests or writes depth or stencil there first has the part
+// of its rect (viewport and scissor, two pixels wider for the edges) not filled yet filled (UiDepthEnsureLocked: the
+// bounding box of what is filled and the new rect, less what is filled, in up to four strips). Anything else that uses
+// the UI depth target (a clear in part, a resolve, a copy, a texture bind, any other bind) has all of it filled first; a
+// clear of all of its depth leaves nothing to fill. Every pixel a draw tests is the same nearest texel of the same scene
+// depth as before (nothing else writes the scene's depth target once the lookups are redirected; checked by its
+// generation and writes): the same pixels.
+REXCVAR_DEFINE_BOOL(ssasr_ui_depth_partial, false, "SSASR/GPU",
+                    "deko3d renderer: the UI depth target is filled from the scene's depth only where the draws after "
+                    "the composite test or write it (same pixels; A/B 319). false: all of it at the first such draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct UiDepthPartial {
+  HostSurface *ui = nullptr, *scene = nullptr;
+  uint64_t scene_generation = 0, scene_writes = 0;
+  plume::RenderRect covered{0, 0, 0, 0};  // filled so far (host pixels of the UI target)
+  bool active = false;   // parts not filled yet
+  bool draw_ok = false;  // the bind under way is a draw's whose rect is filled
+  uint64_t begun = 0, strips = 0, strip_px = 0, completed = 0, cleared = 0, lost = 0;  // the 10 s line
+} g_uip;
+bool SsasrUiDepthPartialOn() {
+  static const bool on = REXCVAR_GET(ssasr_ui_depth_partial) && IsDeko3DSw();
+  return on && banjo::renut_gpu::g_ab_off_plain != 319 && banjo::renut_gpu::g_ab_off_plain != 327;
+}
+// Fills what of 'want' (host pixels) is not filled yet.
+void UiDepthEnsureLocked(plume::RenderRect want) {
+  UiDepthPartial &u = g_uip;
+  if (!u.active || !u.ui)
+    return;
+  const int32_t w = int32_t(u.ui->scale.Size(u.ui->width)), h = int32_t(u.ui->scale.Size(u.ui->height));
+  want.left = std::clamp(want.left, 0, w), want.right = std::clamp(want.right, 0, w);
+  want.top = std::clamp(want.top, 0, h), want.bottom = std::clamp(want.bottom, 0, h);
+  if (want.right <= want.left || want.bottom <= want.top)
+    return;
+  const plume::RenderRect c = u.covered;
+  const bool none = c.right <= c.left || c.bottom <= c.top;
+  if (!none && want.left >= c.left && want.top >= c.top && want.right <= c.right && want.bottom <= c.bottom)
+    return;
+  const plume::RenderRect b = none ? want
+                                   : plume::RenderRect(std::min(c.left, want.left), std::min(c.top, want.top),
+                                                       std::max(c.right, want.right), std::max(c.bottom, want.bottom));
+  plume::RenderRect strips[4];
+  uint32_t n = 0;
+  if (none) {
+    strips[n++] = b;
+  } else {
+    if (c.top > b.top)
+      strips[n++] = plume::RenderRect(b.left, b.top, b.right, c.top);
+    if (b.bottom > c.bottom)
+      strips[n++] = plume::RenderRect(b.left, c.bottom, b.right, b.bottom);
+    if (c.left > b.left)
+      strips[n++] = plume::RenderRect(b.left, c.top, c.left, c.bottom);
+    if (b.right > c.right)
+      strips[n++] = plume::RenderRect(c.right, c.top, b.right, c.bottom);
+  }
+  HostSurface *const sc = u.scene;
+  if (!sc || !sc->texture || sc->generation != u.scene_generation || sc->writes != u.scene_writes) [[unlikely]] {
+    // Cannot happen while the lookups are redirected; said if it does (the parts are then filled from what is there).
+    ++u.lost;
+    static u32 logged = 0;
+    if (LogLimited(logged, 4))
+      RGPU_WARN("[renut] UI depth (ssasr_ui_depth_partial): the scene's depth target changed before all of the UI one "
+                "was filled");
+  }
+  if (sc && UiDepthPassLocked(sc, false, strips, n) == u.ui) {
+    ++u.strips;
+    for (uint32_t i = 0; i < n; ++i)
+      u.strip_px += uint64_t(strips[i].right - strips[i].left) * uint64_t(strips[i].bottom - strips[i].top);
+  }
+  u.covered = b;
+  if (b.left <= 0 && b.top <= 0 && b.right >= w && b.bottom >= h)
+    u.active = false;
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+}
+void UiDepthCompleteLocked() {
+  if (g_uip.active) {
+    ++g_uip.completed;
+    UiDepthEnsureLocked(plume::RenderRect(0, 0, INT32_MAX / 2, INT32_MAX / 2));
+  }
+}
+// A draw with the UI depth target bound, before its targets are bound: its rect filled when it tests or writes depth or
+// stencil (depth control bits 0-2).
+void UiDepthBeforeDrawLocked(u32 depth_control, const plume::RenderViewport &v, const plume::RenderRect &sc) {
+  if (depth_control & 7u) {
+    const int32_t l = std::max(int32_t(std::floor(std::min(v.x, v.x + v.width))) - 2, sc.left);
+    const int32_t tp = std::max(int32_t(std::floor(std::min(v.y, v.y + v.height))) - 2, sc.top);
+    const int32_t r = std::min(int32_t(std::ceil(std::max(v.x, v.x + v.width))) + 2, sc.right);
+    const int32_t b = std::min(int32_t(std::ceil(std::max(v.y, v.y + v.height))) + 2, sc.bottom);
+    UiDepthEnsureLocked(plume::RenderRect(l, tp, r, b));
+  }
+  g_uip.draw_ok = true;
+}
+void UiDepthReport() {
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  if (const auto now = std::chrono::steady_clock::now(); now >= next) {
+    next = now + std::chrono::seconds(10);
+    const UiDepthPartial &u = g_uip;
+    RGPU_INFO("[renut] UI depth in parts (ssasr_ui_depth_partial, so far): {} frames begun, {} passes filling {:.1f} M "
+              "pixels, {} filled whole for another use, {} left unfilled by a whole clear, {} lost", u.begun, u.strips,
+              double(u.strip_px) / 1e6, u.completed, u.cleared, u.lost);
+  }
+}
+// surfaces.cpp (TransitionSurfaceLocked): the UI depth target moving to another layout than depth writes (sampled, a
+// copy's source) has all of it filled first.
+void UiDepthBeforeTransitionLocked(HostSurface *surface, plume::RenderTextureLayout layout) {
+  if (g_uip.active && surface == g_uip.ui && layout != plume::RenderTextureLayout::DEPTH_WRITE) [[unlikely]]
+    UiDepthCompleteLocked();
+}
+// surfaces.cpp: a surface retired.
+void UiDepthForgetLocked(const HostSurface *surface) {
+  if (surface == g_uip.ui || surface == g_uip.scene) {
+    g_uip.active = false;
+    g_uip.ui = g_uip.scene = nullptr;
+  }
+}
+// ssasr-nx (2026-12-01, diagnostic, off: groundwork for drawing the shadow cascades straight into the layers of the
+// array the scene samples, A/B 304): the depth target resolved into a stacked texture's slices and that texture; per 10
+// s its clears (stencil cleared to 0 or to another value), its draws' stencil use (a test that can fail, a write of
+// anything but 0), the words resolved from it, the slices out of turn, and the texture sampled while a cascade is under
+// way (between the target's whole depth clear and its resolve); once, deko3d's layouts of the target as a 2D image and
+// as an array of the texture's depth.
+REXCVAR_DEFINE_BOOL(ssasr_diag_cascade_layers, false, "SSASR/GPU",
+                    "Diagnostic: the shadow cascades' depth target and stacked texture, for drawing them into an array's "
+                    "layers (every 10 s)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct CascadeDiag {
+  HostSurface *src = nullptr;
+  HostTexture *dest = nullptr;
+  bool in_flight = false, probed = false;
+  int last_slice = -1;
+  uint64_t resolves = 0, out_of_turn = 0, words = 0, clears = 0, whole_depth_clears = 0, stencil_clears_0 = 0,
+           stencil_clears_other = 0, draws = 0, stencil_draws = 0, test_can_fail = 0, writes_not_0 = 0,
+           read_in_flight = 0, reads = 0;
+} g_cdiag;
+bool CascadeDiagOn() {
+  static const bool on = REXCVAR_GET(ssasr_diag_cascade_layers);
   return on;
 }
+void CascadeDiagReport() {
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  if (const auto now = std::chrono::steady_clock::now(); now >= next) {
+    next = now + std::chrono::seconds(10);
+    const CascadeDiag &c = g_cdiag;
+    RGPU_INFO("[renut] cascades (diagnostic, so far): {} resolves into the stacked texture ({} out of turn, {} with "
+              "words); the target: {} clears ({} of all its depth; stencil cleared to 0 {}, to another value {}), {} "
+              "draws ({} with stencil: {} with a test that can fail, {} writing other than 0); the texture sampled {} "
+              "times, {} of them while a cascade was under way",
+              c.resolves, c.out_of_turn, c.words, c.clears, c.whole_depth_clears, c.stencil_clears_0,
+              c.stencil_clears_other, c.draws, c.stencil_draws, c.test_can_fail, c.writes_not_0, c.reads,
+              c.read_in_flight);
+  }
+}
+void CascadeDiagResolve(HostSurface *surface, HostTexture *dest, u32 slice, bool words) {
+  CascadeDiag &c = g_cdiag;
+  if (!dest || !dest->stacked)
+    return;
+  if (c.src != surface || c.dest != dest)
+    c.last_slice = -1;
+  c.src = surface;
+  c.dest = dest;
+  c.in_flight = false;
+  ++c.resolves;
+  if (words)
+    ++c.words;
+  if (c.last_slice >= 0 && int(slice) != c.last_slice + 1 && slice != 0)
+    ++c.out_of_turn;
+  c.last_slice = int(slice);
+  if (!c.probed) {
+    c.probed = true;
+#if defined(PLUME_DEKO3D)
+    RGPU_INFO("[renut] cascades (diagnostic): target {:08X} {}x{} (host {}x{}, format {}) into {:08X} {}x{}x{} (format {}); "
+              "deko3d: {}", surface->guest_va, surface->width, surface->height, surface->scale.Size(surface->width),
+              surface->scale.Size(surface->height), int(surface->format), dest->guest_va, dest->width, dest->height,
+              dest->depth, int(dest->host_format),
+              plume::Deko3DLayerLayoutProbe(surface->format, surface->scale.Size(surface->width),
+                                            surface->scale.Size(surface->height), dest->depth));
+#endif
+  }
+  CascadeDiagReport();
+}
+void CascadeDiagDraw(u32 dc, u32 srm) {
+  CascadeDiag &c = g_cdiag;
+  ++c.draws;
+  if (!(dc & 1u))
+    return;
+  ++c.stencil_draws;
+  const bool two_sided = (dc >> 7) & 1u;
+  const u32 ref = srm & 0xFFu, wmask = (srm >> 16) & 0xFFu;
+  auto fails = [](u32 func) { return func != 7u; };
+  // A write of something other than 0: an op other than KEEP (0) and ZERO (1), unless REPLACE (2) of a reference that
+  // is 0 under the write mask.
+  auto writes = [&](u32 op) { return op > 1u && !(op == 2u && (ref & wmask) == 0); };
+  if (fails((dc >> 8) & 7u) || (two_sided && fails((dc >> 20) & 7u)))
+    ++c.test_can_fail;
+  if (wmask && (writes((dc >> 11) & 7u) || writes((dc >> 14) & 7u) || writes((dc >> 17) & 7u) ||
+                (two_sided && (writes((dc >> 23) & 7u) || writes((dc >> 26) & 7u) || writes((dc >> 29) & 7u)))))
+    ++c.writes_not_0;
+}
+[[gnu::noinline]] void UiDepthDiagNoteDraw(const HostSurface *d) {
+  const plume::RenderViewport &v = g_bound.viewport;
+  const plume::RenderRect &sc = g_bound.scissor;
+  const int32_t l = std::max({int32_t(std::floor(std::min(v.x, v.x + v.width))), sc.left, 0});
+  const int32_t tp = std::max({int32_t(std::floor(std::min(v.y, v.y + v.height))), sc.top, 0});
+  const int32_t r = std::min({int32_t(std::ceil(std::max(v.x, v.x + v.width))), sc.right, int32_t(d->scale.Size(d->width))});
+  const int32_t b = std::min({int32_t(std::ceil(std::max(v.y, v.y + v.height))), sc.bottom, int32_t(d->scale.Size(d->height))});
+  UiDepthDiag &u = g_uid;
+  ++u.draws;
+  u.target_area = uint64_t(d->scale.Size(d->width)) * d->scale.Size(d->height);
+  if (r <= l || b <= tp)
+    return;
+  if (u.r <= u.l) {
+    u.l = l, u.t = tp, u.r = r, u.b = b;
+  } else {
+    u.l = std::min(u.l, l), u.t = std::min(u.t, tp), u.r = std::max(u.r, r), u.b = std::max(u.b, b);
+  }
+}
+// A draw's write of colour target 'c' (after SetViewport: g_bound holds its viewport and scissor), for the tracked
+// resolves (HostSurface::rr). The caller counts it (rr_notes). 'open': the entries to note it in (A/B 509's: those whose
+// union is not the whole target yet), which it updates; null: every entry with a destination, as before.
+[[gnu::noinline]] void RrNoteDrawWrite(HostSurface *c, uint8_t *open = nullptr) {
+  const plume::RenderViewport &v = g_bound.viewport;
+  const plume::RenderRect &sc = g_bound.scissor;
+  const float vx0 = std::min(v.x, v.x + v.width), vx1 = std::max(v.x, v.x + v.width);
+  const float vy0 = std::min(v.y, v.y + v.height), vy1 = std::max(v.y, v.y + v.height);
+  const int32_t w = int32_t(c->scale.Size(c->width)), h = int32_t(c->scale.Size(c->height));
+  const int32_t l = std::max({int32_t(std::floor(vx0)) - 2, sc.left, 0});
+  const int32_t tp = std::max({int32_t(std::floor(vy0)) - 2, sc.top, 0});
+  const int32_t r = std::min({int32_t(std::ceil(vx1)) + 2, sc.right, w});
+  const int32_t b = std::min({int32_t(std::ceil(vy1)) + 2, sc.bottom, h});
+  if (r <= l || b <= tp)
+    return;  // nothing written
+  for (u32 i = 0; i < 4; ++i) {
+    HostSurface::RrEntry &e = c->rr[i];
+    if (open ? !((*open >> i) & 1u) : !e.dest_va)
+      continue;
+    if (e.right <= e.left) {
+      e.left = l, e.top = tp, e.right = r, e.bottom = b;
+    } else {
+      e.left = std::min(e.left, l), e.top = std::min(e.top, tp);
+      e.right = std::max(e.right, r), e.bottom = std::max(e.bottom, b);
+    }
+    // pgr4-nx (A/B 509): the whole target (every rect is cut to it: no later draw changes the union).
+    if (open && e.left == 0 && e.top == 0 && e.right == w && e.bottom == h)
+      *open &= uint8_t(~(1u << i));
+  }
+}
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_rr_covered_skip, A/B 509): each fast draw's write of a colour target with
+// a tracked resolve read the four entries' destinations (five lines of the target) and noted its rect into each, though
+// the target's main resolve's union is the whole target a few draws into the frame (RrNoteDrawWrite and that test ~2 % of
+// the render thread in e28). The draws are counted on the target's line (rr_notes); only the entries whose union is not
+// whole yet are read and noted. Exact: a whole union is what any later draw would leave, and the resolve's test of every
+// write being known reads the same count.
+REXCVAR_DEFINE_BOOL(renut_rr_covered_skip, true, "Renut",
+                    "Renut's renderer: a draw's rect is noted only into the tracked resolves (ssasr_resolve_dirty_rect) "
+                    "whose union is not the whole target yet, from a mask on the target's line. Exact. In-run A/B 509")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// A draw's write of colour target 'c' for the tracked resolves: counted, and noted where it can change a union.
+[[gnu::noinline]] void RrNoteVerify(const HostSurface *c) {
+  // Under banjo_renut_fast_draw_verify: the mask is the entries' destinations, and a closed entry's union is whole.
+  static uint64_t bad = 0;
+  uint8_t live = 0;
+  for (u32 i = 0; i < 4; ++i)
+    live |= uint8_t(c->rr[i].dest_va ? 1u << i : 0u);
+  const int32_t w = int32_t(c->scale.Size(c->width)), h = int32_t(c->scale.Size(c->height));
+  bool ok = live == c->rr_live && (c->rr_open & ~live) == 0;
+  for (u32 i = 0; i < 4; ++i) {
+    const HostSurface::RrEntry &e = c->rr[i];
+    if (((live & ~c->rr_open) >> i) & 1u)
+      ok = ok && e.left == 0 && e.top == 0 && e.right == w && e.bottom == h;
+  }
+  if (!ok && ++bad <= 16)
+    RGPU_INFO("[renut] verify (renut_rr_covered_skip): target {:08X} mask {:X} open {:X}, destinations {:X}, {}x{}",
+              c->guest_va, c->rr_live, c->rr_open, live, w, h);
+}
+inline bool FastDrawVerifyOn();
+[[gnu::always_inline]] inline void RrNoteDraw(HostSurface *c) {
+  // pgr4-nx (A/B 555): the switch from the table and the verify from FastDrawLocked's config byte (two statics before,
+  // read for every target of every fast draw).
+  static const bool on = REXCVAR_GET(renut_rr_covered_skip);
+  if (::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsRrCoveredSkip,
+                                          [] { return on && banjo::renut_gpu::g_ab_off_plain != 509; })) {
+    if (FastDrawVerifyOn()) [[unlikely]]
+      RrNoteVerify(c);
+    if (c->rr_live) {
+      ++c->rr_notes;
+      if (c->rr_open)
+        RrNoteDrawWrite(c, &c->rr_open);
+    }
+  } else if (c->rr[0].dest_va | c->rr[1].dest_va | c->rr[2].dest_va | c->rr[3].dest_va) {
+    ++c->rr_notes;
+    RrNoteDrawWrite(c);
+  }
+}
+
+// pgr4-nx (2026-12-08, the 24.4 ms goal; renut_kept_targets_unhanded, A/B 533): raised at every change of a surface's
+// 'handed' count (the two places it moves). A fast draw whose targets are the draw before's, which held no surface with
+// a hand-over left in it at this generation, skips the per-target 'handed' tests (the ping-pong test and
+// HandOverBeforeDrawLocked's loops: a miss on each target's surface line at nearly every draw); its depth-readonly answer
+// is made as before. Exact: no surface's count moved since they were all 0. On by default from 2026-12-09: its in-run
+// A/B read at equal load (scratchpad ab_fit.py) was -0.6 %, -1.4 % and -1.9 % in three console runs (e64, e65, e71;
+// each within ~1-2 standard errors, all the same way).
+uint64_t g_handed_gen = 1;
+REXCVAR_DEFINE_BOOL(renut_kept_targets_unhanded, true, "Renut",
+                    "Renut's renderer: a fast draw with the draw before's targets skips their hand-over tests while no "
+                    "surface's hand-over count changed since those targets were seen holding none. Exact. In-run A/B "
+                    "533")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-09): A/B target 540 switches off together the night's small exact skips (533, 536, 537, 538), each
+// too small for a run's halves to measure alone (~1-2 % standard error a target with three in a run).
+[[gnu::always_inline]] inline bool NightBatchOff() { return banjo::renut_gpu::g_ab_off_plain == 540; }
+RENUT_SWITCH_HOT(KeptTargetsUnhandedOn, ::banjo::renut_gpu::kDsKeptTargetsUnhanded)  // pgr4-nx (2026-12-09, the inlining pass)
+bool KeptTargetsUnhandedOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_kept_targets_unhanded);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeptTargetsUnhanded, on && banjo::renut_gpu::g_ab_off_plain != 533 && !NightBatchOff());
+}
+uint64_t g_kept_unhanded = 0;  // the 10 s line's: draws that skipped the tests
 
 // kameo-nx (2026-11-03, banjo_deko3d_color_handover, banjo_deko3d_depth_handover_sampled): before a draw looks at its
 // textures. A colour target holding a resolve left in its image, or a depth target when the draw writes depth or stencil,
@@ -2458,8 +3948,11 @@ inline bool DmcColorHandOverReadonlyOn() {
 // draw can name the image the draw is about to write. Otherwise a depth target's image can be sampled while it is only
 // tested. The same words as FastDrawLocked's and the full path's depth writes (the raw device's: a superset of the key's).
 // dmc_devil-nx: 'color_mask', the draw's colour mask (4 bits a target; 0xFFFF: every target written, as before).
+// ssasr-nx (2026-11-28, ssasr_handover_pingpong): 'cover', when not null, a rect (guest pixels) the draw writes every pixel
+// of (PingPongCoverLocked; its one colour target): the image is taken, not drawn from.
 [[gnu::always_inline]] inline void HandOverBeforeDrawLocked(const Targets &t, u32 depth_control, u32 stencil_ref_mask,
-                                                            u32 color_mask = 0xFFFFu) {
+                                                            u32 color_mask = 0xFFFFu,
+                                                            const plume::RenderRect *cover = nullptr) {
   const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
                       DmcStencilWrites(depth_control, stencil_ref_mask);  // dmc_devil-nx
   const bool sampled = banjo::renut_gpu::DepthHandOverSampledOn();
@@ -2468,7 +3961,12 @@ inline bool DmcColorHandOverReadonlyOn() {
     if (t.colors[i]->handed && (!DmcColorHandOverReadonlyOn() || ((color_mask >> (4 * i)) & 0xFu) != 0u))
         [[unlikely]] {
       g_materialise_cause = 7;
-      DepthHandOverBeforeBindLocked(t.colors[i], nullptr, 0);
+      if (cover) {
+        DepthHandOverBeforeBindLocked(t.colors[i], cover, 1u | kPingPongCoverFlag);
+      } else {
+        ++g_pingpong[4];  // diagnostic: a handed colour target drawn into without a proven cover
+        DepthHandOverBeforeBindLocked(t.colors[i], nullptr, 0);
+      }
       g_materialise_cause = 9;
     }
   }
@@ -2564,7 +4062,7 @@ bool GatherTargetsWords(const u32 *words, Targets &t) {
   }
   t.guest_width = d3d::SurfaceWidth(first->size_word);
   t.guest_height = d3d::SurfaceHeight(first->size_word);
-  if (t.depth && banjo::renut_gpu::DepthRestoreOn()) {  // sasrt-nx (2026-10-20): the EDRAM depth restore
+  if (t.depth && DepthRestoreSw()) {  // sasrt-nx (2026-10-20): the EDRAM depth restore
     if (HostSurface *color = DepthRestoreSourceLocked(t.depth))
       RestoreDepthFromColorLocked(t.depth, color);
   }
@@ -2586,7 +4084,31 @@ void DropSmallerDepth(const GuestDevice &device, Targets &t, uint64_t vs_hash, u
     if (UiRedirectedLocked() && c->scale == UiScale()) {
       if (d->handed)
         DepthHandOverBeforeBindLocked(d, nullptr, 0);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
-      if (HostSurface *ui = UiDepthAfterCompositeLocked(d)) {
+      // ssasr-nx (2026-12-01, ssasr_ui_depth_partial): begun only; each draw fills its own rect (UiDepthBeforeDrawLocked).
+      const bool partial = SsasrUiDepthPartialOn();
+      static const plume::RenderRect kNoRect(0, 0, 0, 0);
+      if (HostSurface *ui = partial ? UiDepthPassLocked(d, true, &kNoRect, 0) : UiDepthAfterCompositeLocked(d)) {
+        if (partial) {
+          g_uip.ui = ui;
+          g_uip.scene = d;
+          g_uip.scene_generation = d->generation;
+          g_uip.scene_writes = d->writes;
+          g_uip.covered = plume::RenderRect(0, 0, 0, 0);
+          g_uip.active = true;
+          ++g_uip.begun;
+          UiDepthReport();
+        } else {
+          g_uip.active = false;
+        }
+        static const bool uid_diag = REXCVAR_GET(ssasr_diag_ui_depth_rect);
+        if (uid_diag) {  // ssasr-nx (2026-12-01, diagnostic)
+          if (g_uid.event_frame != TextureFrameLocked()) {
+            g_uid.event_frame = TextureFrameLocked();
+            ++g_uid.first[2];
+          }
+          UiDepthDiagFrameEnd();
+          g_ui_depth_diag = ui;
+        }
         t.depth = ui;
         g_bound.framebuffer = nullptr;
         g_bound.pipeline = nullptr;
@@ -2602,6 +4124,7 @@ void DropSmallerDepth(const GuestDevice &device, Targets &t, uint64_t vs_hash, u
                 "{:.3g}x, depth {}x{} at {:.3g}x; VS {:016X} PS {:016X}, RB_DEPTHCONTROL {:08X}): kept, the draw is "
                 "cut to the depth's size", c->width, c->height, c->scale.Factor(), d->width, d->height,
                 d->scale.Factor(), vs_hash, ps_hash, dc);
+    t.depth_kept_smaller = true;  // port 458
     return;
   }
   t.depth = nullptr;
@@ -2626,9 +4149,10 @@ uint32_t TargetsProfileLabel(const Targets &t) {
 REXCVAR_DEFINE_BOOL(sasrt_gpu_diag_profile_vs, false, "SASRT/Diagnostics",
                     "Diagnostic (2026-11-08): with banjo_renut_diag_gpu_shaders, the GPU profile splits the draws without "
                     "a pixel shader by their vertex shader (the shadow cascades' geometry cost)");
-bool SasrtProfileVsOn() {
+RENUT_SWITCH_HOT(SasrtProfileVsOn, ::banjo::renut_gpu::kDsSasrtProfileVs)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SasrtProfileVsOn_slow_() {
   static const bool on = REXCVAR_GET(sasrt_gpu_diag_profile_vs);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSasrtProfileVs, on);
 }
 // renut-ultimate (2026-11-13, sasrt-nx's resolve project: finer timing): with banjo_renut_diag_gpu_shaders and
 // sasrt_gpu_diag_profile_vs, each resolve's span splits into its parts: up to its draw (the transitions' barriers, which
@@ -2710,6 +4234,10 @@ uint32_t ShaderProfileLabel(const Targets &t, const ShaderRecord *ps, const Pipe
 // every other caller's, as before).
 bool BindTargets(const Targets &t, bool depth_writes = true, u32 color_write_mask = 0xFFFFu) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kBindTargets);  // blur-nx (2026-11-17)
+  // ssasr-nx (2026-12-01, ssasr_ui_depth_partial): a bind other than a draw's whose rect is filled.
+  if (g_uip.active && t.depth == g_uip.ui && !g_uip.draw_ok) [[unlikely]]
+    UiDepthCompleteLocked();
+  g_uip.draw_ok = false;
   // kameo-nx (2026-11-03, banjo_deko3d_color_handover): a colour target holding a resolve left in its image; a whole clear
   // has given the image to the destination by now (ClearTargets), and a draw has drawn it (HandOverBeforeDrawLocked).
   for (uint32_t i = 0; i < t.color_count; ++i) {
@@ -2816,6 +4344,17 @@ bool BindTargets(const Targets &t, bool depth_writes = true, u32 color_write_mas
     State().command_list->setFramebuffer(framebuffer);
     g_bound.framebuffer = framebuffer;
   }
+  // pgr3-nx (2026-12-01, renut_occlusion_real): inside an occlusion query (false outside real queries), how many host
+  // samples one guest sample of these targets is: the render scale on each axis times the host's samples per pixel
+  // over the guest's (the header's MSAA field; msaa_level can make it fewer). A game that compares the count with an
+  // area of its own (PGR3's sun glare) reads it in the console's samples (d3d/hooks/state.cpp, OcclusionLatest).
+  if (native::g_occlusion_query_open) [[unlikely]] {
+    if (const HostSurface *ref = t.color_count ? t.colors[0] : t.depth) {
+      const float scale = t.scale.Factor();
+      const uint32_t guest = 1u << std::min<uint32_t>((ref->info_word >> 16) & 3, 2);
+      native::g_occlusion_draw_ratio = scale * scale * float(uint32_t(ref->samples)) / float(guest);
+    }
+  }
   return true;
 }
 
@@ -2827,9 +4366,10 @@ REXCVAR_DEFINE_BOOL(asura_renut_view_sync_32bpp, false, "Banjo/Renut",
                     "the view read next, at resolves and before draws (halo3-nx's 2_10_10_10_FLOAT -> AS_16 pair only "
                     "when off, as before). A picture fix for UE3's 7e3 views; off until a game checks it. Read at start")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
-inline bool AsuraViewSync32bppOn() {
+RENUT_SWITCH_HOT(AsuraViewSync32bppOn, ::banjo::renut_gpu::kDsAsuraViewSync32bpp)  // pgr4-nx (2026-12-09, the inlining pass)
+bool AsuraViewSync32bppOn_slow_() {
   static const bool on = REXCVAR_GET(asura_renut_view_sync_32bpp);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsAsuraViewSync32bpp, on);
 }
 // S4ep2-XBLA-nx (github.com/FurryLilManChild/S4ep2-XBLA-nx, GPL-3.0, 0.5.1; its 4d08d3da "carry Episode II's EDRAM view
 // pairs over bit for bit" and 0ed3e6e0 "carry the 7e3 to 32_FLOAT view pair"): with asura_renut_view_sync_32bpp, a
@@ -2965,7 +4505,7 @@ bool InheritEdramSurfaceLocked(HostSurface *target, bool from_view_sync = false)
     // BOUND texture (binding 0: tools/deko3d_glsl.py makes a host shader's bindless Texture2DMS dk_ms_b0), as the depth
     // resolve's multisampled variant does (katamari-nx: Ryujinx cannot follow a bindless multisampled fetch).
     // Without it they read whatever binding 0 last held.
-    if (src_ms && IsDeko3D())
+    if (src_ms && IsDeko3DSw())
       banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, &source_slot, 1);
 #endif
     cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
@@ -3045,7 +4585,8 @@ void NoteCarryAny(uint64_t generation) {
   }
 }
 
-inline bool EdramCarryOn() {
+RENUT_SWITCH_HOT(EdramCarryOn, ::banjo::renut_gpu::kDsEdramCarry)  // pgr4-nx (2026-12-09, the inlining pass)
+bool EdramCarryOn_slow_() {
   static const bool on = [] {
     const bool v = REXCVAR_GET(banjo_renut_edram_carry);
     if (v)
@@ -3054,7 +4595,7 @@ inline bool EdramCarryOn() {
                                                              : "");
     return v;
   }();
-  return on && !banjo::renut_gpu::EdramInheritOn();
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsEdramCarry, on && !banjo::renut_gpu::EdramInheritOn());
 }
 
 void NoteEdramCarryClearLocked(HostSurface *c) {
@@ -3285,8 +4826,10 @@ ViewportState ComputeViewport(const GuestDevice &device, const Targets &t) {
   key[19] = t.guest_width;
   key[20] = t.guest_height;
   key[21] = t.scale.code;
-  key[22] = 0;
-  key[23] = 0;
+  // Port 482 (sd_renut_scale_ratio_keys): the code's ratio, which dynamic resolution changes (render_scale.h Ratio).
+  const uint64_t scale_ratio = ScaleRatioKeysOn() ? t.scale.Ratio() : 0;
+  key[22] = u32(scale_ratio >> 32);
+  key[23] = u32(scale_ratio);
   static u32 last_key[24];
   static ViewportState last;
   static bool valid = false;
@@ -3379,6 +4922,19 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
     screen_coords = vx1 < float(tile_rect.x2) && vx2 > float(tile_rect.x1) && vy1 < float(tile_rect.y2) &&
                     vy2 > float(tile_rect.y1);
   }
+  // Port 546 (fnxf_xiii-2, 2026-11-10, renut_tile_window_coords): with the transform off altogether (vte & 0x0F == 0) the
+  // positions are window coordinates whatever the viewport holds; on the console the per-tile window offset moves each
+  // tile's window by its corner, so the same full-screen quad lands in every tile. FF XIII-2's post passes (1280x720, two
+  // tiles) left the tile-sized surface's viewport set (scale 320 x -720); taken as tile-local, the second tile's quad
+  // moved 640 right and the left half of the picture showed in both halves of the screen.
+  static const bool window_coords_on = REXCVAR_GET(renut_tile_window_coords);
+  if (TileWindowCoords(one_tile, screen_wide, window_coords_on, vte)) {  // tile_rules.h (tested)
+    screen_coords = true;
+    static std::atomic<uint32_t> told{0};
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4)
+      RGPU_INFO("[tiles] a one-tile draw with the viewport transform off (vte {:#x}, tile at {},{}) kept in screen "
+                "coordinates (renut_tile_window_coords)", vte, tile_rect.x1, tile_rect.y1);
+  }
   const bool tile_local = one_tile && !screen_wide && !screen_coords;
   int32_t tx = 0, ty = 0;
   if (tile_local) {
@@ -3413,7 +4969,7 @@ ViewportState ComputeViewportSlow(const GuestDevice &device, const Targets &t) {
                                         min_z, max_z);
     // sasrt-nx (2026-10-20): a backwards depth range (MinZ 1 to MaxZ 0) on a back end that cannot take one (D3D12): 0-1 here,
     // and the vertex shader writes the guest's depth (g_DepthRemap).
-    if (min_z > max_z && !IsDeko3D() && banjo::renut_gpu::ReverseDepthRemapOn()) {
+    if (min_z > max_z && !IsDeko3DSw() && banjo::renut_gpu::ReverseDepthRemapOn()) {
       vs.viewport.minDepth = 0.0f;
       vs.viewport.maxDepth = 1.0f;
       vs.depth_remap[0] = zs;
@@ -3492,7 +5048,7 @@ REXCVAR_DEFINE_BOOL(dmc_renut_handover_fullscreen_take, false, "Banjo/Renut",
 void DmcFullscreenTakeLocked(const GuestDevice &device, const Targets &t, const ShaderRecord *ps, const DrawCall &call,
                              u32 color_mask) {
   static const bool on = REXCVAR_GET(dmc_renut_handover_fullscreen_take);
-  if (!on || !IsDeko3D() || t.color_count == 0 || !ps || !ps->entry) [[likely]]
+  if (!on || !IsDeko3DSw() || t.color_count == 0 || !ps || !ps->entry) [[likely]]
     return;
   bool any_handed = false;
   for (u32 i = 0; i < t.color_count && i < 4; ++i)
@@ -3716,6 +5272,9 @@ struct LiteralRuns {
   u32 mask[8] = {};
   u32 run_count = 0;
   u32 value_offset = 0;  // bytes from the block's start to the values (four words a register)
+  // pgr4-nx (2026-12-08, A/B 499): RegisterGroups(mask), made with the runs (PushFloatConstantsGroups made it at every
+  // draw of a shader with literals: ~0.35 % of the console's render thread).
+  uint64_t groups = 0;
   RunRange runs() const {
     const Run *r = reinterpret_cast<const Run *>(this + 1);
     return {r, r + run_count};
@@ -3726,6 +5285,9 @@ struct LiteralRuns {
 };
 
 uint64_t g_literals_resident = 0;  // banjo-nx (2026-10-27): literal pushes not made (A/B 34), the 10 s line's
+#if defined(PLUME_DEKO3D)
+constexpr uint64_t RegisterGroups(const u32 regs[8]);  // (below: the pushed constants are deko3d's)
+#endif
 const LiteralRuns *LiteralRunsOf(const ShaderCacheEntry *entry) {
   // Made once per cache entry and kept for the session (as before: the map was never emptied).
   static std::unordered_map<const ShaderCacheEntry *, LiteralRuns *> &made =
@@ -3753,6 +5315,9 @@ const LiteralRuns *LiteralRunsOf(const ShaderCacheEntry *entry) {
     void *block = ::operator new(bytes, std::align_val_t(64));
     LiteralRuns *lr = new (block) LiteralRuns();
     std::memcpy(lr->mask, mask, sizeof(mask));
+#if defined(PLUME_DEKO3D)  // port 641: the groups are the pushed constants', deko3d's only (the PC build has none)
+    lr->groups = RegisterGroups(mask);  // pgr4-nx (A/B 499)
+#endif
     lr->run_count = u32(runs.size());
     lr->value_offset = u32(value_offset);
     if (!runs.empty())
@@ -3797,7 +5362,8 @@ bool IsSkinOnceVs(uint64_t hash);
     g.exports = exports != 0;
     g.bound_fetches = bound;
     g.vs_input_locations = (SparseStreamsOn() && !r.pixel() && r.entry) ? vs_locs : ~0u;
-    g.composite = r.pixel() && CompositePs(r.hash);
+    g.smaa_only = r.pixel() && SmaaOnlyCompositePs(r.hash);  // ssasr-nx (2026-12-01)
+    g.composite = r.pixel() && (CompositePs(r.hash) || g.smaa_only);
     g.skin_once = !r.pixel() && IsSkinOnceVs(r.hash);  // banjo-nx (2026-10-27)
     g.literal_runs = r.entry && r.entry->literalCount ? LiteralRunsOf(r.entry) : nullptr;
     g.has_literals = r.entry && r.entry->literalCount;  // banjo-nx (2026-10-27)
@@ -3859,6 +5425,7 @@ u32 GroupRegisters(const u32 used[8], u32 group) {
 // inline, where a run of registers at a time cost a branch per register.
 UploadAllocation UploadFloatConstants(const FloatConstants &constants, const u32 used[8],
                                       ConstantUpload &last, const ShaderCacheEntry *entry) {
+  g_bound.upload_replay_set = true;  // pgr4-nx (A/B 589): its replay fields may be set from here
   // banjo-nx (banjo_gpu_literals_cbuf): the shader's literal registers it reads from the constant buffer hold its
   // literal values, as the console's Direct3D loads them at SetShader. An upload holding another shader's (or none) is
   // not reused for it.
@@ -4041,10 +5608,28 @@ uint64_t g_diag_push_float[4] = {};  // [0] VS bytes, [1] PS bytes, [2] VS bytes
 // with the pushed bytes, and those the same (the game set them again unchanged: copied by the recording, pointed at by
 // the replay and compared here for nothing).
 uint64_t g_const_compared = 0, g_const_same = 0;
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task): the compare of a held, dirty group with the pushed bytes
+// finds it the same in 4-5 % of the cases on PGR4's console race (the 10 s line's "the same"): the compare (both
+// groups' lines) then costs more than the pushes it saves. While under 1 in 10 of the groups compared are the same,
+// the group is pushed without the compare (the same bytes pushed again: the buffer holds what it held, exactly); 1
+// group in 32 is still compared, to follow the rate. Off: every such group compared, as before.
+REXCVAR_DEFINE_BOOL(renut_push_constants_skip_compare, true, "Renut",
+                    "Renut's renderer: a dirty float constant group the pushed buffer holds is pushed again without "
+                    "comparing it while fewer than 1 in 10 of the groups compared turn out the same (PGR4: 4-5 %); "
+                    "1 in 32 is still compared to follow the rate. Exact (the same bytes pushed again)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ConstCompareRate g_const_rate;  // port 571: render_thread_rules.h
+uint64_t g_const_skipped = 0;  // the 10 s line's
+RENUT_SWITCH_HOT(ConstSkipCompareOn, ::banjo::renut_gpu::kDsConstSkipCompareOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ConstSkipCompareOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_push_constants_skip_compare);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsConstSkipCompareOn, on && banjo::renut_gpu::g_ab_off_plain != 244);  // A/B 244
+}
 bool g_diag_draw_no_ps = false;
-inline bool DiagPushOn() {
+RENUT_SWITCH_HOT(DiagPushOn, ::banjo::renut_gpu::kDsDiagPush)  // pgr4-nx (2026-12-09, the inlining pass)
+bool DiagPushOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_push_lines);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDiagPush, on);
 }
 inline void DiagPushLines(u32 first, u32 run) {
   if (DiagPushOn()) [[unlikely]]
@@ -4052,15 +5637,467 @@ inline void DiagPushLines(u32 first, u32 run) {
       ++g_diag_push_lines[l];
 }
 // banjo-nx (2026-11-21, item 3): banjo_deko3d_stage_swap and not A/B 184's off half.
-inline bool StageSwapOn() {
+RENUT_SWITCH_HOT(StageSwapOn, ::banjo::renut_gpu::kDsStageSwap)  // pgr4-nx (2026-12-09, the inlining pass)
+bool StageSwapOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_deko3d_stage_swap);
-  return on && banjo::renut_gpu::g_ab_off_plain != 184;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsStageSwap, on && banjo::renut_gpu::g_ab_off_plain != 184);
 }
 // One stage's float constants (see above); 'ubo' its buffer's address.
 // banjo-nx (2026-11-20, N&B's render thread against renut-nx 1.0.2 in Showdown Town): one copy (noclone): LTO's
 // constant propagation made two 6 KB copies of it, and both ran every draw (the instruction cache; 1.0.2 had one).
+#if defined(PLUME_DEKO3D)
+// ssasr-nx (2026-12-01, the Sunshine Tour shader work; ssasr_gpu_preshader, A/B 334): a pixel shader's uniform-only
+// arithmetic (tools/deko3d_glsl_opt.py pass preshader: its banjo-dk line's pre=, plume::Deko3DShaderPreshader) made here
+// once a draw and pushed into the pixel constant buffer's registers 257-264, which the shader reads with constant 1406.
+// Each operation as the GPU makes it: the registers as the shader reads them (its literals, else the guest's bytes
+// swapped, NaNs and infinities flushed to 0 with banjo_renut_const_nan_flush as CopyAndSwapGroup does), the shared
+// words as the draw's block holds them; every float operation flushes denormal inputs and results to a zero of their
+// sign (the shaders' .ftz) and gives NaN as 0x7FFFFFFF; conversions to integers truncate and saturate (NaN 0); round to
+// nearest even (set here if the thread had another mode). Only sums, products the pass let through (none feeding a
+// sum), compares, selects, conversions, floors and integer operations: their results are the GPU's for every input.
+constexpr u32 kPreshaderRegister = 257, kPreshaderRegisters = 8;
+constexpr u32 kPreshader2Register = 265, kPreshader2Registers = 7;  // ssasr-nx (2026-12-01): the second set (1408)
+static_assert(kFloatConstantsUboBytes >= (kPreshader2Register + kPreshader2Registers) * 16,
+              "the pixel constant buffer holds the preshader's registers");
+struct PreshaderShadow {
+  uint64_t generation = ~0ull;
+  u32 count = 0;
+  u32 words[kPreshaderRegisters * 4] = {};
+};
+PreshaderShadow g_pre_shadow, g_pre2_shadow;
+uint64_t g_pre_draws = 0, g_pre_pushes = 0;
+// ssasr-nx (2026-12-01, ssasr_diag_clamp_census): the preshader's min / max against +-FLT_MAX, and those that changed
+// the value (the clamps the shader would have made at every pixel).
+uint64_t g_pre_clamps = 0, g_pre_clamps_fired = 0;
+[[gnu::always_inline]] inline u32 PreMinMaxCounted(u32 a, u32 b, bool max) {
+  const u32 r = plume::Deko3DGpuMinMax(a, b, max);
+  const bool a_bound = (a & 0x7FFFFFFFu) == 0x7F7FFFFFu, b_bound = (b & 0x7FFFFFFFu) == 0x7F7FFFFFu;
+  if (a_bound != b_bound) {
+    ++g_pre_clamps;
+    g_pre_clamps_fired += r != (a_bound ? b : a);
+  }
+  return r;
+}
+[[gnu::always_inline]] inline u32 PreFtz(u32 b) { return (b & 0x7F800000u) == 0 ? (b & 0x80000000u) : b; }
+[[gnu::always_inline]] inline float PreF(u32 b) {
+  b = PreFtz(b);
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+[[gnu::always_inline]] inline u32 PreB(float f) {
+  if (std::isnan(f))
+    return 0x7FFFFFFFu;
+  u32 b;
+  std::memcpy(&b, &f, 4);
+  return PreFtz(b);
+}
+u32 PreF2u(u32 b) {
+  const float f = PreF(b);
+  if (std::isnan(f) || f <= 0.0f)
+    return 0;
+  if (f >= 4294967296.0f)
+    return 0xFFFFFFFFu;
+  return u32(f);
+}
+u32 PreF2i(u32 b) {
+  const float f = PreF(b);
+  if (std::isnan(f))
+    return 0;
+  if (f <= -2147483648.0f)
+    return 0x80000000u;
+  if (f >= 2147483648.0f)
+    return 0x7FFFFFFFu;
+  return u32(int32_t(f));
+}
+// One program (the first set's or the second's) into 'out' (at most 'max_slots'); false if it did not run.
+bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecord &ps, const FloatConstants &constants,
+                         const SharedConstants &sc, u32 *out, u32 max_slots, u32 &count);
+bool SsasrClampCensusOn();  // ssasr-nx (2026-12-01): ssasr_diag_clamp_census, defined with the Sunshine items
+[[gnu::noinline]] void PushPreshaderLocked(plume::RenderCommandList *cmd, const ShaderRecord &ps,
+                                           const FloatConstants &constants, const SharedConstants &sc, uint64_t ubo,
+                                           bool first = true, bool second = false) {
+  if (!ps.host) [[unlikely]] {
+    static uint32_t logged = 0;
+    if (logged++ < 4)
+      RGPU_WARN("[ssasr] preshader: PS {:016X} has no host shader yet at its draw (its registers as they were)",
+                ps.hash);
+    return;
+  }
+  auto &s = State();
+  static const bool clamp_census = SsasrClampCensusOn();
+  if (clamp_census) [[unlikely]] {
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (const auto now = std::chrono::steady_clock::now(); now >= next) {
+      next = now + std::chrono::seconds(10);
+      RGPU_INFO("[ssasr] clamp census (ssasr_diag_clamp_census, so far): the preshader's FLT_MAX clamps changed {} "
+                "of {} values ({} programs run, {} pushes)",
+                g_pre_clamps_fired, g_pre_clamps, g_pre_draws, g_pre_pushes);
+    }
+  }
+  for (int set = 0; set < 2; ++set) {
+    if (!(set ? second : first))
+      continue;
+    const std::vector<uint32_t> *prog =
+        set ? plume::Deko3DShaderPreshader2(ps.host) : plume::Deko3DShaderPreshader(ps.host);
+    if (!prog)
+      continue;
+    u32 out[kPreshaderRegisters * 4] = {};
+    u32 count = 0;
+    const u32 max_slots = set ? kPreshader2Registers * 4 : kPreshaderRegisters * 4;
+    ++g_pre_draws;
+    if (!RunPreshaderProgram(*prog, ps, constants, sc, out, max_slots, count)) [[unlikely]] {
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_WARN("[ssasr] preshader: the program of PS {:016X} did not run (its slots left as they were)", ps.hash);
+      continue;
+    }
+    const u32 bytes = (count + 3u) / 4u * 16u;
+    PreshaderShadow &shadow = set ? g_pre2_shadow : g_pre_shadow;
+    if (shadow.generation == s.list_generation && shadow.count >= count &&
+        std::memcmp(shadow.words, out, count * 4) == 0)
+      continue;
+    banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes,
+                                          (set ? kPreshader2Register : kPreshaderRegister) * 16, out, bytes);
+    if (shadow.generation != s.list_generation) {
+      shadow.generation = s.list_generation;
+      shadow.count = 0;
+    }
+    std::memcpy(shadow.words, out, bytes);
+    shadow.count = std::max(shadow.count, (count + 3u) / 4u * 4u);
+    ++g_pre_pushes;
+  }
+}
+bool RunPreshaderProgram(const std::vector<uint32_t> &program, const ShaderRecord &ps, const FloatConstants &constants,
+                         const SharedConstants &sc, u32 *out, u32 max_slots, u32 &count) {
+  const std::vector<uint32_t> *prog = &program;
+  const ShaderCacheEntry *const entry = ps.entry;
+  const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
+  auto reg = [&](u32 r, u32 c) -> u32 {
+    if (entry) {
+      for (u32 i = 0; i < entry->literalCount; ++i) {
+        const ShaderLiteral &l = g_activeShaderLiterals[entry->literalOffset + i];
+        if (l.reg == r)
+          return l.value[c];
+      }
+    }
+    u32 w;
+    std::memcpy(&w, constants.Register(r) + 4 * c, 4);
+    w = __builtin_bswap32(w);
+    if (nan_flush && (w & 0x7F800000u) == 0x7F800000u)
+      w = 0;
+    return w;
+  };
+  const int mode = std::fegetround();
+  if (mode != FE_TONEAREST)
+    std::fesetround(FE_TONEAREST);
+  u32 stack[64];
+  u32 sp = 0;
+  int slot = -1;
+  bool ok = true;
+  const u32 *words = reinterpret_cast<const u32 *>(&sc);
+  const size_t n = prog->size();
+  auto finish = [&] {
+    if (slot >= 0 && slot < int(max_slots))
+      out[slot] = sp == 1 ? stack[0] : 0u;
+    ok = ok && (slot < 0 || sp == 1);
+  };
+  for (size_t i = 0; i < n && ok; ++i) {
+    const u32 w = (*prog)[i], op = w & 0xFFu, arg = w >> 8;
+    u32 a = 0, b = 0, c = 0;
+    // pops (stack depth checked: the pass's programs are well formed, a bad one is not pushed)
+    auto pop = [&]() -> u32 {
+      if (!sp) {
+        ok = false;
+        return 0;
+      }
+      return stack[--sp];
+    };
+    auto push = [&](u32 v) {
+      if (sp < 64)
+        stack[sp++] = v;
+      else
+        ok = false;
+    };
+    using namespace plume;
+    switch (op) {
+    case Deko3DPreSlot:
+      finish();
+      ++slot;
+      sp = 0;
+      break;
+    case Deko3DPreP: push(reg(arg >> 2, arg & 3u)); break;
+    case Deko3DPreS: push((arg >> 2) < 97u ? words[(arg >> 2) * 4 + (arg & 3u)] : 0u); break;
+    case Deko3DPreK:
+      if (i + 1 < n)
+        push((*prog)[++i]);
+      else
+        ok = false;
+      break;
+    case Deko3DPreFadd: b = pop(); a = pop(); push(PreB(PreF(a) + PreF(b))); break;
+    case Deko3DPreFsub: b = pop(); a = pop(); push(PreB(PreF(a) - PreF(b))); break;
+    case Deko3DPreFmul: b = pop(); a = pop(); push(PreB(PreF(a) * PreF(b))); break;
+    case Deko3DPreFneg: a = pop(); push(a ^ 0x80000000u); break;
+    case Deko3DPreFabs: a = pop(); push(a & 0x7FFFFFFFu); break;
+    case Deko3DPreFlt: b = pop(); a = pop(); push(PreF(a) < PreF(b)); break;
+    case Deko3DPreFle: b = pop(); a = pop(); push(PreF(a) <= PreF(b)); break;
+    case Deko3DPreFgt: b = pop(); a = pop(); push(PreF(a) > PreF(b)); break;
+    case Deko3DPreFge: b = pop(); a = pop(); push(PreF(a) >= PreF(b)); break;
+    case Deko3DPreFeq: b = pop(); a = pop(); push(PreF(a) == PreF(b)); break;
+    case Deko3DPreFne: b = pop(); a = pop(); push(PreF(a) != PreF(b)); break;
+    case Deko3DPreF2u: push(PreF2u(pop())); break;
+    case Deko3DPreF2i: push(PreF2i(pop())); break;
+    case Deko3DPreU2f: push(PreB(float(pop()))); break;
+    case Deko3DPreI2f: push(PreB(float(int32_t(pop())))); break;
+    case Deko3DPreB2f: push(pop() ? 0x3F800000u : 0u); break;
+    case Deko3DPreFloor: push(PreB(std::floor(PreF(pop())))); break;
+    case Deko3DPreCeil: push(PreB(std::ceil(PreF(pop())))); break;
+    case Deko3DPreTrunc: push(PreB(std::trunc(PreF(pop())))); break;
+    case Deko3DPreIadd: b = pop(); a = pop(); push(a + b); break;
+    case Deko3DPreIsub: b = pop(); a = pop(); push(a - b); break;
+    case Deko3DPreImul: b = pop(); a = pop(); push(a * b); break;
+    case Deko3DPreIand: b = pop(); a = pop(); push(a & b); break;
+    case Deko3DPreIor: b = pop(); a = pop(); push(a | b); break;
+    case Deko3DPreIxor: b = pop(); a = pop(); push(a ^ b); break;
+    case Deko3DPreInot: push(~pop()); break;
+    case Deko3DPreIshl: b = pop(); a = pop(); push(b < 32 ? a << b : 0u); break;
+    case Deko3DPreUshr: b = pop(); a = pop(); push(b < 32 ? a >> b : 0u); break;
+    case Deko3DPreSshr: b = pop(); a = pop(); push(u32(int32_t(a) >> (b < 32 ? b : 31u))); break;
+    case Deko3DPreIeq: b = pop(); a = pop(); push(a == b); break;
+    case Deko3DPreIne: b = pop(); a = pop(); push(a != b); break;
+    case Deko3DPreUlt: b = pop(); a = pop(); push(a < b); break;
+    case Deko3DPreUle: b = pop(); a = pop(); push(a <= b); break;
+    case Deko3DPreUgt: b = pop(); a = pop(); push(a > b); break;
+    case Deko3DPreUge: b = pop(); a = pop(); push(a >= b); break;
+    case Deko3DPreSlt: b = pop(); a = pop(); push(int32_t(a) < int32_t(b)); break;
+    case Deko3DPreSle: b = pop(); a = pop(); push(int32_t(a) <= int32_t(b)); break;
+    case Deko3DPreSgt: b = pop(); a = pop(); push(int32_t(a) > int32_t(b)); break;
+    case Deko3DPreSge: b = pop(); a = pop(); push(int32_t(a) >= int32_t(b)); break;
+    case Deko3DPreBand: b = pop(); a = pop(); push(u32(a && b)); break;
+    case Deko3DPreBor: b = pop(); a = pop(); push(u32(a || b)); break;
+    case Deko3DPreBnot: push(u32(!pop())); break;
+    case Deko3DPreSel: b = pop(); a = pop(); c = pop(); push(c ? a : b); break;
+    // ssasr-nx (2026-12-01, the second set): the GPU's MUFU.RCP (plume's model of it, checked at start) and FMNMX
+    case Deko3DPreFrcp: push(plume::Deko3DGpuRcp(PreFtz(pop()))); break;
+    case Deko3DPreFmin: b = pop(); a = pop(); push(PreMinMaxCounted(a, b, false)); break;
+    case Deko3DPreFmax: b = pop(); a = pop(); push(PreMinMaxCounted(a, b, true)); break;
+    default: ok = false; break;
+    }
+  }
+  finish();
+  if (mode != FE_TONEAREST)
+    std::fesetround(mode);
+  count = std::min<u32>(u32(slot + 1), max_slots);
+  return ok;
+}
+#endif
+
+// pgr4-nx (2026-12-07, the user's part 2, idea 5 of docs/render-thread-emulation-plan.md in its CPU form;
+// renut_constants_by_group, A/B 486): the pushed buffer kept by groups. The model below keeps, register by register, what
+// the buffer holds (valid, gpu_valid), the bytes it holds (to compare a written group with), whose literal is where
+// (literal_regs, lit_owner) and how often a compare pays (the skip-compare rate): PushFloatConstants was 6.3 % of the
+// render thread in driven Tokyo, of which its copy of the pushed bytes about a tenth. The groups' model keeps two masks:
+// the groups whose pushed bytes may not be the device's ('pending': written since their push, every group after a draw
+// of another replay or none, and the groups another shader's literals were pushed into) and the groups the current
+// shader's literal registers are in. A draw pushes (pending & the groups its shader reads) from the device, then its
+// literal registers when they are not the buffer's or a group pushed just now went over one. No compare: a written
+// group is pushed (5.8 % of the compared groups were the same in St Petersburg; the skip-compare already pushed
+// most without one), and the bytes are not kept (one copy of a pushed group, not two). Exact: every register a shader
+// reads is its group's device bytes as of the push, which no write has followed (the replay's dirty groups since), or
+// the shader's own literal; banjo_deko3d_push_constants_verify checks it at every draw against a kept copy.
+REXCVAR_DEFINE_BOOL(renut_constants_by_group, true, "Renut",
+                    "Renut's renderer, deko3d: the pushed float constant buffer modelled by groups of four registers "
+                    "(the groups written since their push, the current shader's literal groups) instead of register by "
+                    "register with its bytes kept for compares: a draw pushes the written groups its shader reads, and "
+                    "its literals when needed. Exact. false: the registers' model, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ConstGroupsOn, ::banjo::renut_gpu::kDsConstGroups)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ConstGroupsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_constants_by_group);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsConstGroups, on && banjo::renut_gpu::g_ab_off_plain != 486);  // A/B 486
+}
+// A group's 64 guest bytes to the stage's stream as they are (the stage swaps them), or swapped to the host's lanes.
+[[gnu::always_inline]] inline void CopyGroupRawOnly(const u8 *guest, u8 *raw) {
+#if defined(__aarch64__)
+  const uint8x16_t a = vld1q_u8(guest), b = vld1q_u8(guest + 16), c = vld1q_u8(guest + 32), d = vld1q_u8(guest + 48);
+  vst1q_u8(raw, a);
+  vst1q_u8(raw + 16, b);
+  vst1q_u8(raw + 32, c);
+  vst1q_u8(raw + 48, d);
+#else
+  std::memcpy(raw, guest, kConstantGroupBytes);
+#endif
+}
+// The two models' fields start over when the model changes (the in-run A/B): every group pushed again at its next use.
+[[gnu::cold, gnu::noinline]] void ResetConstantModel(ConstantUpload &last, u8 model) {
+  last.replay = 0;
+  std::fill(std::begin(last.valid), std::end(last.valid), 0u);
+  std::fill(std::begin(last.gpu_valid), std::end(last.gpu_valid), 0u);
+  std::fill(std::begin(last.literal_regs), std::end(last.literal_regs), 0u);
+  last.lit_owner_groups = 0;
+  std::fill(std::begin(last.lit_owner), std::end(last.lit_owner), nullptr);
+  last.literals = nullptr;
+  last.pending = ~uint64_t(0);
+  last.literal_groups = 0;
+  last.model = model;
+}
+uint64_t g_const_group_pushes = 0, g_const_group_literal_pushes = 0, g_const_group_draws = 0;  // the 10 s line's
+uint64_t g_const_empty_exits = 0;  // pgr4-nx (A/B 535): the 10 s line's
+// pgr4-nx (2026-12-08): see PushFloatConstantsGroups' empty push.
+REXCVAR_DEFINE_BOOL(renut_const_push_empty_exit, true, "Renut",
+                    "Renut's renderer, deko3d: a stage's float constants push with nothing to push (no group its shader "
+                    "reads written since, its literals the buffer's) keeps its state and returns at once. Exact. In-run "
+                    "A/B 535")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ConstEmptyExitOn, ::banjo::renut_gpu::kDsConstEmptyExitOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ConstEmptyExitOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_const_push_empty_exit);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsConstEmptyExitOn, on && banjo::renut_gpu::g_ab_off_plain != 535);
+}
+REXCVAR_DEFINE_BOOL(renut_literal_groups_kept, true, "Renut",
+                    "Renut's renderer, deko3d: a shader's literal registers' groups made once with its literal runs, "
+                    "not at every push of its float constants. Exact. false: made at every push, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(LiteralGroupsKeptOn, ::banjo::renut_gpu::kDsLiteralGroupsKeptOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool LiteralGroupsKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_literal_groups_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsLiteralGroupsKeptOn, on && banjo::renut_gpu::g_ab_off_plain != 499);  // A/B 499
+}
+[[gnu::noinline]] void PushFloatConstantsGroups(plume::RenderCommandList *cmd, const FloatConstants &constants,
+                                                const u32 used[8], ConstantUpload &last, const ShaderCacheEntry *entry,
+                                                uint64_t ubo, const GroupSummary &summary) {
+  ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kPushConstants);
+  const ShaderCacheEntry *literals = summary.known ? (summary.has_literals ? entry : nullptr)
+                                                   : (entry && entry->literalCount ? entry : nullptr);
+  const uint64_t used_groups = summary.used == used ? summary.groups : UsedGroups(used);
+  const bool tracked = constants.replay && last.replay == constants.replay;
+  uint64_t pending = last.pending | (tracked ? *constants.dirty : ~uint64_t(0));
+  if (last.literals != literals)
+    pending |= last.literal_groups;  // another shader's literals (or none's): those groups are not the device's
+  const LiteralRuns *lr =
+      literals ? (summary.literal_runs ? static_cast<const LiteralRuns *>(summary.literal_runs) : LiteralRunsOf(literals))
+               : nullptr;
+  // pgr4-nx (2026-12-08, renut_literal_groups_kept, A/B 499): the groups made with the runs.
+  const uint64_t lit_groups = !lr ? 0 : LiteralGroupsKeptOn() ? lr->groups : RegisterGroups(lr->mask);
+  const uint64_t push = pending & used_groups;
+  const bool verify = banjo::renut_gpu::PushConstantsVerifyOn();
+  // pgr4-nx (2026-12-08, the 24.4 ms goal; renut_const_push_empty_exit, A/B 535): nothing to push (no group the shader
+  // reads is pending, and its literals are the buffer's): the state the tail below leaves, and no more (~40 % of the
+  // stages' calls in the race push nothing: 1.65 M calls, 1.01 M groups a 10 s). Not under the push verify.
+  if (push == 0 && (!lr || last.literals == literals) && !verify && ConstEmptyExitOn()) {
+    last.literals = literals;
+    last.literal_groups = lit_groups;
+    last.pending = pending;
+    if (constants.replay) {
+      last.replay = constants.replay;
+      *constants.dirty = 0;
+    } else {
+      last.replay = 0;
+    }
+    ++g_const_group_draws;
+    ++g_const_empty_exits;
+    return;
+  }
+  uint64_t pushed_bytes = 0;
+  for (uint64_t remaining = push; remaining;) {
+    const u32 first = u32(std::countl_zero(remaining));  // the lowest group left (group g is bit 63 - g)
+    const u32 count = u32(std::countl_one(remaining << first));
+    const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
+#if defined(PLUME_DEKO3D)
+    u8 *const raw = cmd == banjo::renut_gpu::record::g_proxy && StageSwapOn()
+                        ? banjo::renut_gpu::record::detail::PushUniformRawBegin(
+                              ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, count * kConstantGroupBytes,
+                              nan_flush)
+                        : nullptr;
+#else
+    u8 *const raw = nullptr;
+#endif
+    alignas(16) u32 lanes[64 * kConstantGroupBytes / 4];
+    for (u32 k = 0; k < count; ++k) {
+      const u32 group = first + k;
+      const u8 *guest = constants.Register(group * 4);
+      if (verify) [[unlikely]]
+        std::memcpy(last.bytes + group * kConstantGroupBytes, guest, kConstantGroupBytes);  // the check's copy
+      if (raw) {
+        CopyGroupRawOnly(guest, raw + k * kConstantGroupBytes);
+      } else {
+        alignas(16) u8 held[kConstantGroupBytes];
+        CopyAndSwapGroup(guest, held, reinterpret_cast<u8 *>(lanes + k * (kConstantGroupBytes / 4)), nan_flush);
+      }
+    }
+#if defined(PLUME_DEKO3D)
+    if (raw)
+      banjo::renut_gpu::record::detail::PushUniformRawEnd();
+    else
+#endif
+      banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, first * kConstantGroupBytes, lanes,
+                                            count * kConstantGroupBytes);
+    pushed_bytes += count * kConstantGroupBytes;
+    remaining &= count + first >= 64 ? 0 : (~uint64_t(0) >> (first + count));
+  }
+  pending &= ~push;
+  g_const_group_pushes += uint64_t(std::popcount(push));
+  // The shader's literal registers: when the buffer holds another's (or none), or a group just pushed went over one.
+  if (lr && (last.literals != literals || (push & lit_groups))) {
+    for (const LiteralRuns::Run &run : lr->runs()) {
+      banjo::renut_gpu::record::PushUniform(cmd, ubo, kFloatConstantsUboBytes, run.first * 16,
+                                            lr->values() + run.value_word, run.count * 16);
+      pushed_bytes += run.count * 16;
+    }
+    ++g_const_group_literal_pushes;
+  }
+  last.literals = literals;
+  last.literal_groups = lit_groups;
+  last.pending = pending;
+  if (constants.replay) {
+    last.replay = constants.replay;
+    *constants.dirty = 0;
+  } else {
+    last.replay = 0;
+  }
+  ++g_const_group_draws;
+  banjo::renut_gpu::CountPushedConstants(pushed_bytes, 0);
+  if (DiagPushOn()) [[unlikely]] {
+    const bool vs_stage = ubo == g_pushed_buffers.address;
+    g_diag_push_float[vs_stage ? 0 : 1] += pushed_bytes;
+    if (vs_stage && g_diag_draw_no_ps) {
+      g_diag_push_float[2] += pushed_bytes;
+      g_diag_push_float[3] += uint64_t(std::popcount(summary.groups)) * kConstantGroupBytes;
+    }
+  }
+  if (verify) [[unlikely]] {
+    // Every register the shader reads: its group not pending and its bytes the device's as pushed, or its literal.
+    bool ok = true;
+    for (u32 r = 0; r < 256 && ok; ++r) {
+      if (!((used[r / 32] >> (r % 32)) & 1))
+        continue;
+      if (lr && ((lr->mask[r / 32] >> (r % 32)) & 1))
+        continue;  // the shader's literal, pushed above or held since
+      ok = !((pending >> (63 - r / 4)) & 1) &&
+           std::memcmp(last.bytes + r * 16, constants.Register(r), 16) == 0;
+    }
+    if (!ok) {
+      static uint32_t logged = 0;
+      if (logged++ < 16)
+        RGPU_WARN("[pushed] a register the shader reads is not what the groups' model says the GPU holds "
+                  "(renut_constants_by_group, banjo_deko3d_push_constants_verify)");
+      banjo::renut_gpu::CountPushedConstants(1, 3);
+    }
+  }
+}
+
 [[gnu::noclone]] void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &constants, const u32 used[8],
                         ConstantUpload &last, const ShaderCacheEntry *entry, uint64_t ubo, const GroupSummary &summary) {
+  // pgr4-nx (2026-12-07, A/B 486): the groups' model, or the registers' below; a change of model starts both over.
+  {
+    const u8 model = ConstGroupsOn() ? 1 : 0;
+    if (last.model != model) [[unlikely]]
+      ResetConstantModel(last, model);
+    if (model) {
+      PushFloatConstantsGroups(cmd, constants, used, last, entry, ubo, summary);
+      return;
+    }
+  }
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kPushConstants);  // blur-nx (2026-11-17)
   // banjo-nx (2026-10-27, constants): whether the shader has literals and the registers it reads from its summary (the
   // record's first lines, prefetched with the shader lookup), not from its cache entry (a miss at most shader changes).
@@ -4072,7 +6109,7 @@ inline bool StageSwapOn() {
   // banjo-nx (2026-10-27, A/B 34): its literal registers all still holding its values (lit_owner): they are its again.
   // Their 'valid' bits were cleared when they were pushed, and only a group update (which clears the owner) sets them.
   // 2026-10-28: banjo_renut_literals_resident, off (the console: the check cost more than the pushes it saved).
-  static const bool literals_resident = REXCVAR_GET(banjo_renut_literals_resident);
+  const bool literals_resident = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsPfcLiteralsResident, REXCVAR_GET(banjo_renut_literals_resident));  // pgr4-nx (A/B 547)
   const bool gv = GpuValidOn();  // deadpool-nx (deadpool_push_constants_gpu_valid)
   if (literals_resident && literals && last.literals != literals && (!gv || last.lit_owner_groups) &&
       summary.literal_runs && banjo::renut_gpu::g_ab_off_plain != 34) {
@@ -4146,10 +6183,18 @@ inline bool StageSwapOn() {
       }
       if (!(registers & ~held) && !((dirty >> bit) & 1))
         continue;  // valid, and the replay has not written it since
+      // pgr4-nx (2026-12-05, renut_push_constants_skip_compare): pushed without the compare while it rarely pays.
+      if (g_const_rate.skip && ConstSkipCompareOn() && ConstCompareSkip(g_const_rate)) {
+        push |= uint64_t(1) << bit;
+        ++g_const_skipped;
+        continue;
+      }
       const bool differs =
           ConstantGroupDiffers(last.bytes + group * kConstantGroupBytes, constants.Register(group * 4), registers);
       ++g_const_compared;
       g_const_same += !differs;
+      if (ConstSkipCompareOn())
+        ConstCompareNote(g_const_rate, !differs);  // port 571 (render_thread_rules.h)
       if (differs)
         push |= uint64_t(1) << bit;
       else
@@ -4443,13 +6488,23 @@ constexpr u32 SharedLinesOf(size_t offset, size_t size) {
 }
 static_assert(SharedLinesOf(0, 1) == 1u && SharedLinesOf(60, 8) == 3u && SharedLinesOf(64, 64) == 2u &&
               SharedLinesOf(1344, 16) == (1u << 21) && SharedLinesOf(100, 300) == 0x7Eu, "SharedLinesOf");
+// pgr4-nx (2026-12-08, renut_spec_lines_narrow, A/B 498): lines written with nothing the spec answers read changed
+// (PushSharedConstants leaves them out of g_spec_lines_seen; a mark of the line since takes it back).
+u32 g_sc_spec_exempt = 0;
+uint64_t g_spec_lines_exempted = 0;  // pgr4-nx (A/B 498): the fetch sections whose lines were left out (the 10 s line)
+uint64_t g_fetch_none_kept = 0;      // pgr4-nx (A/B 500): the fetch sections skipped (the 10 s line)
 inline void MarkShared(const SharedConstants &sc, const void *p, size_t size) {
-  if (&sc == &g_draw_sc)
-    g_sc_dirty |= SharedLinesOf(size_t(static_cast<const u8 *>(p) - reinterpret_cast<const u8 *>(&sc)), size);
+  if (&sc == &g_draw_sc) {
+    const u32 lines = SharedLinesOf(size_t(static_cast<const u8 *>(p) - reinterpret_cast<const u8 *>(&sc)), size);
+    g_sc_dirty |= lines;
+    g_sc_spec_exempt &= ~lines;  // pgr4-nx (A/B 498): written again, so new to the spec answers
+  }
 }
 // A field set to 'value', its line marked when that changes it (the bits: -0.0 is not 0.0).
+// pgr4-nx (2026-12-09, the inlining pass): always inline (GCC called its float[4] and u32[8] forms out of line, 0.35 %
+// of PGR4's line-bench render thread in e95).
 template <typename T>
-inline void SetShared(SharedConstants &sc, T &field, const T &value) {
+[[gnu::always_inline]] inline void SetShared(SharedConstants &sc, T &field, const T &value) {
   bool same;
   if constexpr (sizeof(T) % 8 == 0)
     same = SameBytes<sizeof(T)>(&field, &value);  // banjo-nx (2026-10-27): inline (a memcmp call for 16 and 32 bytes)
@@ -4462,7 +6517,9 @@ inline void SetShared(SharedConstants &sc, T &field, const T &value) {
 }
 
 // halo3-nx (2026-11-02): the device's loop constants, byte-swapped to the words the shaders unpack (g_LoopConstant).
-inline void SetLoopConstants(SharedConstants &sc, const d3d::Device &dev) {
+// pgr4-nx (2026-12-09, the inlining pass): always inline (three callers, each behind its fields' test; out of line
+// in e100: 352 bytes, 0.27 % of the line bench's render thread in e98).
+[[gnu::always_inline]] inline void SetLoopConstants(SharedConstants &sc, const d3d::Device &dev) {
   if (!banjo::renut_gpu::LoopConstantsOn())
     return;
   const u8 *from = reinterpret_cast<const u8 *>(&dev.m_Constants.VertexShaderI[0]);
@@ -4479,14 +6536,48 @@ inline void SetLoopConstants(SharedConstants &sc, const d3d::Device &dev) {
 // those games use; the log says if a draw asks for more. Bit 16 of PA_CL_CLIP_CNTL is clip_disable, as the emulated GPU reads it.
 // deadpool-nx (deadpool_clip_plane_skip): g_draw_sc's plane 0 is not zeros (InitDrawSharedLocked clears it with the block).
 bool g_draw_sc_clip_plane = false;
-inline void SetUserClipPlane(SharedConstants &sc, const d3d::Device &dev, uint64_t vs_hash) {
-  static const bool skip = REXCVAR_GET(deadpool_clip_plane_skip);
-  float plane[4] = {};
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_clip_plane_kept, A/B 514): the chain seq of the fast draw that last set
+// g_draw_sc's plane (0: none since the block was made). The next chain draw whose control packet and clip planes did
+// not change (kFieldViewPackets, kFieldBools) finds the same plane there: SetUserClipPlane's read of the control
+// packet's line (cold at most draws: ~0.8 % of the render thread in e37) is left out. Exact: the same words, the same
+// plane; the full path's calls and the block's set-up end it.
+uint64_t g_clip_kept_seq = 0, g_clip_kept = 0, g_clip_kept_differ = 0;
+REXCVAR_DEFINE_BOOL(renut_clip_plane_kept, true, "Renut",
+                    "Renut's renderer: the fast path keeps the user clip plane while the control packet and clip "
+                    "planes are unchanged since the draw before set it. Exact. In-run A/B 514")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ClipPlaneKeptOn, ::banjo::renut_gpu::kDsClipPlaneKeptOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ClipPlaneKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_clip_plane_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsClipPlaneKeptOn, on && banjo::renut_gpu::g_ab_off_plain != 514);
+}
+// The plane SetUserClipPlane leaves in the block for 'dev' (the verify's).
+inline void ClipPlaneOf(const d3d::Device &dev, float plane[4]) {
   const u32 clip_control = dev.m_ControlPacket.ClipControl;
   const u32 bits = clip_control & 0x3Fu;
   const bool active = bits && !(clip_control & 0x10000u) && banjo::renut_gpu::UserClipPlaneOn();
-  if (skip && !active && &sc == &g_draw_sc && !g_draw_sc_clip_plane)
+  for (u32 i = 0; i < 4; ++i)
+    plane[i] = active && (bits & 1u) ? float(dev.m_ClipPlanes[0][i]) : 0.0f;
+}
+RENUT_SWITCH_HOT(ClipPlaneSkipOn, ::banjo::renut_gpu::kDsClipPlaneSkip)  // pgr4-nx (2026-12-09)
+bool ClipPlaneSkipOn_slow_() {
+  static const bool on = REXCVAR_GET(deadpool_clip_plane_skip);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsClipPlaneSkip, on);
+}
+[[gnu::noinline]] void SetUserClipPlaneSlow(SharedConstants &sc, const d3d::Device &dev, uint64_t vs_hash, bool active,
+                                            u32 bits);
+// pgr4-nx (2026-12-09, the inlining pass): the no-plane early return inline, the plane's set-up out of line.
+[[gnu::always_inline]] inline void SetUserClipPlane(SharedConstants &sc, const d3d::Device &dev, uint64_t vs_hash) {
+  const u32 clip_control = dev.m_ControlPacket.ClipControl;
+  const u32 bits = clip_control & 0x3Fu;
+  const bool active = bits && !(clip_control & 0x10000u) && banjo::renut_gpu::UserClipPlaneOn();
+  if (ClipPlaneSkipOn() && !active && &sc == &g_draw_sc && !g_draw_sc_clip_plane)
     return;  // deadpool-nx: zeros there already
+  SetUserClipPlaneSlow(sc, dev, vs_hash, active, bits);
+}
+void SetUserClipPlaneSlow(SharedConstants &sc, const d3d::Device &dev, uint64_t vs_hash, bool active, u32 bits) {
+  const bool skip = ClipPlaneSkipOn();
+  float plane[4] = {};
   if (active) {
     if (bits & 1u) {
       for (u32 i = 0; i < 4; ++i)
@@ -4505,9 +6596,10 @@ inline void SetUserClipPlane(SharedConstants &sc, const d3d::Device &dev, uint64
     g_draw_sc_clip_plane = active && (bits & 1u);  // deadpool-nx: plane 0 set (not zeros)
 }
 
-inline bool PersistentSharedVerifyOn() {
+RENUT_SWITCH_HOT(PersistentSharedVerifyOn, ::banjo::renut_gpu::kDsPersistentSharedVerifyOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool PersistentSharedVerifyOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_persistent_shared_verify);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPersistentSharedVerifyOn, on);
 }
 
 #if defined(PLUME_DEKO3D)
@@ -4523,7 +6615,10 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
   // banjo-nx (2026-10-26, API-level stage 1): the persistent block's lines are known: those written with a new value
   // since its last push (g_sc_dirty), the held copy being the block in every other line.
   const bool tracked = &sc == &g_draw_sc;
-  g_spec_lines_seen |= tracked ? g_sc_dirty : ~0u;  // banjo-nx (2026-11-21): the spec answers kept
+  // banjo-nx (2026-11-21): the spec answers kept. pgr4-nx (A/B 498): not the lines written with nothing they read
+  // changed (and not written since).
+  g_spec_lines_seen |= tracked ? (g_sc_dirty & ~g_sc_spec_exempt) : ~0u;
+  g_sc_spec_exempt = 0;
   if (!g_bound.pushed_shared_valid) {
     g_spec_lines_seen = ~0u;  // banjo-nx (2026-11-21): a whole push does not need the marks, so trust none
     DiagPushLines(0, kSharedLines);  // banjo-nx (2026-10-28, diagnostic)
@@ -4609,12 +6704,7 @@ TextureFetch DeviceTextureFetch(const d3d::Device &dev, u32 r) {
 // device's pointer, and SetTexture(NULL) leaves the fetch constant as it was, so a draw after it still samples that texture.
 // The slot's last texture is the one those fetch words came from.
 u32 g_fetch_owner[d3d::kTextureFetchSlots] = {};
-inline u32 SlotTextureVa(const GuestDevice &device, u32 r) {
-  const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
-  if (va) {
-    g_fetch_owner[r] = va;
-    return va;
-  }
+[[gnu::noinline]] u32 SlotTextureVaSlow(const GuestDevice &device, u32 r) {
   if (!g_fetch_owner[r] || !banjo::renut_gpu::FetchOverPointerOn())
     return 0;
   const TextureFetch fetch = DeviceTextureFetch(device.dev(), r);
@@ -4643,15 +6733,41 @@ inline u32 SlotTextureVa(const GuestDevice &device, u32 r) {
   return g_fetch_owner[r];
 }
 
+[[gnu::always_inline]] inline u32 SlotTextureVa(const GuestDevice &device, u32 r) {
+  const u32 va = device.U32(d3d::kDeviceOffsetTextures + r * 4);
+  if (va) [[likely]] {
+    g_fetch_owner[r] = va;
+    return va;
+  }
+  return SlotTextureVaSlow(device, r);
+}
+
 // banjo-nx (deko3d renderer, docs/deko3d-renderer.md): the sampler words hold the sampler id where a texture handle has
 // it (bit 20 up), so the deko3d shaders make the handle as (texture word & 0xFFFFF) | (sampler word & 0xFFF00000): no
 // shift, and the form Ryujinx's shader translator follows back to the constant buffer (the emulator tests).
-inline u32 SamplerWord(u32 slot) { return IsDeko3D() ? slot << 20 : slot; }
+inline u32 SamplerWord(u32 slot) { return IsDeko3DSw() ? slot << 20 : slot; }
 
 }  // namespace
 
 // banjo-nx (2026-11-21, A/B 181): render/draw.h.
 void PrefetchCardsAt(u32 offset) { PrefetchCardLines(offset); }
+// pgr4-nx (2026-12-08, A/B 513): render/draw.h. PagesClean's pages for [page, page + pages) start a page before it.
+void PrefetchCardRange(u32 page, u32 pages) {
+  u8 *cards = StoreCards();
+  if (!cards || !pages || page >= 0x20000u)
+    return;
+  const u32 first = page - (page != 0), last = std::min<u32>(page + pages - 1, 0x1FFFFu);
+  for (const u32 p : {first, last}) {
+    __builtin_prefetch(cards + 0xA0000u + p);
+    __builtin_prefetch(cards + 0xC0000u + p);
+    __builtin_prefetch(cards + 0xE0000u + p - (p != 0));
+    if (p < 0x1000u)
+      __builtin_prefetch(cards + 0x7F000u + p);
+    __builtin_prefetch(&g_page_serial_group[p >> 4]);
+    if (last - first < 64)
+      break;  // (one line a view holds the whole range)
+  }
+}
 u32 CardOffsetOfAddress(u32 address) {
   if (address < 0x20000000u)
     return address;  // AddressPtr's physical memory
@@ -4707,6 +6823,8 @@ struct alignas(64) GeometryObject {
   GeometryAnswer answer[2];  // lines 1 and 2
 };
 static_assert(sizeof(GeometryAnswer) == 64 && sizeof(GeometryObject) == 192);
+extern uint64_t g_evict_last_frame;  // sasrt-nx (2026-12-03): EvictForRoomLocked's last pass (WholeStreamCopy reads it)
+bool DrawLogFrameLocked(uint64_t frame);  // below (port 608: the draw log's sampled textures)
 namespace {
 // banjo-nx (2026-10-28, the heap): 32,768 (65,536): the d4 console run made 1,648 in twelve minutes of title and city,
 // and static tables come out of the heap a loader gives the NRO; the geometry objects below took the room.
@@ -4772,12 +6890,128 @@ static_assert(sizeof(TextureSlotMemo) == 128);
 // fetch constants a frame, which the 512 direct-mapped entries conflicted on, each conflict a bind's slow path.
 // banjo-nx (2026-10-27, render thread night): 4,096 (512 KB): the setters2 city run's binds missed 2,048 by another
 // entry 130 times a frame, each a bind's slow path; the entries a frame touches are the same either way.
-constexpr uint32_t kTextureMemoEntries = 4096;
+// pgr4-nx (2026-12-07, renut_texture_memo_8k, A/B 494): 8,192 (1 MB), 4,096 sets of two. The console's Tokyo race missed
+// the 2,048 sets ~20k times a 10 s by "another entry" (~70 a frame: three textures of a frame in a set evict each other,
+// the victim is the older frame's way, the first at a tie), each a whole bind (~10-20 us with its fill). Half the
+// textures a set; the A/B's off half indexes the first 4,096 as before (an entry under the other mapping is a miss).
+// pgr4-nx (2026-12-09, renut_texture_memo_16k, A/B 581): 16,384 (2 MB), 4,096 sets of four; the A/B's off half and the
+// older mappings index the first 8,192 as before.
+constexpr uint32_t kTextureMemoEntries = 16384;
 TextureSlotMemo g_texture_slot_memo[kTextureMemoEntries];
+REXCVAR_DEFINE_BOOL(renut_texture_memo_16k, true, "Renut",
+                    "Renut's renderer: the texture memo's four ways in 4,096 sets (16,384 entries, 2 MB), not 2,048: a "
+                    "frame's textures crowded a few sets past four ways and missed there every frame. Exact. In-run "
+                    "A/B 581")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TextureMemo16kOn, ::banjo::renut_gpu::kDsTextureMemo16k)  // pgr4-nx (A/B 581)
+bool TextureMemo16kOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_memo_16k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureMemo16k,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 581);
+}
+[[gnu::always_inline]] inline bool TextureMemo8kOn();
 
+[[gnu::always_inline]] inline bool TextureMemo4WayOn();
+// pgr4-nx (A/B 496): the four ways' set of a key, and its compared lines asked for (the first line of each way).
+inline TextureSlotMemo *TextureMemoSet4(u32 texture_va, const TextureFetch &fetch) {
+  uint64_t k = (uint64_t(texture_va) << 32 | fetch.dword[1]) ^ (uint64_t(fetch.dword[0]) * 0xC2B2AE3D27D4EB4Full);
+  k *= 0x9E3779B97F4A7C15ull;
+  k ^= k >> 29;
+  k *= 0xBF58476D1CE4E5B9ull;
+  return &g_texture_slot_memo[(TextureMemo16kOn() ? (k >> 52) : (k >> 53)) << 2];  // pgr4-nx (A/B 581)
+}
+// pgr4-nx (2026-12-09): off by default: A/B 569 on the line read +0.11 % (se 0.07 %): the four extra prefetches a slot
+// cost more than the hit test's wait they saved (as the look-ahead prefetches before it).
+REXCVAR_DEFINE_BOOL(renut_memo_set_second_lines, false, "Renut",
+                    "Renut's renderer: the texture memo set's prefetch asks for each way's second line too (its "
+                    "frame, epochs and effects, which every hit reads). Prefetch only. In-run A/B 569")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MemoSetSecondLinesOn, ::banjo::renut_gpu::kDsMemoSetSecondLines)  // pgr4-nx (A/B 569)
+bool MemoSetSecondLinesOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_memo_set_second_lines);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMemoSetSecondLines,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 569);
+}
+// pgr4-nx (2026-12-09, the inlining pass): always inline (569's code made it a call in e103: 0.21 ms a frame).
+[[gnu::always_inline]] inline void PrefetchTextureMemoSet4(u32 texture_va, const TextureFetch &fetch) {
+  const TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
+  for (u32 w = 0; w < 4; ++w)
+    __builtin_prefetch(&set[w]);
+  // pgr4-nx (2026-12-09, A/B 569): and each way's second line (frame, epochs, effects): a hit reads it at once, and
+  // FillTextures' first hit test (m.frame) waited on it (14 % of FillTextures' samples in e98).
+  if (MemoSetSecondLinesOn())
+    for (u32 w = 0; w < 4; ++w)
+      __builtin_prefetch(reinterpret_cast<const char *>(&set[w]) + 64);
+}
+REXCVAR_DEFINE_BOOL(renut_memo_match_first, true, "Renut",
+                    "Renut's renderer: the texture memo's 4-way lookup finds the way holding the texture before it "
+                    "reads the ways' frames for a victim. The same entry. In-run A/B 565")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MemoMatchFirstOn, ::banjo::renut_gpu::kDsMemoMatchFirst)  // pgr4-nx (2026-12-09, the inlining pass)
+bool MemoMatchFirstOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_memo_match_first);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMemoMatchFirst, on && banjo::renut_gpu::g_ab_off_plain != 565);
+}
+// pgr4-nx (2026-12-09, the inlining pass): FillTextures' main lookup, inline: with four ways and the match first
+// (565), the ways' first lines compared here and only a miss's victim choice (each way's frame) out of line. GCC
+// called TextureMemoSlot out of line in e98 (e82 inlined it): 0.31 ms a frame of the line bench.
+[[gnu::noinline]] TextureSlotMemo &TextureMemoVictim4(TextureSlotMemo *set) {
+  u32 oldest = 0;
+  for (u32 w = 1; w < 4; ++w)
+    if (set[w].frame < set[oldest].frame)
+      oldest = w;
+  return set[oldest];
+}
+inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetch);
+[[gnu::always_inline]] inline TextureSlotMemo &TextureMemoSlotHot(u32 texture_va, const TextureFetch &fetch) {
+  if (TextureMemo4WayOn() && MemoMatchFirstOn()) {
+    TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
+    for (u32 w = 0; w < 4; ++w)
+      if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+        return set[w];
+    return TextureMemoVictim4(set);
+  }
+  return TextureMemoSlot(texture_va, fetch);
+}
 inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetch) {
-  static_assert(kTextureMemoEntries == 1u << 12);
+  static_assert(kTextureMemoEntries == 1u << 14);  // (the 2- and 1-way mappings below use the first 8,192)
+  // pgr4-nx (2026-12-07, renut_texture_memo_4way, A/B 496): 2,048 sets of four, by a 64-bit mix of the header address and
+  // the fetch constant's first two words; the victim is the way bound in the oldest frame. Run e16 (the console's Tokyo
+  // race, renut_bind_census): ~11k binds a 10 s found no entry in the two-way memo, 86-93 % of them a texture and fetch
+  // bound this frame or the one before: sets that a frame's textures crowd, not too few entries.
+  if (TextureMemo4WayOn()) {
+    TextureSlotMemo *const set = TextureMemoSet4(texture_va, fetch);
+    // pgr4-nx (2026-12-09, renut_memo_match_first, A/B 565): the way holding the texture first, by each way's first line
+    // (address and fetch words: the lines PrefetchTextureMemoSet4 asked for), and the victim (each way's frame, on its
+    // second line) only when none holds it. The loop below read the frame of every way it passed: a miss for each way
+    // before the one that held the entry. The same entry either way.
+    if (MemoMatchFirstOn()) {
+      for (u32 w = 0; w < 4; ++w)
+        if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+          return set[w];
+      u32 oldest = 0;
+      for (u32 w = 1; w < 4; ++w)
+        if (set[w].frame < set[oldest].frame)
+          oldest = w;
+      return set[oldest];
+    }
+    u32 victim = 0;
+    for (u32 w = 0; w < 4; ++w) {
+      if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+        return set[w];
+      if (set[w].frame < set[victim].frame)
+        victim = w;
+    }
+    return set[victim];
+  }
   const u32 h = (texture_va ^ (fetch.dword[0] * 0x85EBCA6Bu) ^ fetch.dword[1]) * 0x9E3779B1u;
+  if (TextureMemo8kOn() && sasrt::gpu_round::On(sasrt::gpu_round::kRt2TextureMemoTwoWay)) {
+    TextureSlotMemo *const set = &g_texture_slot_memo[(h >> 20) << 1];  // pgr4-nx (A/B 494): 4,096 sets
+    for (u32 w = 0; w < 2; ++w)
+      if (set[w].va == texture_va && SameBytes<24>(set[w].device, fetch.dword))
+        return set[w];
+    return set[0].frame <= set[1].frame ? set[0] : set[1];
+  }
   // sasrt-nx (2026-11-20, sasrt_rt2_texture_memo_two_way; the second render-thread round's #2): 2,048 sets of two (the
   // same 4,096 entries): the entry of this texture and fetch words when either way holds it, else the way bound in an
   // earlier frame (Sonic Transformed's four-player race missed ~1,950 a second by "another entry", each a whole
@@ -4791,6 +7025,44 @@ inline TextureSlotMemo &TextureMemoSlot(u32 texture_va, const TextureFetch &fetc
     return set[0].frame <= set[1].frame ? set[0] : set[1];
   }
   return g_texture_slot_memo[h >> 20];
+}
+REXCVAR_DEFINE_BOOL(renut_texture_memo_8k, true, "Renut",
+                    "Renut's renderer: the texture slot memo with 8,192 entries (4,096 sets of two) instead of 4,096: "
+                    "fewer binds of a texture whose entry another took. Exact (every use checks the entry). false: 4,096")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TextureMemo8kOn, ::banjo::renut_gpu::kDsTextureMemo8kOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TextureMemo8kOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_memo_8k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureMemo8kOn, on && banjo::renut_gpu::g_ab_off_plain != 494);  // A/B 494
+}
+REXCVAR_DEFINE_BOOL(renut_texture_memo_4way, true, "Renut",
+                    "Renut's renderer: the texture slot memo's 8,192 entries as 2,048 sets of four (a 64-bit mix of "
+                    "the key; the oldest frame's way taken) instead of 4,096 sets of two: fewer binds of a texture "
+                    "whose entry another took. Exact (every use checks the entry). false: renut_texture_memo_8k's sets")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TextureMemo4WayOn, ::banjo::renut_gpu::kDsTextureMemo4Way)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TextureMemo4WayOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_memo_4way);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureMemo4Way, on && sasrt::gpu_round::On(sasrt::gpu_round::kRt2TextureMemoTwoWay) &&
+         banjo::renut_gpu::g_ab_off_plain != 496);  // A/B 496
+}
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_texture_epoch_prefetch, A/B 508): the two epoch buckets a slot's answer
+// compares (textures.h TextureBindingEpoch: the page's and the address's, 16 KB tables 8 KB apart) were read cold
+// at the compare (~12 % of FillTextures' console samples in e28); FillTextures' first pass asks for both lines with
+// the memo set's, for the slots the memo answers and those whose last answer's epoch is to be found again.
+// Off by default: console e31 +3.7 % a draw (37 cycles, ~2.3 standard errors), no gain shown.
+REXCVAR_DEFINE_BOOL(renut_texture_epoch_prefetch, false, "Renut",
+                    "Renut's renderer: FillTextures' first pass prefetches each slot's two texture epoch buckets with its "
+                    "memo set. Prefetches only. In-run A/B target 508 (off by default: no gain on the console)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TextureEpochPrefetchOn, ::banjo::renut_gpu::kDsTextureEpochPrefetchOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TextureEpochPrefetchOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_epoch_prefetch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureEpochPrefetchOn, on && banjo::renut_gpu::g_ab_off_plain != 508 && banjo::renut_gpu::g_ab_off_plain != 35);
+}
+[[gnu::always_inline]] inline void PrefetchTextureEpochs(const TextureFetch &fetch, u32 va) {
+  __builtin_prefetch(&g_texture_page_epochs[TextureEpochBucket(fetch.BasePage())]);
+  __builtin_prefetch(&g_texture_va_epochs[TextureEpochBucket(va)]);
 }
 
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): 'slot_fx' (32 entries, or null) receives each bound slot's effects (its
@@ -4851,15 +7123,21 @@ uint64_t g_tex_slot_skip_checked = 0, g_tex_slot_skip_differ = 0, g_tex_slot_ski
 // The fast path's effects array (FastState::fx, set by FastDrawLocked): the only caller array the skip trusts (another
 // caller's stack array can sit at the same address on a later call with other contents).
 const BindEffects *g_skip_fx = nullptr;
+// pgr4-nx (2026-12-09, A/B 566): the fast state's own slot effects (FastState::fx), the only array g_skip_fx was
+// ever set to (FastDrawLocked, before each of its FillTextures calls; DrawStateLocked passes its own or none): the
+// test by that fixed address, not a global stored at every fast draw. Defined after FastState.
+inline const BindEffects *FastSlotFx();
 // banjo-nx (2026-10-28, per-draw night): banjo_renut_point_fast_state (A/B 59).
-inline bool PointFastStateOn() {
+RENUT_SWITCH_HOT(PointFastStateOn, ::banjo::renut_gpu::kDsPointFastStateOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool PointFastStateOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_point_fast_state);
-  return on && banjo::renut_gpu::g_ab_off_plain != 59;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPointFastStateOn, on && banjo::renut_gpu::g_ab_off_plain != 59);
 }
 // bangaio-nx (2026-10-29): banjo_renut_point_fast_draw (A/B 80 here; 69 in bangaio-nx, katamari-nx's here).
-inline bool PointFastDrawOn() {
+RENUT_SWITCH_HOT(PointFastDrawOn, ::banjo::renut_gpu::kDsPointFastDrawOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool PointFastDrawOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_point_fast_draw);
-  return on && banjo::renut_gpu::g_ab_off_plain != 80;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsPointFastDrawOn, on && banjo::renut_gpu::g_ab_off_plain != 80);
 }
 // The point sprites' render state as point_sprite_gs reads it (SharedConstants::point_state), from the tessellator
 // packet: DrawStateLocked's and (bangaio-nx) FastDrawLocked's.
@@ -4881,9 +7159,10 @@ inline void PointStateOf(const d3d::Device &dev, float point_state[4]) {
 }
 // banjo-nx (2026-10-28): OFF by default: it HURT on the console (A/B 53, night_final: render thread +0.64 ms a frame
 // with it on in the static city); kept for measuring again.
-inline bool TextureSlotSkipOn() {
+RENUT_SWITCH_HOT(TextureSlotSkipOn, ::banjo::renut_gpu::kDsTextureSlotSkipOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TextureSlotSkipOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_texture_slot_skip);
-  return on && banjo::renut_gpu::g_ab_off_plain != 53;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTextureSlotSkipOn, on && banjo::renut_gpu::g_ab_off_plain != 53);
 }
 
 // banjo-nx (2026-10-27, Phase A): an object's answer for this draw: the same fetch words, an epoch check at this binding
@@ -4940,6 +7219,43 @@ inline bool SlotLastEpochHolds(SlotLast &l, const TextureFetch &fetch, u32 va) {
   l.checked_gen = fine ? g_texture_bind_gen : ~0ull;
   return true;
 }
+// pgr4-nx (2026-12-09, renut_memo_bind_gen, A/B 552): a memo entry's epoch against BindingEpoch without the two bucket
+// reads while the binding generation is the one it was last found at, as the slot's last answer does (A/B 170): the
+// generation moves with every bucket bump (textures.h BumpTexturePage / BumpTextureVa). The stamp is kept in the entry's
+// depth_epoch, which only an entry through depth words reads (no stamp is taken for one, nor for a hand-over: their
+// epoch is the global count), with bit 63 set so that no depth epoch (a count from 0) can be taken for one. The entry
+// line is the one the hit test reads anyway. Called only once the entry's fetch words are the draw's (the same base page
+// and address as the stamp's). Exact: a stamp is set only when the buckets were compared at that generation.
+REXCVAR_DEFINE_BOOL(renut_memo_bind_gen, false, "Renut",
+                    "OFF by default: slower on the console (line bench e88: +0.12 %, se 0.04 %, with ~207k epochs a "
+                    "10 s answered by the stamp: its store into each entry costs more than the two bucket loads it "
+                    "saves). Renut's renderer: a texture memo entry's binding epoch taken as holding while the binding "
+                    "generation is the one it was last found holding at (no bucket reads). Exact. In-run A/B 552")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MemoBindGenOn, ::banjo::renut_gpu::kDsMemoBindGen)  // pgr4-nx (2026-12-09, the inlining pass)
+bool MemoBindGenOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_memo_bind_gen);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMemoBindGen, on && banjo::renut_gpu::g_ab_off_plain != 552);
+}
+constexpr uint64_t kMemoGenStamp = uint64_t(1) << 63;
+uint64_t g_memo_gen_hits = 0, g_memo_gen_differ = 0;  // the 10 s line's (A/B 552)
+inline bool FastDrawVerifyOn();
+inline bool MemoEpochHolds(TextureSlotMemo &m, const TextureFetch &fetch, u32 va) {
+  const bool fine = !(m.fx.depth_source || m.fx.handover_surface || m.fx.handover_image) && FineTextureEpochs();
+  if (fine && m.depth_epoch == (g_texture_bind_gen | kMemoGenStamp)) {
+    ++g_memo_gen_hits;
+    if (FastDrawVerifyOn() && m.epoch != BindingEpoch(m.fx, fetch, va)) [[unlikely]] {
+      ++g_memo_gen_differ;  // (under the fast-draw verify: the stamp against the buckets)
+      return false;
+    }
+    return true;
+  }
+  if (m.epoch != BindingEpoch(m.fx, fetch, va))
+    return false;
+  if (fine)
+    m.depth_epoch = g_texture_bind_gen | kMemoGenStamp;
+  return true;
+}
 inline bool SlotLastHolds(SlotLast &l, u32 va, const TextureFetch &fetch, const d3d::BaseTexture *header) {
   return l.valid && l.va == va && header && l.frame == TextureFrameLocked() && SlotLastEpochHolds(l, fetch, va) &&
          (!l.fx.depth_source || l.depth_epoch == g_depth_epoch) &&
@@ -4950,7 +7266,7 @@ inline bool SlotLastHolds(SlotLast &l, u32 va, const TextureFetch &fetch, const 
 
 // banjo-nx (2026-10-27, Phase A): the draw's objects when they apply (FillTextures), and the dimension the slot's
 // words give (the dimension's word is the one not a default).
-inline const DrawResources *memo_on_objects(const DrawResources *r) {
+[[gnu::always_inline]] inline const DrawResources *memo_on_objects(const DrawResources *r) {  // pgr4-nx: always inline
   return r && banjo::renut_gpu::CpuMemosOn() && FineTextureEpochs() ? r : nullptr;
 }
 inline u32 last_dim(const SharedConstants &sc, u32 r);
@@ -4960,6 +7276,7 @@ uint64_t g_texture_fills = 0;
 // entry of an earlier frame, of an earlier texture epoch, of an earlier depth epoch, other words).
 uint64_t g_tex_last = 0, g_tex_memo = 0, g_tex_bind = 0, g_tex_refresh = 0;
 uint64_t g_tex_miss_other = 0, g_tex_miss_frame = 0, g_tex_miss_epoch = 0, g_tex_miss_depth = 0, g_tex_miss_words = 0;
+std::string BindCensusReport();  // pgr4-nx (2026-12-07, renut_bind_census), below
 std::string TextureAnswersReportLocal() {
   const uint64_t all = g_tex_last + g_tex_memo + g_tex_bind;
   if (!all)
@@ -4980,9 +7297,117 @@ std::string TextureAnswersReportLocal() {
     out += fmt::format("; slot skip verify: {} checked, {} differ, {} with the object answering other words since",
                        std::exchange(g_tex_slot_skip_checked, 0), std::exchange(g_tex_slot_skip_differ, 0),
                        std::exchange(g_tex_slot_skip_unheld, 0));
+  out += BindCensusReport();  // pgr4-nx (2026-12-07, renut_bind_census: off)
+  return out;
+}
+// pgr4-nx (2026-12-07, renut_bind_census, diagnostics): the binds whose memo entry was another's or none (the race's ~100
+// a frame, "another entry"): whether the same header address and fetch words, the same fetch words alone, or the same
+// data (base page and data words) were bound in this frame or one of the 3 before (a key's age when met again). High
+// rates by fetch words or data but not by header address: the headers move (temporaries), and a memo by data would
+// answer; high rates for all: the memo loses them (size, ways); low: the textures are new.
+REXCVAR_DEFINE_BOOL(renut_bind_census, false, "Renut/Diagnostics",
+                    "Renut's renderer: a 10 s census of the texture binds the slot memo had no entry for: whether the "
+                    "same header and fetch words, the same fetch words or the same data were bound in the last 4 "
+                    "frames. Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(BindCensusOn, ::banjo::renut_gpu::kDsBindCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool BindCensusOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_bind_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsBindCensusOn, on);
+}
+struct BindAgeTable {
+  struct Entry {
+    uint64_t key = 0, frame = 0;
+  };
+  static constexpr u32 kSize = 8192, kProbe = 16, kAges = 4;
+  Entry t[kSize];
+  uint64_t met[kAges] = {};
+  void Note(uint64_t key, uint64_t frame) {
+    const u32 home = u32((key * 0x9E3779B97F4A7C15ull) >> 51) & (kSize - 1);
+    Entry *free_slot = nullptr;
+    for (u32 p = 0; p < kProbe; ++p) {
+      Entry &e = t[(home + p) & (kSize - 1)];
+      const bool live = e.key && e.frame + kAges > frame;
+      if (live && e.key == key) {
+        ++met[std::min<uint64_t>(frame - e.frame, kAges - 1)];
+        e.frame = frame;
+        return;
+      }
+      if (!live && !free_slot)
+        free_slot = &e;
+    }
+    Entry &e = free_slot ? *free_slot : t[home];
+    e.key = key;
+    e.frame = frame;
+  }
+};
+struct BindCensus {
+  BindAgeTable by[3];  // header and fetch words; fetch words; data (base page and data words)
+  uint64_t binds = 0;
+};
+BindCensus *g_bind_census = nullptr;
+[[gnu::cold, gnu::noinline]] void BindCensusNote(u32 va, const TextureFetch &fetch) {
+  if (!g_bind_census)
+    g_bind_census = new BindCensus();
+  BindCensus &c = *g_bind_census;
+  ++c.binds;
+  const uint64_t frame = TextureFrameLocked() + 8;
+  uint64_t h[3] = {0x9E3779B97F4A7C15ull ^ va, 0xC2B2AE3D27D4EB4Full, 0x165667B19E3779F9ull};
+  for (u32 k = 0; k < 6; ++k) {
+    h[0] = (h[0] ^ fetch.dword[k]) * 0xFF51AFD7ED558CCDull;
+    h[1] = (h[1] ^ fetch.dword[k]) * 0xFF51AFD7ED558CCDull;
+  }
+  for (u32 k = 0; k < 3; ++k)  // the data's words: pitch and tiling, base address with format and endian, size
+    h[2] = (h[2] ^ fetch.dword[k]) * 0xFF51AFD7ED558CCDull;
+  for (u32 k = 0; k < 3; ++k)
+    c.by[k].Note(h[k] | 1, frame);
+}
+std::string BindCensusReport() {
+  if (!g_bind_census || !g_bind_census->binds)
+    return {};
+  BindCensus &c = *g_bind_census;
+  const double pct = 100.0 / double(c.binds);
+  std::string out = fmt::format("; bind census (renut_bind_census): {} binds with no memo entry; met again this frame / 1 / "
+                                "2 / 3 frames before, by header and fetch:", c.binds);
+  static constexpr const char *kBy[3] = {"", "; by fetch words:", "; by data:"};
+  for (u32 k = 0; k < 3; ++k) {
+    out += fmt::format("{} {:.1f}/{:.1f}/{:.1f}/{:.1f} %", kBy[k], double(c.by[k].met[0]) * pct,
+                       double(c.by[k].met[1]) * pct, double(c.by[k].met[2]) * pct, double(c.by[k].met[3]) * pct);
+    std::fill(std::begin(c.by[k].met), std::end(c.by[k].met), 0);
+  }
+  c.binds = 0;
   return out;
 }
 // A bind's slot words (dimension, texture index word, sampler word): FillTextures' bind path and Phase A's verify.
+// Port 569 (renut_texture_int_exact): the first integer-format fetch of each guest format, host format and outcome, said
+// once (24 at most): whether a game reads integer textures at all, and how. Integer-format fetches only.
+void NoteTextureIntFetch(const TextureFetch &fetch, plume::RenderFormat host, const TextureIntRange &range, bool applied,
+                         int exponent) {
+  const uint32_t key = u32(fetch.Format()) | u32(host) << 6 | range.mask << 20 | (applied ? 1u << 24 : 0u);
+  static thread_local uint32_t last = UINT32_MAX;
+  if (key == last)
+    return;
+  last = key;
+  static std::mutex m;
+  static uint32_t seen[24];
+  static uint32_t count = 0;
+  std::lock_guard lock(m);
+  for (uint32_t i = 0; i < count; ++i)
+    if (seen[i] == key)
+      return;
+  if (count == 24)
+    return;
+  seen[count++] = key;
+  if (applied)
+    RGPU_INFO("[renut] integer texture format {} ({}) on host format {}: read as integers, channels {:X}, 0..{} "
+              "(exponent {}; renut_texture_int_exact)", u32(fetch.Format()), GpuTextureFormatName(u32(fetch.Format())),
+              int(host), range.mask, (1u << range.bits) - 1u, exponent);
+  else
+    RGPU_INFO("[renut] integer texture format {} ({}) on host format {}: read normalized ({}; renut_texture_int_exact)",
+              u32(fetch.Format()), GpuTextureFormatName(u32(fetch.Format())), int(host),
+              range.why ? range.why : "the exponent does not fit");
+}
+
 void BindingWords(const TextureBinding &binding, const TextureFetch &fetch, u32 &dim, u32 &index, u32 &sampler) {
   dim = binding.dimension == TextureDimension::Tex3D  ? 1
         : binding.dimension == TextureDimension::Cube ? 2
@@ -5020,14 +7445,28 @@ void BindingWords(const TextureBinding &binding, const TextureFetch &fetch, u32 
         biased |= 1u << c;
     }
     sign_flags = gamma << 16 | biased << 13;
-    if (!IsDeko3D())
+    if (!IsDeko3DSw())
       index |= sign_flags;
   }
   // sasrt-nx (2026-10-20): the fetch's scale as a power of two in bits 20-25 (signed): the fetch constant's exponent adjust (every
   // dimension here: sasrt-nx copied a 2D texture scaled instead), plus, for a 3D, cube or stacked fetch, the range of an integer
   // number format (a 16- or 8-bit normalized format read as its integers).
   int exponent = banjo::renut_gpu::TextureExpAdjustOn() ? int(i32(fetch.dword[3] << 13) >> 26) : 0;
-  if ((dim != 0 || binding.stacked) && (fetch.dword[3] & 1u) && banjo::renut_gpu::TextureIntFormatOn()) {
+  // Port 569 (renut_texture_int_exact; render/texture_int_rule.h): an integer number format in every dimension, exactly:
+  // 2^n in the exponent, and the field (the channels, n) that makes it 2^n - 1 in the shaders (renutSigns).
+  u32 int_field = 0;
+  if ((fetch.dword[3] & 1u) && banjo::renut_gpu::TextureIntExactOn()) {
+    const TextureIntRange range =
+        TextureIntRangeOf(u32(fetch.Format()), fetch.Swizzle(), (fetch.dword[0] >> 2) & 0xFFu,
+                          TextureIntHostOf(binding.host_format), TextureDataSources(binding.host_format));
+    int32_t with_range = 0;
+    const bool applied = TextureIntExponent(exponent, range, with_range);
+    if (applied) {
+      exponent = with_range;
+      int_field = TextureIntField(range);
+    }
+    NoteTextureIntFetch(fetch, binding.host_format, range, applied, exponent);
+  } else if ((dim != 0 || binding.stacked) && (fetch.dword[3] & 1u) && banjo::renut_gpu::TextureIntFormatOn()) {
     const u32 format = fetch.dword[1] & 63u;
     const bool sign = ((fetch.dword[0] >> 2) & 3u) == 1u;  // the first component signed
     if (format == 24 || format == 25 || format == 26)  // k_16, k_16_16, k_16_16_16_16
@@ -5038,13 +7477,15 @@ void BindingWords(const TextureBinding &binding, const TextureFetch &fetch, u32 
   exponent = std::max(-32, std::min(31, exponent));
   index |= u32(exponent & 63) << 20;
   sampler = SamplerWord(SamplerSlotLocked(fetch, binding.lod_scale));
-  if (IsDeko3D())
-    sampler |= sign_flags;  // sasrt-nx: below the sampler id's bit 20
+  if (IsDeko3DSw())
+    sampler |= sign_flags | int_field << 5;  // sasrt-nx: below the sampler id's bit 20; port 569: bits 5-12
+  else
+    sampler |= int_field << 24;  // port 569: above the PC's sampler index (shader_common.h RENUT_SAMPLER_INDEX)
 }
 // sasrt-nx (2026-10-29, sasrt_renut_texture_memo_fetch_only): a slot's guest header, or for a slot bound by its fetch
 // constant alone a zero header standing in for it: the memo, the slot's last answer, the recorded draw's and the chain's
 // reuse checks answer it by its fetch words, which every one of them compares too.
-const d3d::BaseTexture *SlotHeader(u32 va) {
+[[gnu::always_inline]] inline const d3d::BaseTexture *SlotHeader(u32 va) {
   static const d3d::BaseTexture kNone{};
   return va ? GuestPtr<const d3d::BaseTexture>(va) : banjo::renut_gpu::TextureMemoFetchOnlyOn() ? &kNone : nullptr;
 }
@@ -5074,6 +7515,17 @@ void VerifyFetchOnlyAnswer(const TextureFetch &fetch, u32 dim, u32 index, u32 sa
 // slot, whereas the GPU samples whatever the fetch constant describes. Marked stacked, the texture takes the 3D table's
 // stacked path (tfetchStacked), there on deko3d too, with no change to any shader.
 u32 g_fetch_3d_mask = 0;
+// pgr4-nx (2026-12-08, A/B 529): see FastDrawLocked.
+REXCVAR_DEFINE_BOOL(renut_fetch3d_mask_kept, true, "Renut",
+                    "Renut's renderer: the fast path keeps the shaders' tfetch3D slot mask from the draw before when "
+                    "the shaders and the depth-only answer are the same. Exact. In-run A/B 529")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(Fetch3DKeptOn, ::banjo::renut_gpu::kDsFetch3DKeptOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool Fetch3DKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch3d_mask_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetch3DKeptOn, on && banjo::renut_gpu::g_ab_off_plain != 529);
+}
+uint64_t g_fetch3d_kept_differ = 0;  // (A/B 529) the fast-draw verify's finds
 
 inline u32 Fetch3DMaskOf(const ShaderRecord *vs, const ShaderRecord *ps) {
   if (!banjo::renut_gpu::Fetch3DOn2DOn())
@@ -5099,9 +7551,10 @@ inline u32 Fetch3DMaskOf(const ShaderRecord *vs, const ShaderRecord *ps) {
 // stepped). FillTextures puts them in the slot's fetch words, so every memo after it (the slot's last answer, the
 // texture objects, the slot memo, the sampler's own) keys on them; DrawStateLocked's chain reuse keys on the shaders;
 // FastDrawLocked leaves such draws to DrawStateLocked.
-bool FetchFiltersOn() {
+RENUT_SWITCH_HOT(FetchFiltersOn, ::banjo::renut_gpu::kDsFetchFiltersOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchFiltersOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_fetch_filters);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchFiltersOn, on);
 }
 // The draw's: the vertex shader's, the pixel shader's over them. nullptr when off or none; 'key' names the pair.
 const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const ShaderRecord *ps, uint64_t &key) {
@@ -5120,12 +7573,161 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
   return &merged;
 }
 
+// Port 544 (renut_fetch_by_base; wwe2k14-nx's g_wwe_header_by_base): the header last bound at, or resolved to, each base
+// page (FillTextures' bound slots, ResolveTargetsLockedImpl's destinations), kept from the key's start or, for the
+// census, from the first draw that met a fetch constant of type 0 with no texture. Render thread, under the lock.
+HeaderByBaseMap g_header_by_base;
+bool g_by_base_seen = false;
+uint64_t g_by_base_draws = 0, g_by_base_draws_answerable = 0, g_by_base_slots = 0, g_by_base_slots_answerable = 0,
+         g_by_base_logged_draws = 0;
+uint32_t g_by_base_lines = 0;
+uint64_t g_by_base_last_ms = 0;
+RENUT_SWITCH_HOT(FetchByBaseOn, ::banjo::renut_gpu::kDsFetchByBaseOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchByBaseOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_by_base);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchByBaseOn, on);
+}
+inline bool FetchByBaseCensusOn() {
+  RENUT_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsFetchByBaseCensusOn);  // pgr4-nx (A/B 544)
+  static const bool on = REXCVAR_GET(renut_fetch_by_base_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchByBaseCensusOn, on);
+}
+// Whether the header and base page notes are kept now: with the key, or once the census has seen a draw that wanted them.
+inline bool FetchByBaseKeeping() { return FetchByBaseOn() || (g_by_base_seen && FetchByBaseCensusOn()); }
+// The header the map holds for a fetch constant's base page when it still describes that page (a texture at the same
+// base), else 0.
+u32 FetchByBaseHeader(const TextureFetch &fetch) {
+  const u32 va = g_header_by_base.Find(fetch.BasePage());
+  if (!va)
+    return 0;
+  const auto *header = GuestPtr<const d3d::BaseTexture>(va);
+  if (!header)
+    return 0;
+  const TextureFetch held = TextureFetch::FromHeader(header->Format);
+  return FetchByBaseHeaderHolds(fetch.dword[1], held.dword[0], held.dword[1]) ? va : 0u;
+}
+// The census of one FillTextures call that met 'slots' such constants, 'answerable' of which the map could answer.
+[[gnu::noinline]] void FetchByBaseCount(u32 slots, u32 answerable) {
+  g_by_base_seen = true;
+  ++g_by_base_draws;
+  g_by_base_slots += slots;
+  if (answerable) {
+    ++g_by_base_draws_answerable;
+    g_by_base_slots_answerable += answerable;
+  }
+  if ((g_by_base_draws & 63u) != 1u)  // the clock only now and then
+    return;
+  const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch()).count());
+  if (!ByBaseCensusDue(now_ms, g_by_base_last_ms, g_by_base_lines, 12, g_by_base_draws, g_by_base_logged_draws))
+    return;
+  ++g_by_base_lines;
+  g_by_base_last_ms = now_ms;
+  g_by_base_logged_draws = g_by_base_draws;
+  RGPU_INFO("[renut] fetch by base (renut_fetch_by_base {}): {} draws met a fetch constant of type 0 with no texture and a "
+            "base page ({} slots); the header map could have answered {} of them ({} slots); {} pages held, {} restarts",
+            FetchByBaseOn() ? "on" : "off", g_by_base_draws, g_by_base_slots, g_by_base_draws_answerable,
+            g_by_base_slots_answerable, g_header_by_base.size(), g_header_by_base.clears());
+}
+
+// pgr4-nx (2026-12-08, renut_steady_census): FillTextures' parts timed for the census (the fast path sets the switch
+// around its call): [0] to the first pass, [1] the first pass, [2] the main pass, [3] of it the slots answered by their
+// last answer, [4] those slots, [5] of them with a layout changed since they last held; [6] the memo's answers' time,
+// [7] their count; [8-12] the content check's answers' time by g_refresh_kind (textures.h), [13-17] their counts.
+bool g_fill_timing = false;
+uint64_t g_fill_t[18] = {};
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_fill_first_pass_skip, A/B 516): set by the fast path around its
+// FillTextures call when its texture section prefetched the slots for the same fetch words (see FillTextures).
+bool g_fill_prefetched = false;
+REXCVAR_DEFINE_BOOL(renut_fill_first_pass_skip, true, "Renut",
+                    "Renut's renderer: FillTextures' prefetch pass is left out when the fast path's texture section "
+                    "prefetched the same slots just before. Prefetches only. In-run A/B 516")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FillFirstPassSkipOn, ::banjo::renut_gpu::kDsFillFirstPassSkipOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FillFirstPassSkipOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fill_first_pass_skip);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFillFirstPassSkipOn, on && banjo::renut_gpu::g_ab_off_plain != 516);
+}
+[[gnu::always_inline]] inline uint64_t FillTicks() {
+#if defined(__aarch64__)
+  uint64_t v;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(v));
+  return v;
+#else
+  return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+// pgr4-nx (2026-12-08, renut_reuse_census, off; the 24.4 ms goal's next ideas): how often what a draw makes again was
+// made already, the bases of a memo each would be. [0] fetch data uploads (UploadVertexFetchData's, a mask with no
+// Draw*UP or tessellation data), [1] of them the same mask and fetch words as one of the last 32 in this kick interval,
+// [2] as the draw before's; [3] texture fills (FillTextures' main pass), [4] the same mask, slot addresses and fetch
+// words as one of the last 32 in this texture frame, [5] as the fill before's. Diagnostics only.
+REXCVAR_DEFINE_BOOL(renut_reuse_census, false, "Renut/Diagnostics",
+                    "Renut's renderer: a 10 s census of how often a draw's fetch data upload and its texture fill repeat "
+                    "one made shortly before (the bases for memos of them). Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ReuseCensusOn, ::banjo::renut_gpu::kDsReuseCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ReuseCensusOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_reuse_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsReuseCensusOn, on);
+}
+uint64_t g_reuse_census[6];
+struct ReuseRing {
+  uint64_t hash[32] = {};
+  uint64_t tag[32] = {};
+  uint64_t last = 0, last_tag = ~0ull;
+  u32 at = 0;
+  // Counts into [seen], [same] and adds the hash.
+  void Note(uint64_t h, uint64_t t, u32 seen, u32 same) {
+    if (h == last && t == last_tag)
+      ++g_reuse_census[same];
+    for (u32 i = 0; i < 32; ++i) {
+      if (hash[i] == h && tag[i] == t) {
+        ++g_reuse_census[seen];
+        break;
+      }
+    }
+    hash[at & 31] = h;
+    tag[at & 31] = t;
+    ++at;
+    last = h;
+    last_tag = t;
+  }
+};
+ReuseRing g_reuse_fetch, g_reuse_textures;
+[[gnu::noinline, gnu::cold]] void ReuseCensusFetch(const GuestDevice &device, const DrawCall &call, u32 mask) {
+  if (call.up_vertices || call.tessellation)
+    return;
+  ++g_reuse_census[0];
+  uint64_t h = uint64_t(mask) * 0x9E3779B97F4A7C15ull;
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 index = 64 + u32(std::countr_zero(bits));
+    h = (h ^ device.VertexFetchWord(index, 0)) * 0xFF51AFD7ED558CCDull;
+    h = (h ^ device.VertexFetchWord(index, 1)) * 0xC4CEB9FE1A85EC53ull;
+  }
+  g_reuse_fetch.Note(h, g_flush_serial, 1, 2);
+}
+[[gnu::noinline, gnu::cold]] void ReuseCensusTextures(const GuestDevice &device, u32 mask, const TextureFetch *fetches) {
+  ++g_reuse_census[3];
+  uint64_t h = uint64_t(mask) * 0x9E3779B97F4A7C15ull;
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    h = (h ^ SlotTextureVa(device, r)) * 0xFF51AFD7ED558CCDull;
+    for (u32 k = 0; k < 6; ++k)
+      h = (h ^ fetches[r].dword[k]) * 0xC4CEB9FE1A85EC53ull;
+  }
+  g_reuse_textures.Note(h, TextureFrameLocked(), 4, 5);
+}
+
 // banjo-nx (2026-11-20, N&B's render thread against renut-nx 1.0.2 in Showdown Town): one copy (noclone): LTO's
 // constant propagation made three 18-20 KB copies of it, and both ran every draw (the instruction cache; 1.0.2 had one).
 [[gnu::noclone]] void FillTextures(const GuestDevice &device, u32 fetch_mask, SharedConstants &sc, BindEffects *slot_fx = nullptr,
                   bool *all_memo = nullptr, const TextureFetch *draw_fetches = nullptr, bool *same_as_last = nullptr,
-                  const FetchFilterOverrides *filters = nullptr) {
+                  const FetchFilterOverrides *filters = nullptr, u32 keep_mask = 0) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kFillTextures);  // blur-nx (2026-11-17)
+  const bool fill_timing = g_fill_timing;  // pgr4-nx (renut_steady_census)
+  uint64_t fill_tick = fill_timing ? FillTicks() : 0;
   const u32 as_stacked = g_fetch_3d_mask & fetch_mask;  // kameo-nx (2026-11-03)
   if (as_stacked)
     draw_fetches = nullptr;  // made here, with those slots marked
@@ -5163,7 +7765,7 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
     }
     return w;
   }();
-  static const bool defaults_copy = REXCVAR_GET(banjo_renut_texture_defaults_copy);
+  const bool defaults_copy = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtDefaultsCopy, REXCVAR_GET(banjo_renut_texture_defaults_copy));  // pgr4-nx (A/B 547)
   // banjo-nx (2026-10-26, banjo_renut_persistent_shared): the persistent block holds the defaults but in the last
   // call's slots: those not set again are put back, below; the set ones write all their words.
   const bool persistent = &sc == &g_draw_sc;
@@ -5186,13 +7788,14 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
   // only the set slots gone through below (all 26 were tested).
   fetch_mask &= (1u << d3d::kTextureFetchSlots) - 1u;
   if (persistent) {
-    for (u32 bits = g_draw_sc_track.texture_slots & ~fetch_mask; bits; bits &= bits - 1) {
+    // pgr4-nx (A/B 492): 'keep_mask', the fast path's slots kept as they are (their words stay, not put back).
+    for (u32 bits = g_draw_sc_track.texture_slots & ~fetch_mask & ~keep_mask; bits; bits &= bits - 1) {
       SetSlotDefaults(sc, u32(std::countr_zero(bits)));
       g_slot_last[std::countr_zero(bits)].valid = false;
       g_slot_last[std::countr_zero(bits)].obj = nullptr;  // banjo-nx (2026-10-27, Phase A)
       g_slot_last[std::countr_zero(bits)].obj_fx = nullptr;  // banjo-nx (2026-10-28)
     }
-    g_draw_sc_track.texture_slots = fetch_mask;
+    g_draw_sc_track.texture_slots = fetch_mask | keep_mask;
   }
   // Storage only (TextureFetch's member initialisers would zero all 26, 624 bytes, at every draw); set slots are written.
   union FetchSlots {
@@ -5202,12 +7805,24 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
   const TextureFetch *const fetches = draw_fetches ? draw_fetches : slots.f;
   // banjo-nx (2026-10-27, Phase A): the replayed draw's texture objects (not with A/B 35's off half: its answers hold
   // by g_texture_epoch, not the buckets the objects check).
-  static const bool objects_verify = REXCVAR_GET(banjo_renut_resource_objects_verify);
+  const bool objects_verify = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtObjectsVerify, REXCVAR_GET(banjo_renut_resource_objects_verify));  // pgr4-nx (A/B 547)
   const DrawResources *const objs = memo_on_objects(g_draw_resources);
   // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip, not in the verify forms (they compare the whole way's words).
-  const bool slot_skip = slot_fx && slot_fx == g_skip_fx && TextureSlotSkipOn() && !objects_verify &&
+  const bool slot_skip = slot_fx &&
+                         (banjo::renut_gpu::g_ab_off_plain != 566 ? slot_fx == FastSlotFx() : slot_fx == g_skip_fx) &&
+                         TextureSlotSkipOn() && !objects_verify &&
                          !PersistentSharedVerifyOn();
-  for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
+  const bool epoch_prefetch = TextureEpochPrefetchOn();  // pgr4-nx (A/B 508)
+  if (fill_timing) [[unlikely]] {
+    const uint64_t now = FillTicks();
+    g_fill_t[0] += now - fill_tick;
+    fill_tick = now;
+  }
+  // pgr4-nx (2026-12-08, A/B 516): the pass below only asks for lines when the caller gave the fetch words; the fast
+  // path's own texture section asked for the same ones (headers, memo sets, the slots' last answers tested) a moment
+  // before, for these words: then it is left out.
+  const bool first_pass = !(g_fill_prefetched && draw_fetches && FillFirstPassSkipOn());
+  for (u32 bits = first_pass ? fetch_mask : 0u; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
     if (!draw_fetches) {
       slots.f[r] = DeviceTextureFetch(dev, r);
@@ -5225,11 +7840,29 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
       continue;
     }
     const SlotLast &last = g_slot_last[r];
-    if (persistent && last.valid && last.va == va && SameBytes<24>(last.device, fetches[r].dword))
+    if (persistent && last.valid && last.va == va && SameBytes<24>(last.device, fetches[r].dword)) {
+      // pgr4-nx (A/B 508): its epoch found again only when the binding generation moved (SlotLastEpochHolds).
+      if (epoch_prefetch && last.checked_gen != g_texture_bind_gen)
+        PrefetchTextureEpochs(fetches[r], va);
       continue;  // banjo-nx (2026-10-26): answered by the slot's last (most likely)
+    }
+    if (epoch_prefetch)
+      PrefetchTextureEpochs(fetches[r], va);  // pgr4-nx (A/B 508)
+    // pgr4-nx (2026-12-08, A/B 506): with four ways, the set's compared lines asked for, not the entry looked up: the
+    // lookup read up to four cold entries at once, for the sake of a prefetch of its transition target (~22 % of
+    // FillTextures' samples in e28); the loop below looks the entry up when the lines are there.
+    if (TextureMemo4WayOn() && DrawSmallKeepsOn() && banjo::renut_gpu::g_ab_off_plain != 506) {
+      PrefetchTextureMemoSet4(va, fetches[r]);
+      continue;
+    }
     const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
     if (m.va == va && m.fx.transition[0])
       __builtin_prefetch(&m.fx.transition[0]->layout);
+  }
+  if (fill_timing) [[unlikely]] {
+    const uint64_t now = FillTicks();
+    g_fill_t[1] += now - fill_tick;
+    fill_tick = now;
   }
   // blur-nx (2026-11-18, the census's #5): how often a call binds the same slots, textures and fetch words as the call
   // before, or as one of the 16 before it (what a cache of whole texture sets would answer).
@@ -5258,10 +7891,41 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
       last_set = h;
     }
   }
+  // Port 544 (renut_fetch_by_base): the notes of bound headers are kept with the key, or for the census once it has
+  // seen a draw that wanted them; 'watch' looks at the slots without a header (the key's lookup and the census). Key off
+  // and census off (or nothing met yet): one test a slot, nothing else changes.
+  if (ReuseCensusOn() && fetch_mask) [[unlikely]]
+    ReuseCensusTextures(device, fetch_mask, fetches);  // pgr4-nx (renut_reuse_census)
+  const bool by_base_keep = FetchByBaseKeeping(), by_base_on = FetchByBaseOn(),
+             by_base_watch = by_base_on || FetchByBaseCensusOn();
+  TextureFetch by_base_fetch;  // the slot's constant as type 2, when the lookup answered
+  u32 by_base_met = 0, by_base_could = 0;
   for (u32 bits = fetch_mask; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
-    const TextureFetch &fetch = fetches[r];
-    const u32 texture_va = SlotTextureVa(device, r);
+    const uint64_t slot_tick = fill_timing ? FillTicks() : 0;  // pgr4-nx (renut_steady_census)
+    const TextureFetch *fetch_in = &fetches[r];
+    u32 texture_va = SlotTextureVa(device, r);
+    bool by_base_used = false;
+    if (texture_va) {
+      if (by_base_keep && fetch_in->IsTexture())
+        g_header_by_base.Note(fetch_in->BasePage(), texture_va);
+    } else if (by_base_watch && FetchByBaseCandidate(0, fetch_in->dword[0], fetch_in->dword[1])) [[unlikely]] {
+      ++by_base_met;
+      if (const u32 found = FetchByBaseHeader(*fetch_in)) {
+        ++by_base_could;
+        if (by_base_on) {
+          by_base_fetch = *fetch_in;
+          by_base_fetch.dword[0] = FetchAsTextureWord0(by_base_fetch.dword[0]);
+          fetch_in = &by_base_fetch;
+          texture_va = found;
+          by_base_used = true;
+        }
+      }
+    }
+    const TextureFetch &fetch = *fetch_in;
+    if (DrawLogFrameLocked(TextureFrameLocked())) [[unlikely]]  // port 608 (kanelynch-nx): what the next draw samples
+      RGPU_INFO("[drawlog] frame {} sample slot {} texture {:08X} (data at {:08X})", TextureFrameLocked(), r, texture_va,
+                u32(fetch.BasePage()) << 12);
     const auto *header = SlotHeader(texture_va);  // sasrt-nx (2026-10-29, sasrt_renut_texture_memo_fetch_only)
     const bool memo = banjo::renut_gpu::CpuMemosOn() && header;
     if (all_memo && !memo)
@@ -5271,7 +7935,7 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
     // while the binding generation holds).
     // (The record made it from this slot's address word, which the op's chunks give the device here: its identity line
     // is not read on this path, only in verify.)
-    TextureObject *const obj = objs && ((objs->mask >> r) & 1) ? objs->slot[r] : nullptr;
+    TextureObject *const obj = !by_base_used && objs && ((objs->mask >> r) & 1) ? objs->slot[r] : nullptr;
     // banjo-nx (2026-10-28, per-draw night, banjo_renut_texture_slot_skip / A/B 53): the slot's object as this path last
     // answered it, for the same fetch words, in the same frame, binding generation and layout epoch, into the same
     // caller's effects array: the object path below would find the same answer (TextureObjectHolds: the epoch and the
@@ -5281,7 +7945,7 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
     if (obj && memo && persistent && slot_skip && last.obj == obj && last.obj_fx == slot_fx &&
         last.obj_gen == g_texture_bind_gen && last.obj_frame == TextureFrameLocked() &&
         last.obj_layout == g_layout_epoch && last.va == texture_va && SameBytes<24>(last.device, fetch.dword)) {
-      static const bool skip_verify = REXCVAR_GET(banjo_renut_texture_slot_skip_verify);
+      const bool skip_verify = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFtSkipVerify, REXCVAR_GET(banjo_renut_texture_slot_skip_verify));  // pgr4-nx (A/B 547)
       if (skip_verify) [[unlikely]] {
         ++g_tex_slot_skip_checked;
         bool refreshed = false;
@@ -5377,6 +8041,10 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
       // banjo-nx (2026-10-26, API-level stage 1): the memo hit's work with the slot's last answer; its words are in the
       // block already. (Round 4, ARM: the transitions only after a layout changed somewhere since they last held for
       // this slot: each bound texture's layout read was a cache miss a slot a draw.)
+      if (fill_timing) [[unlikely]] {
+        ++g_fill_t[4];
+        g_fill_t[5] += last.layout_epoch != g_layout_epoch;
+      }
       if (last.layout_epoch != g_layout_epoch) {
         for (HostTexture *t : last.fx.transition)
           if (t && t->layout != plume::RenderTextureLayout::SHADER_READ)
@@ -5410,11 +8078,14 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
             RGPU_WARN("banjo_renut_persistent_shared_verify: slot {}'s kept words are not the memo's answer", r);
         }
       }
+      if (fill_timing) [[unlikely]]
+        g_fill_t[3] += FillTicks() - slot_tick;
       continue;
     }
-    TextureSlotMemo &m = TextureMemoSlot(texture_va, fetch);
+    TextureSlotMemo &m = TextureMemoSlotHot(texture_va, fetch);  // pgr4-nx (2026-12-09): inline
     // The slot's last answer from here on: the memo's hit or the bind's (both store the same as the memo entry).
-    auto keep_last = [&](const TextureSlotMemo &from) {
+    // pgr4-nx (2026-12-09, the inlining pass): always inline (three callers; out of line in e102, 0.43 %).
+    auto keep_last = [&](const TextureSlotMemo &from) __attribute__((always_inline)) {
       if (!persistent)
         return;
       last.valid = memo;
@@ -5440,9 +8111,13 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
         last.obj = obj;
       }
     };
-    if (memo && m.frame == TextureFrameLocked() && m.va == texture_va && m.epoch == BindingEpoch(m.fx, fetch, texture_va) &&
+    // pgr4-nx (2026-12-09, renut_memo_bind_gen, A/B 552): the entry's epoch by its binding-generation stamp (see
+    // MemoEpochHolds), compared after its fetch words (the stamp is for the entry's own page and address).
+    const bool memo_gen = MemoBindGenOn();
+    if (memo && m.frame == TextureFrameLocked() && m.va == texture_va &&
+        (memo_gen ? SameBytes<24>(m.device, fetch.dword) && MemoEpochHolds(m, fetch, texture_va)
+                  : m.epoch == BindingEpoch(m.fx, fetch, texture_va) && SameBytes<24>(m.device, fetch.dword)) &&
         (!m.fx.depth_source || m.depth_epoch == g_depth_epoch) &&
-        SameBytes<24>(m.device, fetch.dword) &&
         SameBytes<24>(m.header, &header->Format) &&
         !(m.fx.handover_surface && HandOverSourceIsDrawTarget(m.fx.handover_surface))) {
       // banjo-nx (2026-10-23): the call only when it can change something (it returns at once for a texture in the
@@ -5466,13 +8141,19 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
         slot_fx[r] = m.fx;
       keep_last(m);
       ++g_tex_memo;
+      if (fill_timing) [[unlikely]] {  // pgr4-nx (renut_steady_census)
+        g_fill_t[6] += FillTicks() - slot_tick;
+        ++g_fill_t[7];
+      }
       continue;
     }
     // banjo-nx (2026-10-27, render thread night, A/B 32): the entry of an earlier frame, all else the same: only the
     // frame's part of the bind (RefreshBindingLocked: the content check), not the bind's lookups again (340 binds a frame
     // in the setters2 city run went through BindTextureLocked for this alone).
-    if (memo && m.va == texture_va && m.frame != TextureFrameLocked() && m.epoch == BindingEpoch(m.fx, fetch, texture_va) &&
-        !m.fx.depth_source && SameBytes<24>(m.device, fetch.dword) &&
+    if (memo && m.va == texture_va && m.frame != TextureFrameLocked() &&
+        (memo_gen ? SameBytes<24>(m.device, fetch.dword) && MemoEpochHolds(m, fetch, texture_va)
+                  : m.epoch == BindingEpoch(m.fx, fetch, texture_va) && SameBytes<24>(m.device, fetch.dword)) &&
+        !m.fx.depth_source &&
         SameBytes<24>(m.header, &header->Format) &&
         !(m.fx.handover_surface && HandOverSourceIsDrawTarget(m.fx.handover_surface)) &&
         banjo::renut_gpu::g_ab_off_plain != 32 &&
@@ -5488,12 +8169,20 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
         slot_fx[r] = m.fx;
       keep_last(m);
       ++g_tex_refresh;
+      if (fill_timing) [[unlikely]] {  // pgr4-nx (renut_steady_census): by how the content check answered
+        const u32 kind = std::min<u32>(g_refresh_kind, 4u);
+        g_fill_t[8 + kind] += FillTicks() - slot_tick;
+        ++g_fill_t[13 + kind];
+      }
       continue;
     }
     ++g_tex_bind;
     if (memo) {
-      if (m.va != texture_va || !SameBytes<24>(m.device, fetch.dword))
+      if (m.va != texture_va || !SameBytes<24>(m.device, fetch.dword)) {
         ++g_tex_miss_other;
+        if (BindCensusOn()) [[unlikely]]
+          BindCensusNote(texture_va, fetch);  // pgr4-nx (2026-12-07, renut_bind_census)
+      }
       else if (m.frame != TextureFrameLocked())
         ++g_tex_miss_frame;
       else if (m.epoch != BindingEpoch(m.fx, fetch, texture_va))
@@ -5529,6 +8218,10 @@ const FetchFilterOverrides *DrawFetchFiltersLocked(const ShaderRecord *vs, const
       last.obj_fx = nullptr;  // banjo-nx (2026-10-28)
     }
   }
+  if (fill_timing) [[unlikely]]
+    g_fill_t[2] += FillTicks() - fill_tick;  // pgr4-nx (renut_steady_census): the main pass
+  if (by_base_met) [[unlikely]]
+    FetchByBaseCount(by_base_met, by_base_could);  // port 544: the census (with the key or without it)
   // banjo-nx (2026-10-23, batch 6): see same_as_last. The slots outside the mask hold the defaults in both.
   static u32 last_mask = ~0u;
   static u32 last_words[d3d::kTextureFetchSlots][4];
@@ -5571,9 +8264,11 @@ inline u32 last_dim(const SharedConstants &sc, u32 r) {
   for (u32 r = 0; r < 32; ++r)
     SetSlotDefaults(g_draw_sc, r);
   g_draw_sc.flt_max = std::numeric_limits<float>::max();
+  g_draw_sc.pad_1512[1] = -std::numeric_limits<float>::max();  // ssasr-nx (2026-12-01): kNegFltMax
   g_draw_sc_track = {};
   g_draw_sc_track.ready = true;
   g_draw_sc_clip_plane = false;  // deadpool-nx (deadpool_clip_plane_skip): the memset above
+  g_clip_kept_seq = 0;  // pgr4-nx (A/B 514): the memset above
   g_sc_dirty = kAllSharedLines;
 }
 [[gnu::always_inline]] inline SharedConstants &DrawSharedLocked() {
@@ -5585,9 +8280,14 @@ inline u32 last_dim(const SharedConstants &sc, u32 r) {
 // banjo-nx (2026-10-26, banjo_renut_persistent_shared_verify): the words of the persistent block the draw did not set,
 // as a new block would hold them. 'texture_mask', 'fetch_mask', 'bound_entries': what the draw set.
 bool g_cp_fetch_on = false;  // vivapinata-nx (2026-11-03): this draw is a tessellated list with its indices' fetch (ControlPointFetchMask)
+// pgr4-nx (2026-12-08): the verify's finds by kind (texture slots, fetch slots, bound fetch entries, the rest; the 10 s
+// line).
+uint64_t g_psv_wrong[4][1] = {};
 void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32 bound_entries, bool exports,
                       bool point, bool tessellation, bool skin) {
   u32 wrong = 0;
+  constexpr u32 when = 0;
+  u32 first_kind = 4, first_at = 0;
   for (u32 r = 0; r < 32; ++r) {
     if (r < d3d::kTextureFetchSlots && (texture_mask >> r) & 1)
       continue;
@@ -5595,6 +8295,11 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
     if (sc.texture_indices[0][r] != kNullTextureSlot || sc.texture_indices[1][r] != kNullTexture3DSlot ||
         sc.texture_indices[2][r] != kNullTextureCubeSlot || sc.sampler_indices[r] != sampler) {
       ++wrong;
+      ++g_psv_wrong[0][when];
+      if (first_kind == 4) {
+        first_kind = 0;
+        first_at = r;
+      }
       SetSlotDefaults(sc, r);
     }
   }
@@ -5603,6 +8308,11 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
       continue;
     if (sc.vertex_fetch_slots[i]) {
       ++wrong;
+      ++g_psv_wrong[1][when];
+      if (first_kind == 4) {
+        first_kind = 1;
+        first_at = i;
+      }
       sc.vertex_fetch_slots[i] = 0;
     }
   }
@@ -5612,10 +8322,16 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
     for (u32 k = 0; k < 4; ++k) {
       if (sc.bound_fetch[i][k]) {
         ++wrong;
+        ++g_psv_wrong[2][when];
+        if (first_kind == 4) {
+          first_kind = 2;
+          first_at = i;
+        }
         sc.bound_fetch[i][k] = 0;
       }
     }
   }
+  const u32 wrong_before_rest = wrong;
   auto zero = [&wrong](void *p, size_t n) {
     const u8 *b = static_cast<const u8 *>(p);
     for (size_t i = 0; i < n; ++i) {
@@ -5643,13 +8359,33 @@ void VerifyDrawShared(SharedConstants &sc, u32 texture_mask, u32 fetch_mask, u32
     ++wrong;
     sc.flt_max = std::numeric_limits<float>::max();
   }
+  if (sc.pad_1512[1] != -std::numeric_limits<float>::max()) {  // ssasr-nx (2026-12-01): kNegFltMax
+    ++wrong;
+    sc.pad_1512[1] = -std::numeric_limits<float>::max();
+  }
+  if (wrong > wrong_before_rest)
+    g_psv_wrong[3][when] += wrong - wrong_before_rest;
   if (wrong) {
     g_sc_dirty = kAllSharedLines;  // put right: pushed whole
     static uint32_t logged = 0;
     if (logged++ < 16)
-      RGPU_WARN("banjo_renut_persistent_shared_verify: {} words of the kept SharedConstants differ from a new block's",
-                wrong);
+      RGPU_WARN("banjo_renut_persistent_shared_verify: {} words of the kept SharedConstants differ from a new block's "
+                "(first: kind {} at {}; texture mask {:08X}, fetch mask {:08X}, bound {:04X})",
+                wrong, first_kind, first_at, texture_mask, fetch_mask, bound_entries);
   }
+}
+std::string PersistentVerifyReport() {
+  uint64_t any = 0;
+  for (const auto &k : g_psv_wrong)
+    for (const uint64_t v : k)
+      any += v;
+  if (!any)
+    return {};
+  std::string out = "; persistent shared verify finds (texture slots / fetch slots / bound / other):";
+  for (u32 k = 0; k < 4; ++k)
+    out += fmt::format(" {}", g_psv_wrong[k][0]);
+  std::memset(g_psv_wrong, 0, sizeof(g_psv_wrong));
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -5789,9 +8525,10 @@ constexpr u32 kQuadIndexVertices = 0xFFFF;  // max index 0xFFFE: PrepareGeometry
 constexpr u32 kQuadIndexCount = kQuadIndexVertices / 4 * 6;
 uint64_t g_quad_static_draws = 0;  // the 10 s line's
 
-inline bool QuadIndicesOn() {
+RENUT_SWITCH_HOT(QuadIndicesOn, ::banjo::renut_gpu::kDsQuadIndicesOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool QuadIndicesOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_quad_indices);
-  return on && banjo::renut_gpu::g_ab_off_plain != 72;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsQuadIndicesOn, on && banjo::renut_gpu::g_ab_off_plain != 72);
 }
 
 // The render thread's (namespace scope, not function statics: no guard read at every quad draw on the console).
@@ -5847,21 +8584,24 @@ struct IndexKeyHash {
     return size_t(h);
   }
 };
-struct CachedIndices {
+// pgr4-nx (2026-12-08): line 0 as CachedStream's (what a mesh object's hit and its interval proof read).
+struct CachedIndices {  // (no alignas(64) from e66: see CachedStream)
+  PoolSpan copy;
+  u32 bytes = 0;
+  uint64_t last_used = 0;               // g_stream_cache_frame
+  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t whole_seen = UINT64_MAX;  // banjo-nx (2026-10-26, stage 2): as CachedStream's
   uint64_t hash = 0;
   u32 stable = 0;  // frames in a row the range hashed the same
   u32 drops = 0;   // copies dropped because the guest range changed
   bool dynamic = false;
-  PoolSpan copy;
-  u32 bytes = 0, index_count = 0, lo = 0, max_index = 0;
+  u32 index_count = 0, lo = 0, max_index = 0;
   bool wide = false;
   bool whole = false;  // blur-nx (2026-11-18, #36): a whole buffer's entry (WholeIndexCopy), as CachedStream's
-  uint64_t last_used = 0;               // g_stream_cache_frame
   uint64_t checked_frame = UINT64_MAX;  // frame the range was last hashed or checked in
-  uint64_t proven_flush = UINT64_MAX;   // banjo-nx: g_flush_serial the copy was last hashed equal in
   uint64_t exact_frame = UINT64_MAX;    // banjo-nx: g_stream_cache_frame of its last exact check (repeat count)
 };
+static_assert(offsetof(CachedIndices, proven_flush) + sizeof(uint64_t) <= 64, "the hit's fields on line 0");
 using IndexCache = std::unordered_map<IndexKey, CachedIndices, IndexKeyHash>;
 IndexCache g_index_cache;
 EntryMemo<IndexCache, IndexKeyHash, 14> g_index_memo;  // banjo-nx: 16,384 slots (2026-10-23; 2,048 before)
@@ -5897,7 +8637,7 @@ bool CachedIndexDraw(const IndexKey &key, const DrawCall &call, Geometry &g) {
         CardsProve(key.src, size_t(key.count) * (key.is32 ? 4 : 2), c.proven_flush, c.hash)) {
       c.proven_flush = g_flush_serial;  // banjo-nx: banjo_renut_store_cards
     } else if (c.proven_flush != g_flush_serial) {
-      const bool same = ExactHash(key.src, size_t(key.count) * (key.is32 ? 4 : 2)) == c.hash;
+      const bool same = SameAsProven(key.src, size_t(key.count) * (key.is32 ? 4 : 2), c.proven_flush, c.hash);  // pgr3-nx
       g_card_diag[7] += same && c.proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsVerifyOn();
       banjo::renut_gpu::CountExactCheck(uint64_t(key.count) * (key.is32 ? 4 : 2), !same,
                                         c.exact_frame == g_stream_cache_frame);
@@ -6541,8 +9281,8 @@ inline uint64_t HashMix(uint64_t h, uint64_t v) {
   return h;
 }
 
-void BindHashed(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
-                const plume::RenderInputSlot &slot) {
+inline void BindHashed(plume::RenderCommandList *cmd, const plume::RenderVertexBufferView &view,
+                       const plume::RenderInputSlot &slot) {
   if (g_bound_stream_count < kMaxVertexStreams) {
     g_bound_stream_list[g_bound_stream_count++] = {view.buffer.ref, view.buffer.offset,
                                                    uint64_t(view.size) << 32 | slot.stride,
@@ -6581,7 +9321,7 @@ bool ProveStreamCopy(const StreamKey &key, CachedStream &c) {
         CardsProve(key.guest, size_t(key.count) * key.stride, c.proven_flush, c.hash)) {
       c.proven_flush = g_flush_serial;
     } else if (c.proven_flush != g_flush_serial) {
-      const bool same = ExactHash(key.guest, size_t(key.count) * key.stride) == c.hash;
+      const bool same = SameAsProven(key.guest, size_t(key.count) * key.stride, c.proven_flush, c.hash);  // pgr3-nx
       banjo::renut_gpu::CountExactCheck(uint64_t(key.count) * key.stride, !same,
                                         c.exact_frame == g_stream_cache_frame);
       c.exact_frame = g_stream_cache_frame;
@@ -6610,7 +9350,7 @@ bool ProveIndexCopy(const IndexKey &key, CachedIndices &c) {
     if (c.proven_flush != g_flush_serial && CardsProve(key.src, bytes, c.proven_flush, c.hash)) {
       c.proven_flush = g_flush_serial;
     } else if (c.proven_flush != g_flush_serial) {
-      const bool same = ExactHash(key.src, bytes) == c.hash;
+      const bool same = SameAsProven(key.src, bytes, c.proven_flush, c.hash);  // pgr3-nx
       banjo::renut_gpu::CountExactCheck(bytes, !same, c.exact_frame == g_stream_cache_frame);
       c.exact_frame = g_stream_cache_frame;
       if (!same) {
@@ -6630,9 +9370,30 @@ bool ProveIndexCopy(const IndexKey &key, CachedIndices &c) {
   return true;
 }
 
+// pgr4-nx (2026-12-07, the user's part 2, its dynamic data; renut_whole_recheck_once, A/B 479): a range whose 'seen'
+// is this interval (found written in it, or first looked at in it) is not due before kWholeStableFlushes more kicks
+// whatever its cards say now, so its pages are not read again in this interval: the answer (false) and 'seen' are
+// what the read would have left. The fetch cache's rule (FetchPoolEntry::looked) for the whole streams and indices.
+// Driven Tokyo on the console: 61 % of draws (472k a 10 s) found their stream's whole buffer written lately, each
+// reading all its pages' cards again (PagesClean's loop does not stop at the first written page). Exact: the only
+// difference is that a card written since is turned into its page's serial by the next reader instead (a later
+// serial: a page that reads as written later, never earlier; every hash's caller reads its range's cards first).
+REXCVAR_DEFINE_BOOL(renut_whole_recheck_once, true, "Renut",
+                    "Renut's renderer: a whole vertex or index buffer (or fetch range) found written in this kick "
+                    "interval is not read again (its store cards) until the next one: it cannot be due a whole copy "
+                    "before kWholeStableFlushes more kicks anyway. Exact. false: read at every draw, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_whole_recheck_skipped = 0, g_whole_recheck_pages = 0;  // the 10 s line's: reads not made, their pages
+
 // Whether a whole range is due its copy: unwritten (the cards) since 'seen', kWholeStableFlushes kicks ago or more;
 // 'seen' restarts when it was written.
 bool WholeRangeHeld(const u8 *data, size_t bytes, uint64_t &seen) {
+  static const bool once = REXCVAR_GET(renut_whole_recheck_once);
+  if (seen == g_flush_serial && once && banjo::renut_gpu::g_ab_off_plain != 479) {  // A/B 479
+    ++g_whole_recheck_skipped;
+    g_whole_recheck_pages += (bytes + 4095) >> 12;
+    return false;
+  }
   if (seen == UINT64_MAX || !PagesClean(data, bytes, seen)) {
     seen = g_flush_serial;
     return false;
@@ -6673,8 +9434,9 @@ uint64_t g_fetch_pool_differ = 0, g_fetch_pool_held_bytes = 0;  // (held: the po
 bool g_fetch_from_pool = false;  // the last UploadVertexFetchData bound the pool (its caller keeps the draw's fetch data)
 
 bool FetchCacheOn(int ab) {
+  RENUT_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsFetchCacheOn);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(banjo_renut_fetch_cache);
-  return on && ab != 47;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchCacheOn, on && ab != 47);
 }
 
 FetchPoolEntry &FetchPoolFor(const u8 *src, u32 size) {
@@ -6710,7 +9472,7 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
       e.proven_flush = g_flush_serial;
       return &e;
     }
-    const bool same = ExactHash(src, size) == e.hash;
+    const bool same = SameAsProven(src, size, e.proven_flush, e.hash);  // pgr3-nx
     banjo::renut_gpu::CountExactCheck(size, !same, e.exact_frame == g_stream_cache_frame);
     e.exact_frame = g_stream_cache_frame;
     if (same) {
@@ -6749,6 +9511,67 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
   return &e;
 }
 
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_fetch_pool_family, A/B 525): from A/B 522 (+5.6 % a draw with the fetch
+// cache's big ranges left out): those copies pay, but the cache kept one per draw offset of PGR4's rewritten buffer (a
+// draw's offset to the buffer's end, ~2.4 MB): 220-300 MB held, each made with a ~2.4 MB copy and hash and proven by its
+// own ~600 pages of cards, for 6-12k draws a 10 s. Now each family of ranges (the same end, the same 16-byte phase of
+// the start: tools/deko3d_glsl_opt.py's aw4 pass needs every slot base a multiple of 16) remembers its widest kept
+// entry, and a big range inside it reads that copy at its offset: no entry, copy or proof of its own. The family's
+// entry is proven by FetchPoolCopy's own rule (once a kick interval, the cards or the exact hash), and its bytes from
+// the range's start are the range's: the same guest bytes as the range's own entry would hold. Exact; checked by
+// banjo_renut_fetch_cache_verify (each bound copy against guest memory).
+REXCVAR_DEFINE_BOOL(renut_fetch_pool_family, true, "Renut",
+                    "Renut's renderer, deko3d: a big vertex fetch range (over 512 KB: PGR4's rewritten buffer, from a "
+                    "draw's offset to its end) inside a wider one the fetch cache keeps with the same end reads that "
+                    "copy at its offset, instead of a copy, hash and card proof of its own. Exact. In-run A/B 525")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchFamilyOn, ::banjo::renut_gpu::kDsFetchFamilyOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchFamilyOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_pool_family);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchFamilyOn, on && banjo::renut_gpu::g_ab_off_plain != 525);
+}
+struct FetchFamily {
+  const u8 *src = nullptr;  // the widest kept range of the family (the lead bytes included)
+  u32 size = 0;
+  const FetchPoolEntry *entry = nullptr;  // its entry in g_fetch_pool (valid while it holds src and size)
+};
+constexpr u32 kFetchFamilyBits = 6;
+FetchFamily g_fetch_families[1u << kFetchFamilyBits];
+uint64_t g_fetch_family_hits = 0, g_fetch_family_noted = 0;  // the 10 s line's
+
+FetchFamily &FetchFamilyFor(const u8 *src, u32 size) {
+  const uint64_t end = uint64_t(reinterpret_cast<uintptr_t>(src)) + size;
+  const uint64_t key = end ^ (uint64_t(reinterpret_cast<uintptr_t>(src) & 15u) << 52);
+  return g_fetch_families[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchFamilyBits)];
+}
+inline bool FetchFamilyHolds(const FetchFamily &f) {
+  return f.entry && f.entry->src == f.src && f.entry->size == f.size && f.entry->copy;
+}
+inline bool FetchFamilyContains(const FetchFamily &f, const u8 *src, u32 size) {
+  return f.src && f.src <= src && src + size == f.src + f.size && ((src - f.src) & 15) == 0;
+}
+// The kept copy [src, src + size) is in, and its offset there (through the family's widest entry), or null.
+const FetchPoolEntry *FetchFamilyCopy(const u8 *src, u32 size, u32 &inside) {
+  FetchFamily &f = FetchFamilyFor(src, size);
+  if (!FetchFamilyContains(f, src, size) || !FetchFamilyHolds(f))
+    return nullptr;
+  const FetchPoolEntry *e = FetchPoolCopy(f.src, f.size);  // its interval's proof (once an interval)
+  if (!e)
+    return nullptr;
+  inside = u32(src - f.src);
+  ++g_fetch_family_hits;
+  return e;
+}
+// A big range's own entry answered: the family's widest when it is wider than the one kept (or that one is gone).
+void FetchFamilyNote(const FetchPoolEntry *e) {
+  FetchFamily &f = FetchFamilyFor(e->src, e->size);
+  const bool same_family = f.src && f.src + f.size == e->src + e->size && ((e->src - f.src) & 15) == 0;
+  if (!same_family || !FetchFamilyHolds(f) || e->src < f.src) {
+    f = {e->src, e->size, e};
+    ++g_fetch_family_noted;
+  }
+}
+
 // The idle pass's share (StreamCacheFrameLocked): entries no draw used for 'idle_frames' go.
 void DropIdleFetchCopies(uint64_t idle_frames) {
   for (FetchPoolEntry &e : g_fetch_pool) {
@@ -6763,7 +9586,7 @@ void DropIdleFetchCopies(uint64_t idle_frames) {
 enum WholeWhy : u32 {
   kWhyKind, kWhyStreamSource, kWhyStreamExport, kWhyStreamDynamic, kWhyStreamWritten, kWhyStreamFull,
   kWhyStreamDropped, kWhyIndexRange, kWhyIndexExport, kWhyIndexDynamic, kWhyIndexWritten, kWhyIndexFull,
-  kWhyIndexDropped, kWhyAlloc, kWhyCount
+  kWhyIndexDropped, kWhyAlloc, kWhyStreamOverlap /* sasrt-nx (2026-12-02, sasrt_whole_no_overlap) */, kWhyCount
 };
 uint64_t g_whole_why[kWhyCount] = {};
 u32 g_whole_why_last = kWhyKind;
@@ -6801,6 +9624,56 @@ struct LastStreamSource {
 };
 LastStreamSource g_last_stream_sources[kMaxVertexStreams];
 
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task; renut_stream_source_memo, A/B 252): GetStreamSource through
+// A/B 37's last source per stream slot (above; WholeGeometryTry's rule: the same fetch words, buffer object, stride
+// byte, shader and strides, the same source) for DescribeBoundFetches too, which asked GetStreamSource at every draw
+// of a shader with bound fetches: the buffer object's guest header loaded and swapped again each time (the batch 5
+// console profile: DescribeBoundFetches 2.0 % of the render thread, GetStreamSource 2.5 %, a quarter of it on the
+// header's swap). Only without recorded resources and with no export held: GetStreamSource reads those as well, and
+// the slot's key does not hold them.
+REXCVAR_DEFINE_BOOL(renut_stream_source_memo, true, "Renut",
+                    "Renut's renderer: the bound vertex fetches' stream sources (DescribeBoundFetches) from the last "
+                    "source of their stream slot when made of the same fetch words, buffer object, stride, shader and "
+                    "strides (banjo_renut's A/B 37 rule), not read from the buffer's guest header again. Exact")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(StreamSourceMemoOn, ::banjo::renut_gpu::kDsStreamSourceMemoOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool StreamSourceMemoOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_stream_source_memo);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsStreamSourceMemoOn, on && banjo::renut_gpu::g_ab_off_plain != 252 && banjo::renut_gpu::g_ab_off_plain != 37);
+}
+// pgr4-nx (A/B 252): DescribeBoundFetches' matches of the shader's bound inputs in the declaration, for one shader
+// entry and declaration record (cleared with the last sources: InvalidateFastDrawLocked, ...ForRecordLocked).
+struct BoundFetchPlan {
+  bool valid = false;
+  const ShaderCacheEntry *entry = nullptr;
+  const VertexDeclarationRecord *declaration = nullptr;
+  uint64_t layout_hash = 0;
+  size_t elements = 0;
+  u32 n = 0;
+  struct Match {
+    u8 input, stream;
+    u32 offset_words, type;
+  } m[kMaxBoundFetches];
+};
+BoundFetchPlan g_bound_fetch_plan;
+StreamSource StreamSourceMemo(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs,
+                              const u32 *shader_strides, u32 stream) {
+  if (!StreamSourceMemoOn() || stream >= kMaxVertexStreams || (stream == 0 && call.up_vertices) || g_draw_resources ||
+      !g_held_exports.empty())
+    return GetStreamSource(device, call, vs, shader_strides, stream);
+  const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+  const u32 w0 = device.VertexFetchWord(fetch_index, 0), w1 = device.VertexFetchWord(fetch_index, 1);
+  const u32 sva = device.U32(d3d::kDeviceOffsetStreamSources + stream * 4);
+  const u32 sbyte = device.U8(d3d::kDeviceOffsetStreamStrides + stream);
+  LastStreamSource &ls = g_last_stream_sources[stream];
+  if (ls.valid && ls.w0 == w0 && ls.w1 == w1 && ls.sva == sva && ls.sbyte == sbyte && ls.vs == &vs &&
+      ls.shader_strides == shader_strides && !ls.src.held)  // (a held export's data: WholeGeometryTry's to judge)
+    return ls.src;
+  const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+  ls = {true, w0, w1, sva, sbyte, &vs, shader_strides, src};
+  return src;
+}
+
 // banjo-nx (2026-10-26, console profile: WholeStreamCopy + WholeIndexCopy 7.6 % of the render thread, mostly the memo's
 // slot and the map's node missing the cache): the last whole copy each stream slot and the index buffer took. Draws in a
 // row mostly draw meshes of the same buffers, which whole copies share: the entry without a hash or a lookup. Cleared
@@ -6829,7 +9702,191 @@ void ClearWholeLast() {
 // DropReplacedRanges brings the total back down.
 bool WholeCopyFits(uint64_t bytes) {
   static const uint64_t over = uint64_t(std::max(REXCVAR_GET(banjo_renut_whole_over_cap_mb), 0)) << 20;
-  return g_stream_cache_bytes + bytes <= banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes) + over;
+  // sasrt-nx (2026-12-02, sasrt_whole_over_cap_low): not past the cap while memory is low (the governor's cap).
+  static const bool over_low = REXCVAR_GET(sasrt_whole_over_cap_low);
+  const bool low = !over_low && (banjo::renut_gpu::MemoryLow() || banjo::renut_gpu::MemoryCritical());
+  return g_stream_cache_bytes + bytes <= banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes) + (low ? 0 : over);
+}
+
+// sasrt-nx (2026-12-02, sasrt_diag_whole_census): the whole copies made since the census's last line.
+struct WholeCensusRec {
+  uintptr_t guest = 0;
+  uint64_t guest_bytes = 0, host_bytes = 0, layout = 0;
+  u32 stride = 0, host_stride = 0;
+  bool index = false;
+};
+std::vector<WholeCensusRec> g_whole_census;
+RENUT_SWITCH_HOT(WholeCensusOn, ::banjo::renut_gpu::kDsWholeCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool WholeCensusOn_slow_() {
+  static const bool on = REXCVAR_GET(sasrt_diag_whole_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsWholeCensusOn, on);
+}
+
+// sasrt-nx (2026-12-02, sasrt_whole_no_overlap; console run c1202_round_sf2's census): Sanctuary Falls draws its meshes
+// from one pool of a few MB, each draw's fetch constant starting at its mesh and running to the pool's end. A stream's
+// whole copy is its fetch constant's whole extent, so every mesh made a copy of nearly all the pool: 569 copies, 511 MB
+// of copies of ~4 MB, in the race's first seconds (each hashed and converted whole: 3.4 MB apiece), every one drawn each
+// frame. The live whole stream copies by guest start; a new one at least half inside a live one of the same stride is
+// refused (those draws take the range copies, the path every draw took before whole buffers).
+struct WholeLive {
+  const u8 *hi;
+  StreamKey key;
+};
+std::map<const u8 *, WholeLive> g_whole_live;
+uint64_t g_whole_overlap_refused = 0, g_whole_live_purged = 0;  // the census line's
+RENUT_SWITCH_HOT(WholeNoOverlapOn, ::banjo::renut_gpu::kDsWholeNoOverlapOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool WholeNoOverlapOn_slow_() {
+  static const bool on = REXCVAR_GET(sasrt_whole_no_overlap);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsWholeNoOverlapOn, on);
+}
+// Whether a live whole stream copy of the same stride covers at least half of [lo, hi). Entries whose copy has gone are
+// erased as they are met.
+bool WholeOverlapsLive(const StreamKey &key, const u8 *lo, const u8 *hi) {
+  if (hi <= lo)  // port 515: an empty range overlaps nothing
+    return false;
+  const auto covers = [&](std::map<const u8 *, WholeLive>::iterator it) -> int {  // 1 covers, 0 not, -1 stale
+    const WholeLive &w = it->second;
+    if (w.key.stride != key.stride)
+      return 0;
+    // Port 515: stream_cache_math.h's rule (tested).
+    if (!CoversHalf(reinterpret_cast<uintptr_t>(lo), reinterpret_cast<uintptr_t>(hi),
+                    reinterpret_cast<uintptr_t>(it->first), reinterpret_cast<uintptr_t>(w.hi)))
+      return 0;
+    const auto f = g_stream_cache.find(w.key);
+    if (f == g_stream_cache.end() || !f->second.copy)
+      return -1;
+    return 1;
+  };
+  // Those starting at or after lo (and below hi), then those before it, a few each way.
+  auto it = g_whole_live.lower_bound(lo);
+  for (int n = 0; it != g_whole_live.end() && it->first < hi && n < 8; ++n) {
+    const int c = covers(it);
+    if (c > 0)
+      return true;
+    if (c < 0) {
+      it = g_whole_live.erase(it);
+      ++g_whole_live_purged;
+    } else {
+      ++it;
+    }
+  }
+  it = g_whole_live.lower_bound(lo);
+  for (int n = 0; it != g_whole_live.begin() && n < 8; ++n) {
+    --it;
+    if (it->second.hi <= lo)
+      continue;
+    const int c = covers(it);
+    if (c > 0)
+      return true;
+    if (c < 0) {
+      it = g_whole_live.erase(it);  // the entry after the erased one: --it next steps back past it
+      ++g_whole_live_purged;
+    }
+  }
+  return false;
+}
+
+// pgr4-nx (2026-12-07, the user's part 2, its dynamic data; renut_whole_written_backoff, A/B 480): PGR4 draws most of its
+// race scene from one big vertex buffer it writes again every frame (renut_fetch_copy_contained's census: ~2.5 MB), each
+// draw's fetch constant starting at the draw's own offset and running to the buffer's end. Each such draw's whole key
+// is that span, so WholeRangeHeld read the cards of up to ~600 pages at every draw, every frame, to refuse it again
+// (driven Tokyo on the console: 472k refusals a 10 s; St Petersburg 432k, PagesClean 4.1 % of its render thread). sasrt-nx
+// met the same in Sanctuary Falls' pools and refuses overlapping copies for 300 frames unread (RefusedRecently); this
+// does it for written ones: refused for written pages at kWrittenStreak checks in a row (on different frames), a whole
+// stream waits 8 frames before its pages are read again, twice as long at each further refusal, at most 128 frames
+// (~4 s). Its draws take the ranges meanwhile, as when it is refused. Exact: the ranges are the general path; only a
+// buffer that stops being written gets its whole copy up to the wait later. The written pages' cards are harvested by
+// the next reader instead (a later serial: conservative; every hash's caller reads its range's cards first).
+REXCVAR_DEFINE_BOOL(renut_whole_written_backoff, true, "Renut",
+                    "Renut's renderer: a whole vertex buffer refused its copy for written pages at 4 checks in a row is "
+                    "not looked at again (its store cards) for 8 frames, doubling at each further refusal up to 128: "
+                    "its draws take the range copies meanwhile, as when refused. Exact. false: read at every draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kWrittenStreak = 4;
+constexpr uint64_t kWrittenFirstWait = 8, kWrittenMaxWait = 128;
+uint64_t g_written_backoff_skipped = 0, g_written_backoff_pages = 0, g_written_backoff_started = 0;  // the 10 s line's
+RENUT_SWITCH_HOT(WrittenBackoffOn, ::banjo::renut_gpu::kDsWrittenBackoffOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool WrittenBackoffOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_whole_written_backoff);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsWrittenBackoffOn, on && banjo::renut_gpu::g_ab_off_plain != 480);  // A/B 480
+}
+// After a WholeRangeHeld that said no: a refusal for written pages (looked at in an earlier interval, 'seen' restarted
+// now) adds to the stream's run, once a frame; a range found clean (not due yet) ends the run.
+void NoteWholeWritten(CachedStream &c, uint64_t seen_before) {
+  if (seen_before == UINT64_MAX || seen_before == g_flush_serial)
+    return;  // its first look, or this interval's (renut_whole_recheck_once): no news
+  if (c.whole_seen != g_flush_serial) {
+    c.written_streak = 0;  // clean, waiting its kWholeStableFlushes
+    return;
+  }
+  if (c.written_last == g_stream_cache_frame)
+    return;
+  c.written_last = g_stream_cache_frame;
+  if (c.written_streak < UINT32_MAX)
+    ++c.written_streak;
+  const uint64_t wait = WrittenBackoffFrames(c.written_streak, kWrittenStreak, kWrittenFirstWait, kWrittenMaxWait);
+  if (wait) {
+    c.written_from = g_stream_cache_frame;
+    c.written_wait = wait;
+    ++g_written_backoff_started;
+  }
+}
+
+// pgr4-nx (2026-12-07, the user's part 2, its dynamic data; renut_whole_dynamic_buffers, A/B 482): PGR4's rewritten
+// buffer is bound by fetch constants that each start at the draw's offset and all end at the buffer's end. Once a
+// stream ending there is found in its written wait (480), the draws whose streams end at the same place take the
+// ranges for kDynamicEndFrames frames without trying the whole buffers at all: no mesh probe, no mesh object lookup,
+// no stream keys (each such draw read those to reach the wait). Then one frame the whole way again, whose waits note
+// the buffer again. Exact: the ranges are the general path; a draw of that buffer that a whole copy could have served
+// (a key past its written part) draws from the range copies instead. The test a draw pays: its streams' fetch words
+// (the ones the probe reads next) against kDynamicEnds ends, only while one was noted lately.
+REXCVAR_DEFINE_BOOL(renut_whole_dynamic_buffers, true, "Renut",
+                    "Renut's renderer: draws whose vertex fetch constants end where a stream waiting for its whole "
+                    "copy (renut_whole_written_backoff) ends (PGR4's buffer rewritten every frame) take the range copies "
+                    "for 8 frames without trying the whole buffers. Exact. false: tried at every draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kDynamicEnds = 4;
+constexpr uint64_t kDynamicEndFrames = 8;
+struct DynamicEnd {
+  u32 end = 0;
+  uint64_t frame = UINT64_MAX;
+};
+DynamicEnd g_dynamic_ends[kDynamicEnds];
+uint64_t g_dynamic_noted_frame = UINT64_MAX;      // the last note's frame (the test's gate)
+bool g_whole_wait_skip = false;                   // WholeStreamCopy refused in a written wait (for the note)
+uint64_t g_dynamic_gated = 0, g_dynamic_noted = 0;  // the 10 s line's
+RENUT_SWITCH_HOT(DynamicBuffersOn, ::banjo::renut_gpu::kDsDynamicBuffers)  // pgr4-nx (2026-12-09, the inlining pass)
+bool DynamicBuffersOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_whole_dynamic_buffers);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDynamicBuffers, on && banjo::renut_gpu::g_ab_off_plain != 482);  // A/B 482
+}
+// A vertex fetch constant's end: its address (word 0, the type bits off) plus its size (word 1's, in bytes).
+[[gnu::always_inline]] inline u32 FetchEnd(u32 w0, u32 w1) { return (w0 & ~3u) + (w1 & 0x3FFFFFCu); }
+void NoteDynamicEnd(u32 end) {
+  if (!end)
+    return;
+  DynamicEnd *slot = &g_dynamic_ends[0];
+  for (DynamicEnd &e : g_dynamic_ends) {
+    if (e.end == end) {
+      slot = &e;
+      break;
+    }
+    if (e.frame == UINT64_MAX || (slot->frame != UINT64_MAX && e.frame < slot->frame))
+      slot = &e;  // an empty one, else the one noted longest ago
+  }
+  slot->end = end;
+  slot->frame = g_stream_cache_frame;
+  g_dynamic_noted_frame = g_stream_cache_frame;
+  ++g_dynamic_noted;
+}
+[[gnu::always_inline]] inline bool DynamicEndsLive() {
+  return RefusedRecently(g_dynamic_noted_frame, g_stream_cache_frame, kDynamicEndFrames);
+}
+inline bool DynamicEndGated(u32 end) {
+  for (const DynamicEnd &e : g_dynamic_ends)
+    if (e.end == end && RefusedRecently(e.frame, g_stream_cache_frame, kDynamicEndFrames))
+      return true;
+  return false;
 }
 
 CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) {
@@ -6843,9 +9900,62 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
     return ProveStreamCopy(key, c) ? &c : WholeMiss<CachedStream>(kWhyStreamDropped);
   if (c.dynamic || !banjo::renut_gpu::StoreCardsOn() || !banjo::renut_gpu::ExactStreamsOn())
     return WholeMiss<CachedStream>(kWhyStreamDynamic);
-  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen))
-    return WholeMiss<CachedStream>(kWhyStreamWritten);
   const u32 bytes = key.count * hs.host_stride;
+  // sasrt-nx (2026-12-03, the render thread off Ocean View): a stream refused for overlapping in the last
+  // kWholeOverlapFrames frames is refused again before WholeRangeHeld, which reads the cards of its whole range (Sanctuary
+  // Falls: a 3.4 MB pool, ~850 pages, at every draw of every refused mesh; PagesClean was 7.7 % of the render thread in
+  // the race starts' slow stretches, run c1203_sf_prof). The draw takes the range copies either way; only whole_seen
+  // is not moved on meanwhile (the copy, once allowed, waits its kWholeStableFlushes kicks as a new one does).
+  // (Port 520: the memo's test is stream_cache_math.h's RefusedRecently.)
+  constexpr uint64_t kWholeOverlapFrames = 300;
+  if (RefusedRecently(c.overlap_frame, g_stream_cache_frame, kWholeOverlapFrames))
+    return WholeMiss<CachedStream>(kWhyStreamOverlap);
+  // pgr4-nx (2026-12-07, A/B 480): written at every look lately: not read again until its wait is over.
+  const bool backoff = WrittenBackoffOn();
+  if (backoff && RefusedRecently(c.written_from, g_stream_cache_frame, c.written_wait)) {
+    ++g_written_backoff_skipped;
+    g_written_backoff_pages += (size_t(key.count) * key.stride + 4095) >> 12;
+    g_whole_wait_skip = true;  // A/B 482: the caller notes the stream's buffer
+    return WholeMiss<CachedStream>(kWhyStreamWritten);
+  }
+  const uint64_t seen_before = c.whole_seen;
+  if (!WholeRangeHeld(key.guest, size_t(key.count) * key.stride, c.whole_seen)) {
+    if (backoff)
+      NoteWholeWritten(c, seen_before);
+    return WholeMiss<CachedStream>(kWhyStreamWritten);
+  }
+  c.written_streak = 0;
+  // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): not a copy of what a live whole copy mostly holds already, for a
+  // copy of sasrt_whole_overlap_min_kb or more (2026-12-03: Ocean View's pools are 0.4-0.6 MB, and refusing their
+  // overlapping copies cost 5 % of its frame rate, the render thread 34.6 ms a frame against 29.7, for 64 MB of region;
+  // Sanctuary Falls' are 3.4 MB).
+  // (2026-12-03, run c1203_sf4: with the size alone, Sanctuary Falls' pools made hundreds of 0.3-0.9 MB overlapping
+  // copies: the cache at 443 MB again, 9-12 fps. So any size once the cache holds sasrt_whole_overlap_cache_pct of its
+  // cap: Ocean View's stays under 68 %.)
+  // (2026-12-03 11:40, run c1203_ov_now: it does not: Ocean View's cache holds 207-247 MB of the 256 MB cap, so its
+  // overlapping copies were refused from 75 % on: 30 % of its draws from whole copies against 82 %, the render thread
+  // 29.2 us a draw against 23.6-24.4, 1 fps less. Now an overlapping copy under sasrt_whole_overlap_min_kb is refused
+  // only when it would take the cache past the cap: what Sanctuary Falls' did with the over-cap allowance.)
+  // (11:55, run c1203_sf_ovfix: past the cap alone let Sanctuary Falls make 100-195 MB of overlapping whole copies a
+  // 10 s and evict 30-90 MB of them again: the render thread 17.3 -> 19.5 us a draw at the race starts. So the share
+  // rule again, but only while the cache is evicting for room: Sanctuary Falls is, Ocean View never.)
+  // (12:25, run c1203_sf_ovfix2b: with 300 frames of pressure Sanctuary Falls still made bursts of them each time the
+  // pressure lapsed: 55 % of its draws whole against 49 %, its render thread ~5 % slower. Two minutes now.)
+  // (Port 520: the two minutes are sasrt_whole_overlap_pressure_frames, -1 port 515's rule at all times; the test is
+  // stream_cache_math.h's OverlapCheckWanted, tools/tests/stream_cache_math_test.cpp.)
+  static const uint64_t overlap_min = uint64_t(std::max(REXCVAR_GET(sasrt_whole_overlap_min_kb), 0)) << 10;
+  static const uint64_t overlap_pct = uint64_t(std::clamp(REXCVAR_GET(sasrt_whole_overlap_cache_pct), 0, 100));
+  static const int64_t overlap_pressure = std::max<int64_t>(REXCVAR_GET(sasrt_whole_overlap_pressure_frames), -1);
+  if (WholeNoOverlapOn() &&
+      OverlapCheckWanted(bytes, overlap_min, g_stream_cache_bytes,
+                         banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes), overlap_pct, g_stream_cache_frame,
+                         g_evict_last_frame, overlap_pressure)) {
+    if (WholeOverlapsLive(key, key.guest, key.guest + size_t(key.count) * key.stride)) {
+      c.overlap_frame = g_stream_cache_frame;
+      ++g_whole_overlap_refused;
+      return WholeMiss<CachedStream>(kWhyStreamOverlap);
+    }
+  }
   if (!WholeCopyFits(bytes)) {
     ++g_stream_cache_refused;
     return WholeMiss<CachedStream>(kWhyStreamFull);
@@ -6866,6 +9976,11 @@ CachedStream *WholeStreamCopy(const StreamKey &key, const HostVertexStream &hs) 
   g_whole_bytes += bytes;
   g_whole_spans.push_back({key.guest, key.guest + size_t(key.count) * key.stride, key.layout_hash, key.stream,
                            key.stride, g_stream_cache_frame});
+  if (WholeCensusOn()) [[unlikely]]  // sasrt-nx (2026-12-02)
+    g_whole_census.push_back({reinterpret_cast<uintptr_t>(key.guest), uint64_t(key.count) * key.stride, bytes,
+                              key.layout_hash, key.stride, hs.host_stride, false});
+  if (WholeNoOverlapOn())  // sasrt-nx (2026-12-02, sasrt_whole_no_overlap)
+    g_whole_live[key.guest] = {key.guest + size_t(key.count) * key.stride, key};
   return &c;
 }
 
@@ -6913,6 +10028,9 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
   g_whole_bytes += bytes;
   g_whole_spans.push_back({key.src, key.src + guest_bytes, 0, 0x100u | key.endian, key.is32 ? 4u : 2u,
                            g_stream_cache_frame});
+  if (WholeCensusOn()) [[unlikely]]  // sasrt-nx (2026-12-02)
+    g_whole_census.push_back({reinterpret_cast<uintptr_t>(key.src), guest_bytes, bytes, 0, key.is32 ? 4u : 2u,
+                              key.is32 ? 4u : 2u, true});
   return &c;
 }
 
@@ -6920,6 +10038,29 @@ uint64_t g_whole_draws = 0, g_range_draws = 0;  // the 10 s line's (WholeBuffers
 uint64_t g_base_draws = 0;  // banjo-nx (2026-10-27): of the whole draws, those drawn with their base vertex (FastDrawLocked)
 uint64_t g_fetch_fill_bytes = 0;  // banjo-nx (2026-10-27): fetch copies' bytes copied at the kicks (FlushVertexFillsLocked)
 uint64_t g_fetch_kept_draws = 0;  // banjo-nx (2026-10-27): draws that kept the fetch data of the draw before (A/B 36)
+// pgr4-nx (2026-12-05, the user: "Yes, the copies"): which guest buffers the fetch-data copies are (Tokyo's last two
+// minutes: 14-37 MB a frame of them in the slow stretches, 0-2.4 MB in the fast ones; each copy is the whole buffer its
+// fetch constant describes). Off: nothing is counted. On: per buffer (its address and size) the copies queued and their
+// bytes, the first vertex shader that asked, and the kicks that copied anything; a "[fetch census]" line every 10 s.
+REXCVAR_DEFINE_BOOL(renut_fetch_copy_census, false, "Renut/Diagnostics",
+                    "A census of the renderer's fetch-data copies by guest buffer (address, size, copies, MB, the first "
+                    "vertex shader), logged every 10 s as \"[fetch census]\" lines. Diagnostics only: no change to "
+                    "what is drawn")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct FetchCensusEntry {
+  u32 size = 0;
+  uint64_t vs = 0;
+  uint64_t copies = 0;
+  uint64_t bytes = 0;
+};
+std::unordered_map<uint64_t, FetchCensusEntry> g_fetch_census;  // key: guest physical address << 32 | size
+uint64_t g_fetch_census_vs = 0;  // the draw's vertex shader, set by UploadVertexFetchData's callers
+uint64_t g_fetch_census_kicks = 0, g_fetch_census_kicks_all = 0;
+RENUT_SWITCH_HOT(FetchCensusOn, ::banjo::renut_gpu::kDsFetchCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchCensusOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_copy_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchCensusOn, on);
+}
 bool AnyPendingExports();
 u32 PendingExportSlotsMemo(u32 which, u32 address, u32 size);
 constexpr u32 kExportAnswerFetch = 0, kExportAnswerCopy = 32, kExportAnswerIndex = 64;
@@ -6944,9 +10085,23 @@ constexpr u32 kExportAnswerFetch = 0, kExportAnswerCopy = 32, kExportAnswerIndex
 // not used without banjo_renut_exact_streams (the verifier needs each key).
 // ---------------------------------------------------------------------------
 constexpr u32 kMeshStreams = 3;     // meshes of more streams take the old path
-// 2 MB. banjo-nx (2026-10-27): 8,192 (4,096 before): the console's city made about 340,000 objects per 10 s for about
+// 2.5 MB (320-byte entries from pgr4-nx's A/B 538; 2 MB before). banjo-nx (2026-10-27): 8,192 (4,096 before): the
+// console's city made about 340,000 objects per 10 s for about
 // 300,000 answers (each submesh is its own key: its base, count and first index).
-constexpr u32 kMeshEntries = 8192;
+// pgr4-nx (2026-12-09, renut_mesh_objects_16k, A/B 582): 16,384 (5 MB), 8,192 sets of two; the A/B's off half indexes
+// the first 8,192 as before.
+constexpr u32 kMeshEntries = 16384;
+REXCVAR_DEFINE_BOOL(renut_mesh_objects_16k, true, "Renut",
+                    "Renut's renderer: the mesh objects in 8,192 sets of two (16,384 entries, 5 MB), not 4,096: a "
+                    "frame's meshes crowded some sets past two and were made again every frame. Exact. In-run A/B "
+                    "582")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshObjects16kOn, ::banjo::renut_gpu::kDsMeshObjects16k)  // pgr4-nx (A/B 582)
+bool MeshObjects16kOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_objects_16k);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshObjects16k,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 582);
+}
 // banjo-nx (2026-10-27, ARM pass): a hit within an interval reads lines 0-2 only (it read all four before: the streams,
 // the index copy and is32 sat on line 3 with the guest ranges, which only a new interval's proof reads).
 struct alignas(64) MeshObject {
@@ -6966,17 +10121,49 @@ struct alignas(64) MeshObject {
   CachedIndices *indices = nullptr;
   u8 streams[kMeshStreams] = {};
   bool is32 = false;
+  // pgr4-nx (2026-12-08, A/B 507): the entries (their index + 1; 0: none) the next two mesh draws took the last time
+  // this one was drawn (MeshNextStep). Hints only.
+  u32 next = 0, next2 = 0;
   // Line 3: the parts' guest ranges, for a new interval's proof.
   alignas(64) const u8 *guest[kMeshStreams] = {};
   const u8 *index_src = nullptr;
   u32 guest_bytes[kMeshStreams] = {};
   u32 index_bytes = 0;
+  // Line 4 (pgr4-nx, 2026-12-08, the 20 ms goal; renut_mesh_bind_words, A/B 538): what a hit binds, the parts' copies'
+  // spans as their records hold them (buffer, offset, bytes; a buffer of null: not kept, the records are read), so a hit
+  // reads no record line: each was a miss after the object's own lines (the index copy's at once, for the index view;
+  // the streams' in BindWholeStreams), one to four a draw at ~1,900 mesh draws a frame. A record's span changes only
+  // with its copy, whose drop raises g_mesh_gen (every object retired), so the kept words are the record's while the
+  // object is current.
+  alignas(64) plume::RenderBuffer *bind_buffer[kMeshStreams] = {};
+  u32 bind_offset[kMeshStreams] = {};
+  u32 bind_bytes[kMeshStreams] = {};
+  plume::RenderBuffer *index_buffer = nullptr;
+  u32 index_offset = 0;
+  u32 index_view_bytes = 0;
 };
-static_assert(sizeof(MeshObject) == 256 && offsetof(MeshObject, words) == 64 && offsetof(MeshObject, gen) == 128 &&
-              offsetof(MeshObject, guest) == 192);
+static_assert(sizeof(MeshObject) == 320 && offsetof(MeshObject, words) == 64 && offsetof(MeshObject, gen) == 128 &&
+              offsetof(MeshObject, guest) == 192 && offsetof(MeshObject, bind_buffer) == 256);
 // banjo-nx (2026-10-28, the heap): made at the first probe (2 MB that the geometry objects, on by default, never use).
 MeshObject *g_mesh_objects = nullptr;
 uint64_t g_mesh_hits = 0, g_mesh_reproved = 0, g_mesh_kept = 0, g_mesh_stale = 0, g_mesh_misses = 0;
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task; renut_mesh_objects_2way, A/B 251): the table as 4,096 sets
+// of two (the same 8,192 entries). Direct-mapped, two of the race's ~1,900 live meshes on one entry put each other out
+// every frame: PGR4's Quebec start made ~143 objects a frame again (39,859 a 10 s report) and those draws took the old
+// path (the stream sources' guest headers, the memos' slots and entries, the proofs). A key's entry is one of its set's
+// two: the one it was direct-mapped to (its first, as before) or the other; a miss puts the new object over the way
+// that is empty, of an older generation, or proven longest ago.
+REXCVAR_DEFINE_BOOL(renut_mesh_objects_2way, true, "Renut",
+                    "Renut's renderer: the mesh objects (banjo_renut_mesh_objects) in sets of two entries instead of "
+                    "one entry a key, so two meshes of one entry no longer put each other out every frame. Exact (an "
+                    "object answers only for its own key, as before)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshTwoWayOn, ::banjo::renut_gpu::kDsMeshTwoWayOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool MeshTwoWayOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_objects_2way);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshTwoWayOn, on && banjo::renut_gpu::g_ab_off_plain != 251);  // A/B 251
+}
+uint64_t g_mesh_other_way = 0;  // the 10 s line's: hits in the set's other entry
 
 // The probe's inputs, read once: the key's words, its hash and the entry they name.
 struct MeshProbe {
@@ -6988,9 +10175,92 @@ struct MeshProbe {
   u32 ib[4] = {};
 };
 
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task): see MeshObjectHit's reproof.
+REXCVAR_DEFINE_BOOL(renut_mesh_reprove_prefetch, true, "Renut",
+                    "Renut's renderer: a mesh object proven again after a kick fetches every part's copy and first card "
+                    "lines before it proves them, so their cache misses overlap. Prefetches only")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshReprovePrefetchOn, ::banjo::renut_gpu::kDsMeshReprovePrefetchOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool MeshReprovePrefetchOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_reprove_prefetch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshReprovePrefetchOn, on && banjo::renut_gpu::g_ab_off_plain != 246);  // A/B 246
+}
+// pgr4-nx (2026-12-08): see MeshObjectHit's reproof.
+REXCVAR_DEFINE_BOOL(renut_mesh_reprove_by_object, true, "Renut",
+                    "Renut's renderer: a mesh object proven again after a kick proves its parts' ranges by the store "
+                    "cards against its own interval, without reading the copies' records first. Exact. In-run A/B 534")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshReproveByObjectOn, ::banjo::renut_gpu::kDsMeshReproveByObjectOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool MeshReproveByObjectOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_reprove_by_object);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshReproveByObjectOn, on && banjo::renut_gpu::g_ab_off_plain != 534);
+}
+uint64_t g_mesh_reproved_by_object = 0;  // the 10 s line's
 inline bool MeshObjectsOn(int ab) {
+  RENUT_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsMeshObjects);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(banjo_renut_mesh_objects);
-  return on && ab != 42 && banjo::renut_gpu::ExactStreamsOn();
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshObjects, on && ab != 42 && banjo::renut_gpu::ExactStreamsOn());
+}
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_mesh_next_prefetch, A/B 507): a frame's draws come in the order of the
+// frame before, but each mesh object's entry (2 MB of them, past the L2's reach a frame later) was asked for only as
+// its draw's probe hashed its key, and touched straight after (MeshObjectHit's first compare ~12 % of WholeGeometryTry's
+// console samples in e28), and its reproof's copies and cards were asked for only as they were proven. Each entry
+// keeps the entries the next two mesh draws took after it (MeshObject::next, next2): a hit asks for the lines of the
+// entry two draws on, and, from the next one's (asked for a draw ago), for the copies and card lines its reproof
+// will read. Prefetches only; the links are hints (any entry, of any generation, is only read). Off by default: console
+// e31 +1.0 % a draw (35 cycles, under one standard error), no gain shown.
+REXCVAR_DEFINE_BOOL(renut_mesh_next_prefetch, false, "Renut",
+                    "Renut's renderer: each mesh object remembers the objects the next two mesh draws took after it, and "
+                    "a hit fetches their lines (and the next one's reproof's copies and card lines) a draw or two ahead. "
+                    "Prefetches only. In-run A/B target 507 (off by default: no gain on the console)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshNextOn, ::banjo::renut_gpu::kDsMeshNext)  // pgr4-nx (2026-12-09, the inlining pass)
+bool MeshNextOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_next_prefetch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshNext, on && banjo::renut_gpu::g_ab_off_plain != 507);
+}
+MeshObject *g_mesh_prev = nullptr, *g_mesh_prev2 = nullptr;  // the last two mesh draws' entries
+uint64_t g_mesh_next_ahead = 0, g_mesh_next_reprove = 0;     // the 10 s line's: entries and reproofs asked for ahead
+// A mesh draw's entry (a hit, or the object just kept): linked after the last two, and the next ones asked for.
+void MeshNextStep(MeshObject &e) {
+  const u32 idx1 = u32(&e - g_mesh_objects) + 1;
+  if (g_mesh_prev && g_mesh_prev->next != idx1)
+    g_mesh_prev->next = idx1;
+  if (g_mesh_prev2 && g_mesh_prev2->next2 != idx1)
+    g_mesh_prev2->next2 = idx1;
+  g_mesh_prev2 = g_mesh_prev;
+  g_mesh_prev = &e;
+  if (e.next2 && e.next2 != idx1) {
+    const char *p = reinterpret_cast<const char *>(&g_mesh_objects[e.next2 - 1]);
+    for (u32 line = 0; line < sizeof(MeshObject); line += 64)
+      __builtin_prefetch(p + line);
+    ++g_mesh_next_ahead;
+  }
+  if (e.next && e.next != idx1) {
+    const MeshObject &x = g_mesh_objects[e.next - 1];
+    if (x.gen == g_mesh_gen && x.proven_flush != g_flush_serial) {
+      for (u32 i = 0, n = std::min<u32>(x.flags & 0xFFu, kMeshStreams); i < n; ++i) {
+        if (x.copies[i])
+          __builtin_prefetch(x.copies[i]);
+        PrefetchCards(x.guest[i], x.guest_bytes[i]);
+      }
+      if ((x.flags & 0x100u) && x.indices) {
+        __builtin_prefetch(x.indices);
+        PrefetchCards(x.index_src, x.index_bytes);
+      }
+      ++g_mesh_next_reprove;
+    }
+  }
+}
+// pgr4-nx (2026-12-05, the user's 24 h render-thread task): see FastDrawLocked's prefetch of the index buffer header.
+REXCVAR_DEFINE_BOOL(renut_ib_header_prefetch, true, "Renut",
+                    "Renut's renderer: the fast path prefetches an indexed draw's index buffer header (guest memory) as it "
+                    "starts, before the stages ahead of the geometry. Prefetch only. In-run A/B target 248")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(IbHeaderPrefetchOn, ::banjo::renut_gpu::kDsIbHeaderPrefetch)  // pgr4-nx (2026-12-09, the inlining pass)
+bool IbHeaderPrefetchOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_ib_header_prefetch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsIbHeaderPrefetch, on && banjo::renut_gpu::g_ab_off_plain != 248);  // A/B 248
 }
 
 inline uint64_t MeshMix(uint64_t h, uint64_t v) {
@@ -7013,6 +10283,7 @@ inline u32 ActiveStreamsMask(const HostVertexLayout &layout, const ShaderRecord 
   return mask;
 }
 
+RENUT_SWITCH_HOT(MeshPrefetchHitLinesOn, ::banjo::renut_gpu::kDsMeshPrefetchHitLines)  // pgr4-nx (A/B 575)
 // The key's words from the device (and the index buffer's header), the hash and the entry. False: no object for this
 // draw (more streams than an object holds).
 bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides,
@@ -7042,10 +10313,16 @@ bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const Shader
   // The entry's lines, while the index buffer's header comes in.
   if (!g_mesh_objects) [[unlikely]]
     g_mesh_objects = new MeshObject[kMeshEntries]();
-  p.entry = &g_mesh_objects[(h * 0x9E3779B97F4A7C15ull) >> 51];
-  static_assert(kMeshEntries == 1u << 13);
+  const u32 mesh_shift = MeshObjects16kOn() ? 50u : 51u;  // pgr4-nx (A/B 582): 16,384 entries, else the first 8,192
+  p.entry = &g_mesh_objects[(h * 0x9E3779B97F4A7C15ull) >> mesh_shift];
+  static_assert(kMeshEntries == 1u << 14);
+  // pgr4-nx (2026-12-09, A/B 575): the four lines a hit reads; line 3 (the guest ranges) only in the off half.
   for (u32 line = 0; line < sizeof(MeshObject); line += 64)
-    __builtin_prefetch(reinterpret_cast<const char *>(p.entry) + line);
+    if (line != 192 || !MeshPrefetchHitLinesOn())
+      __builtin_prefetch(reinterpret_cast<const char *>(p.entry) + line);
+  // pgr4-nx (A/B 251): the set's other entry's key line too (its index differs in the lowest bit only).
+  if (MeshTwoWayOn())
+    __builtin_prefetch(&g_mesh_objects[((h * 0x9E3779B97F4A7C15ull) >> mesh_shift) ^ 1u]);
   if (call.indexed) {
     if (!have_ib)
       return false;
@@ -7070,7 +10347,7 @@ bool ProveCopyRange(const u8 *guest, size_t bytes, C &c) {
   if (c.proven_flush != g_flush_serial && CardsProve(guest, bytes, c.proven_flush, c.hash)) {
     c.proven_flush = g_flush_serial;
   } else if (c.proven_flush != g_flush_serial) {
-    const bool same = ExactHash(guest, bytes) == c.hash;
+    const bool same = SameAsProven(guest, bytes, c.proven_flush, c.hash);  // pgr3-nx
     banjo::renut_gpu::CountExactCheck(uint64_t(bytes), !same, c.exact_frame == g_stream_cache_frame);
     c.exact_frame = g_stream_cache_frame;
     if (!same) {
@@ -7097,10 +10374,102 @@ bool MeshExportFree(const DrawCall &call, const MeshProbe &p) {
   return !call.indexed || !PendingExportSlotsMemo(kExportAnswerIndex, p.ib[1], p.ib[2]);
 }
 
+// pgr4-nx (2026-12-08, the 20 ms goal; renut_range_proof_memo, A/B 537): the mesh objects' reproofs by their own interval
+// (A/B 534) through the ranges already proven clean in this kick interval. A mesh's submeshes are objects of their own
+// (each its base, count and first index) over the same vertex and index buffers, drawn one after another: each object's
+// first draw of an interval proved the same buffers' pages again (~1,250 reproofs a frame in e67's census, 0.9 us each).
+// A range found clean this interval since an interval at or before the object's own is clean since the object's too
+// (the cards say no page was written since the older one), and a copy proven in an interval is current for the rest of
+// it (ProveCopyRange's rule: its proven_flush is not checked again until the next kick). Exact by that rule. Thirty-two
+// entries, direct-mapped by the range, valid only for the interval they were proven in.
+REXCVAR_DEFINE_BOOL(renut_range_proof_memo, true, "Renut",
+                    "Renut's renderer: a mesh object's reproof for a new kick interval takes a part's range as clean when "
+                    "the same range was proven clean in this interval against an older interval (submeshes share their "
+                    "buffers). Exact (a copy proven in an interval holds for the rest of it). In-run A/B 537")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(RangeProofMemoOn, ::banjo::renut_gpu::kDsRangeProofMemo)  // pgr4-nx (2026-12-09, the inlining pass)
+bool RangeProofMemoOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_range_proof_memo);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRangeProofMemo, on && banjo::renut_gpu::g_ab_off_plain != 537 && !NightBatchOff());
+}
+struct RangeProof {
+  uint64_t at = UINT64_MAX;  // the interval it was proven clean in
+  uint64_t since = 0;        // the interval it was proven clean since
+  const u8 *guest = nullptr;
+  u32 bytes = 0;
+};
+// 2026-12-09: direct-mapped by the range (one entry read; the first form scanned sixteen at every proof, its own
+// samples ~1.1 % of the render thread in e71's A/B run, about what it saved).
+RangeProof g_range_proofs[32];
+uint64_t g_range_proof_hits = 0, g_range_proof_checks = 0;  // the 10 s line's
+bool PartClean(const u8 *guest, u32 bytes, uint64_t proven) {
+  if (!RangeProofMemoOn())
+    return PagesClean(guest, bytes, proven);
+  const uint64_t now = g_flush_serial;
+  RangeProof &r = g_range_proofs[(u32(uintptr_t(guest) >> 6) ^ bytes) * 0x9E3779B1u >> 27];
+  if (r.at == now && r.guest == guest && r.bytes == bytes && r.since <= proven) {
+    ++g_range_proof_hits;
+    return true;
+  }
+  ++g_range_proof_checks;
+  if (!PagesClean(guest, bytes, proven))
+    return false;
+  r = {now, proven, guest, bytes};
+  return true;
+}
+
+// pgr4-nx (2026-12-08, the 20 ms goal; renut_mesh_bind_words, A/B 538): a mesh object's hit binds the spans its line 4
+// keeps (MeshObject::bind_*) instead of reading its parts' records. g_mesh_binds by stream, valid while
+// g_mesh_binds_valid (set by the hit; the fast path clears it before its geometry and passes the spans to
+// BindWholeStreams). Under banjo_renut_whole_buffers_verify each hit's kept spans are compared with the records'.
+REXCVAR_DEFINE_BOOL(renut_mesh_bind_words, true, "Renut",
+                    "Renut's renderer: a mesh object keeps its parts' copies' spans (buffer, offset, bytes), and a hit "
+                    "binds those without reading the copies' records (a cache miss each). Exact (a span changes only "
+                    "with its copy, whose drop retires every object). In-run A/B 538")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(MeshBindWordsOn, ::banjo::renut_gpu::kDsMeshBindWords)  // pgr4-nx (2026-12-09, the inlining pass)
+bool MeshBindWordsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_bind_words);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshBindWords, on && banjo::renut_gpu::g_ab_off_plain != 538 && !NightBatchOff());
+}
+struct MeshBind {
+  plume::RenderBuffer *buffer = nullptr;
+  u32 offset = 0;
+  u32 bytes = 0;
+};
+MeshBind g_mesh_binds[kMaxVertexStreams];
+bool g_mesh_binds_valid = false;
+uint64_t g_mesh_bind_hits = 0, g_mesh_bind_verified = 0, g_mesh_bind_differ = 0;  // the 10 s line's
+// The span a record holds as line 4 keeps it (a null buffer: none, or an offset past 32 bits).
+inline void KeepSpan(const PoolSpan &copy, u32 bytes, plume::RenderBuffer *&buffer, u32 &offset, u32 &kept_bytes) {
+  const bool fits = copy.buffer && copy.offset <= UINT32_MAX;
+  buffer = fits ? copy.buffer : nullptr;
+  offset = fits ? u32(copy.offset) : 0u;
+  kept_bytes = fits ? bytes : 0u;
+}
+
 // The draw's geometry from its mesh object, when it has one of this generation whose copies hold.
 bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &layout, uint64_t layout_hash,
                    const ShaderRecord &vs, const u32 *shader_strides, u32 base, Geometry &g,
                    CachedStream *copies[kMaxVertexStreams]) {
+  // pgr4-nx (2026-12-05, A/B 251): the set's other entry when it holds the key; on a miss, p.entry becomes the entry
+  // MeshObjectKeep is to fill: an empty one, one of an older generation, or the one proven longest ago.
+  if (p.entry->hash != p.hash && MeshTwoWayOn()) {
+    MeshObject *const other =
+        &g_mesh_objects[size_t(p.entry - g_mesh_objects) ^ 1u];
+    if (other->hash == p.hash) {
+      p.entry = other;
+      ++g_mesh_other_way;
+    } else {
+      MeshObject *const first = p.entry;
+      const bool first_free = first->hash == 0 || first->gen != g_mesh_gen;
+      const bool other_free = other->hash == 0 || other->gen != g_mesh_gen;
+      if (MeshFillOther(first_free, other_free, first->proven_flush, other->proven_flush))  // port 572
+        p.entry = other;
+      ++g_mesh_misses;
+      return false;
+    }
+  }
   MeshObject &e = *p.entry;
   // (Words past the streams and the index words of a draw without indices are zero in both: one 64-byte compare.)
   static_assert(sizeof(e.words) + sizeof(e.ib) == 64 && sizeof(p.words) + sizeof(p.ib) == 64 &&
@@ -7119,37 +10488,123 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     return false;
   }
   if (e.proven_flush != g_flush_serial) {
-    // The interval's proof of every part (and their use for the idle passes), as WholeStreamCopy / WholeIndexCopy do.
-    for (u32 i = 0; i < p.count; ++i) {
-      if (SparseStreamsOn() && !e.copies[i])
-        continue;  // deadpool-nx: none is kept without one (MeshObjectKeep), checked all the same
-      CachedStream &c = *e.copies[i];
-      c.last_used = g_stream_cache_frame;
-      if (!ProveCopyRange(e.guest[i], e.guest_bytes[i], c))
-        return false;  // (dropped: g_mesh_gen is raised; the old path decides)
+    const uint64_t reprove_t0 = g_cards_census ? CardTicks() : 0;  // pgr4-nx (renut_steady_census)
+    // pgr4-nx (2026-12-08, the 24.4 ms goal; renut_mesh_reprove_by_object, A/B 534): the parts' ranges proven by the
+    // cards against the object's own interval, without reading the copies' records first (a miss each, ~0.9 % of the
+    // render thread in e62): an object of this generation names copies that all still exist (a drop raises g_mesh_gen),
+    // each proven in or after the object's interval, so clean cards since then prove them all. The records then take
+    // this interval and the frame (stores, no load waited for). Anything not clean goes the way below (each copy by its
+    // own interval, or hashed). Not under the cards' verify, which hashes every copy the cards prove (CardsProve).
+    bool by_object = false;
+    if (MeshReproveByObjectOn() && e.proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsOn() &&
+        !banjo::renut_gpu::StoreCardsVerifyOn()) {
+      by_object = true;
+      for (u32 i = 0; i < p.count && by_object; ++i)
+        if (!SparseStreamsOn() || e.copies[i])
+          by_object = PartClean(e.guest[i], e.guest_bytes[i], e.proven_flush);  // (A/B 537: or proven this interval)
+      if (by_object && call.indexed)
+        by_object = PartClean(e.index_src, e.index_bytes, e.proven_flush);
+      if (by_object) {
+        const uint64_t now = g_flush_serial, frame = g_stream_cache_frame;
+        for (u32 i = 0; i < p.count; ++i) {
+          if (CachedStream *c = e.copies[i]) {
+            c->last_used = frame;
+            c->proven_flush = now;
+          }
+        }
+        if (call.indexed) {
+          e.indices->last_used = frame;
+          e.indices->proven_flush = now;
+        }
+        ++g_mesh_reproved_by_object;
+      }
     }
-    if (call.indexed) {
-      CachedIndices &ci = *e.indices;
-      ci.last_used = g_stream_cache_frame;
-      if (!ProveCopyRange(e.index_src, e.index_bytes, ci))
-        return false;
+    // pgr4-nx (2026-12-05, renut_mesh_reprove_prefetch): every part's copy and its first card lines fetched before the
+    // proofs below, so their misses overlap (each part's copy, then its cards, waited in turn: ~1,200 such reproofs a
+    // frame in PGR4's race; PagesClean 4.6 % of the render thread, 68 % of it on those loads).
+    if (!by_object && MeshReprovePrefetchOn()) {
+      for (u32 i = 0; i < p.count; ++i) {
+        if (e.copies[i])
+          __builtin_prefetch(e.copies[i]);
+        PrefetchCards(e.guest[i], e.guest_bytes[i]);
+      }
+      if (call.indexed) {
+        __builtin_prefetch(e.indices);
+        PrefetchCards(e.index_src, e.index_bytes);
+      }
+    }
+    // The interval's proof of every part (and their use for the idle passes), as WholeStreamCopy / WholeIndexCopy do.
+    if (!by_object) {
+      for (u32 i = 0; i < p.count; ++i) {
+        if (SparseStreamsOn() && !e.copies[i])
+          continue;  // deadpool-nx: none is kept without one (MeshObjectKeep), checked all the same
+        CachedStream &c = *e.copies[i];
+        c.last_used = g_stream_cache_frame;
+        if (!ProveCopyRange(e.guest[i], e.guest_bytes[i], c))
+          return false;  // (dropped: g_mesh_gen is raised; the old path decides)
+      }
+      if (call.indexed) {
+        CachedIndices &ci = *e.indices;
+        ci.last_used = g_stream_cache_frame;
+        if (!ProveCopyRange(e.index_src, e.index_bytes, ci))
+          return false;
+      }
     }
     e.proven_flush = g_flush_serial;
     ++g_mesh_reproved;
+    if (g_cards_census) [[unlikely]] {
+      ++g_mesh_reprove_census_n;
+      g_mesh_reprove_census_ticks += CardTicks() - reprove_t0;
+    }
   }
+  // pgr4-nx (A/B 538): the spans line 4 keeps, when it keeps every part's.
+  bool binds = MeshBindWordsOn();
+  for (u32 i = 0; i < p.count && binds; ++i)
+    binds = !e.copies[i] || e.bind_buffer[i];
+  if (binds && call.indexed)
+    binds = e.index_buffer != nullptr;
   for (u32 i = 0; i < p.count; ++i) {
     copies[e.streams[i]] = e.copies[i];
-    if (!SparseStreamsOn() || e.copies[i])
+    if (binds)
+      g_mesh_binds[e.streams[i]] = {e.bind_buffer[i], e.bind_offset[i], e.bind_bytes[i]};
+    else if (!SparseStreamsOn() || e.copies[i])
       __builtin_prefetch(e.copies[i]);  // BindWholeStreams reads the copy's span
   }
+  g_mesh_binds_valid = binds;
+  if (binds) {
+    ++g_mesh_bind_hits;
+    const bool whole_verify = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsMohWholeVerify, REXCVAR_GET(banjo_renut_whole_buffers_verify));  // pgr4-nx (A/B 547)
+    if (whole_verify) [[unlikely]] {
+      ++g_mesh_bind_verified;
+      bool same = true;
+      for (u32 i = 0; i < p.count; ++i)
+        if (const CachedStream *c = e.copies[i])
+          same &= c->copy.buffer == e.bind_buffer[i] && c->copy.offset == e.bind_offset[i] && c->bytes == e.bind_bytes[i];
+      if (call.indexed)
+        same &= e.indices->copy.buffer == e.index_buffer && e.indices->copy.offset == e.index_offset &&
+                e.indices->bytes == e.index_view_bytes;
+      if (!same) {
+        ++g_mesh_bind_differ;
+        static uint32_t logged = 0;
+        if (logged++ < 16)
+          RGPU_WARN("[renut] renut_mesh_bind_words: a mesh object's kept spans are not its copies' (VS {:016X})",
+                    vs.hash);
+      }
+    }
+  }
   if (call.indexed) {
-    const CachedIndices &ci = *e.indices;
     g.indexed = true;
     g.index_count = call.count;
     g.first_index = call.start_index;
     g.base_vertex = call.base_vertex;
-    g.index_view = plume::RenderIndexBufferView(ci.copy.Ref(), ci.bytes,
-                                                e.is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT);
+    const plume::RenderFormat index_format = e.is32 ? plume::RenderFormat::R32_UINT : plume::RenderFormat::R16_UINT;
+    if (binds) {
+      g.index_view = plume::RenderIndexBufferView(plume::RenderBufferReference(e.index_buffer, e.index_offset),
+                                                  e.index_view_bytes, index_format);
+    } else {
+      const CachedIndices &ci = *e.indices;
+      g.index_view = plume::RenderIndexBufferView(ci.copy.Ref(), ci.bytes, index_format);
+    }
   } else {
     g.vertex_count = call.count;
     g.first_vertex = call.start_vertex;
@@ -7159,6 +10614,8 @@ bool MeshObjectHit(const DrawCall &call, MeshProbe &p, const HostVertexLayout &l
     g.zero_stride_mask = e.flags >> 16;  // deadpool-nx: MeshObjectKeep's
   g.whole = true;
   ++g_mesh_hits;
+  if (MeshNextOn())
+    MeshNextStep(e);  // pgr4-nx (A/B 507)
   return true;
 }
 
@@ -7168,6 +10625,8 @@ void MeshObjectKeep(const DrawCall &call, const MeshProbe &p, const HostVertexLa
                     const StreamKey *keys, CachedStream *const copies[kMaxVertexStreams], CachedIndices *indices,
                     const IndexKey &index_key) {
   MeshObject &e = *p.entry;
+  if (e.hash != p.hash)
+    e.next = e.next2 = 0;  // pgr4-nx (A/B 507): another mesh's links
   e.hash = p.hash;
   e.layout = &layout;
   e.vs = &vs;
@@ -7187,12 +10646,25 @@ void MeshObjectKeep(const DrawCall &call, const MeshProbe &p, const HostVertexLa
     e.copies[i] = copies[p.streams[i]];
     e.guest[i] = keys[i].guest;
     e.guest_bytes[i] = keys[i].count * keys[i].stride;
+    // pgr4-nx (A/B 538): the span a hit binds (none for a part without a copy).
+    if (const CachedStream *c = e.copies[i])
+      KeepSpan(c->copy, c->bytes, e.bind_buffer[i], e.bind_offset[i], e.bind_bytes[i]);
+    else
+      e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
   }
+  for (u32 i = p.count; i < kMeshStreams; ++i)
+    e.bind_buffer[i] = nullptr, e.bind_offset[i] = 0, e.bind_bytes[i] = 0;
   e.indices = call.indexed ? indices : nullptr;
   e.is32 = index_key.is32;
   e.index_src = index_key.src;
   e.index_bytes = index_key.count * (index_key.is32 ? 4u : 2u);
+  if (call.indexed && indices)
+    KeepSpan(indices->copy, indices->bytes, e.index_buffer, e.index_offset, e.index_view_bytes);
+  else
+    e.index_buffer = nullptr, e.index_offset = 0, e.index_view_bytes = 0;
   ++g_mesh_kept;
+  if (MeshNextOn())
+    MeshNextStep(e);  // pgr4-nx (A/B 507)
 }
 
 // ---------------------------------------------------------------------------
@@ -7211,8 +10683,9 @@ void MeshObjectKeep(const DrawCall &call, const MeshProbe &p, const HostVertexLa
 // fails, and the old path decides). Exact: the same copies for the same inputs, proven by the same rule.
 // ---------------------------------------------------------------------------
 inline bool GeometryObjectsOn(int ab) {
+  RENUT_DRAW_SWITCH_KNOWN(::banjo::renut_gpu::kDsGeometryObjectsOn);  // pgr4-nx (A/B 544)
   static const bool on = REXCVAR_GET(banjo_renut_geometry_objects);
-  return on && ab != 48 && banjo::renut_gpu::ExactStreamsOn();
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsGeometryObjectsOn, on && ab != 48 && banjo::renut_gpu::ExactStreamsOn());
 }
 
 bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides,
@@ -7405,9 +10878,9 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
                       CachedStream *copies[kMaxVertexStreams]) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kWholeGeometry);  // blur-nx (2026-11-17)
   g_whole_why_last = kWhyKind;
-  static const bool on = REXCVAR_GET(banjo_renut_whole_buffers);
+  const bool on = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsWgtWholeBuffers, REXCVAR_GET(banjo_renut_whole_buffers));  // pgr4-nx (A/B 547)
   // A/B target 22 (banjo_renut_ab_targets) turns it off for a half.
-  if (!on || banjo::renut_gpu::g_ab_off_plain == 22 || !IsDeko3D() || call.tessellation ||
+  if (!on || banjo::renut_gpu::g_ab_off_plain == 22 || !IsDeko3DSw() || call.tessellation ||
       call.up_vertices || call.up_indices || !call.count || call.primitive == kTriangleFan ||
       call.primitive == kQuadList || DrawSummaryOf(vs).skin_once) {
     CountKindWhy(call, vs);
@@ -7426,11 +10899,28 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   if (hb_census)
     ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWholeTries);
   const bool repeat_on = !exports_pending && !g_draw_resources && banjo::renut_gpu::ExactStreamsOn() &&
-                         ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kWholeRepeat);
+                         ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsHbWholeRepeat, [] {  // pgr4-nx (A/B 548)
+                           return ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kWholeRepeat);
+                         });
   if (repeat_on && WholeRepeatHit(device, call, vs, shader_strides, layout, layout_hash, base, g, copies)) {
     if (hb_census)
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kWholeRepeats);
     return true;
+  }
+  const u32 active_mask = ActiveStreamsMask(layout, vs);  // deadpool-nx: layout.used_mask with the key off
+  // pgr4-nx (2026-12-07, A/B 482): a stream of a buffer whose streams wait for their whole copies: the ranges, now,
+  // before the index buffer's header is read (a guest line) or anything else is looked up.
+  if (DynamicEndsLive() && DynamicBuffersOn()) {
+    for (u32 left = active_mask; left; left &= left - 1) {
+      const u32 stream = u32(std::countr_zero(left));
+      if (!layout.streams[stream].used)
+        continue;
+      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
+      if (DynamicEndGated(FetchEnd(device.VertexFetchWord(fetch_index, 0), device.VertexFetchWord(fetch_index, 1)))) {
+        ++g_dynamic_gated;
+        return WholeMiss<void>(kWhyStreamWritten) != nullptr;
+      }
+    }
   }
   // banjo-nx (2026-10-26, the record-time draw path's round 4, ARM): in three passes, so that the cache misses of the
   // streams and the index buffer overlap instead of following one another (the console profile: the memo slots, the
@@ -7455,15 +10945,17 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   } else if (call.indexed) {
     ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
     if (ib) {
-      __builtin_prefetch(ib);
-      __builtin_prefetch(reinterpret_cast<const char *>(ib) + sizeof(d3d::IndexBuffer) - 1);
+      if (banjo::renut_gpu::g_ab_off_plain == 578) {  // pgr4-nx (2026-12-09, A/B 578): left out in its off half only (+0.16 %)
+      } else {
+        __builtin_prefetch(ib);
+        __builtin_prefetch(reinterpret_cast<const char *>(ib) + sizeof(d3d::IndexBuffer) - 1);
+      }
       ib_words[0] = u32(ib->resource.Common);
       ib_words[1] = u32(ib->Address);
       ib_words[2] = u32(ib->Size);
     }
   }
   const bool have_ib = recorded_ib || ib;
-  const u32 active_mask = ActiveStreamsMask(layout, vs);  // deadpool-nx: layout.used_mask with the key off
   // banjo-nx (2026-10-27, geometry objects): the buffers' objects' copies, when they all answer (GeometryObjectsHit).
   const int geo_ab = banjo::renut_gpu::g_ab_off_plain;
   const bool geo = res && GeometryObjectsOn(geo_ab);
@@ -7482,6 +10974,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     return true;
   StreamKey keys[kMaxVertexStreams];
   u32 key_streams[kMaxVertexStreams];
+  u32 key_ends[kMaxVertexStreams];  // pgr4-nx (A/B 482): each key's fetch constant's end
   u32 key_count = 0, memo_streams = 0;  // memo_streams: the keys (by their index) not their slot's last copy
   u32 zero_stride_mask = 0;  // deadpool-nx (deadpool_whole_sparse_streams): set with the key on only
   for (u32 left = active_mask; left; left &= left - 1) {  // deadpool-nx: layout.used_mask with the key off
@@ -7494,9 +10987,11 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     // strides): GetStreamSource reads the buffer object's header in guest memory (a cache miss a stream a draw) only to
     // read the same memory through its CPU address.
     StreamSource src;
+    u32 fetch_end = 0;  // pgr4-nx (A/B 482)
     {
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
       const u32 w0 = device.VertexFetchWord(fetch_index, 0), w1 = device.VertexFetchWord(fetch_index, 1);
+      fetch_end = FetchEnd(w0, w1);
       const u32 sva = device.U32(d3d::kDeviceOffsetStreamSources + stream * 4);
       const u32 sbyte = device.U8(d3d::kDeviceOffsetStreamStrides + stream);
       LastStreamSource &ls = g_last_stream_sources[stream % kMaxVertexStreams];
@@ -7555,6 +11050,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
       memo_streams |= 1u << key_count;
     }
     key_streams[key_count] = stream;
+    key_ends[key_count] = fetch_end;
     keys[key_count++] = key;
   }
   IndexKey index_key{};
@@ -7581,9 +11077,13 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
     g_index_memo.PrefetchEntry(index_key);
   for (u32 i = 0; i < key_count; ++i) {
     const u32 stream = key_streams[i];
+    g_whole_wait_skip = false;
     CachedStream *c = WholeStreamCopy(keys[i], layout.streams[stream]);
-    if (!c)
+    if (!c) {
+      if (g_whole_wait_skip && DynamicBuffersOn())  // pgr4-nx (A/B 482): its buffer's other draws take the ranges
+        NoteDynamicEnd(key_ends[i]);
       return false;
+    }
     copies[stream] = c;
   }
   CachedIndices *ci = nullptr;
@@ -7776,15 +11276,92 @@ static void FillMissingInputDefaults(void *cpu) {
   std::memcpy(cpu, values, sizeof(values));
 }
 
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_chunk_vertex_streams, A/B 527): A/B 38's rule for the vertex streams. A
+// base-vertex draw's whole copies were each bound at their own start: another binding at nearly every draw (each mesh its
+// own copy; the e28 op census: SetVertexBuffers ~1 a draw). Now each stream is bound at its copy's pool chunk, at the
+// copy's phase of its stride (its offset mod the stride: the chunk's copies are 256-byte aligned, so a few phases a
+// stride), and the copy's place in vertices is added to the draw's base vertex: the draws of every copy in a chunk with
+// the same stride and phase keep one binding. Only for a draw whose used streams all have copies, none at stride 0, and
+// whose copies' places in vertices are the same (one base vertex for all). The same vertices read: the chunk + phase +
+// (place + base + i) x stride is the copy + (base + i) x stride. Exact.
+// Off by default: console e58 (74 cycles) +0.5 % a draw, -0.3 fps (within the noise); it took only ~28k draws a 10 s
+// (~4 %): most base-vertex draws have streams whose copies' places differ.
+REXCVAR_DEFINE_BOOL(renut_chunk_vertex_streams, false, "Renut",
+                    "Renut's renderer: a base-vertex draw's whole vertex copies bound at their pool chunk (at the copy's "
+                    "phase of its stride) with the copy's place added to the base vertex, so draws of copies in one "
+                    "chunk keep one binding. Exact. In-run A/B 527")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(ChunkStreamsOn, ::banjo::renut_gpu::kDsChunkStreams)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ChunkStreamsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_chunk_vertex_streams);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsChunkStreams, on && banjo::renut_gpu::g_ab_off_plain != 527);
+}
+uint64_t g_chunk_stream_draws = 0;  // the 10 s line's
+// (A/B 527) why a base-vertex draw was not bound by its chunk: [0] a stream without a copy or at stride 0, [1] the
+// streams' places in vertices differ, [2] the place past 2^30; and [3] the draws looked at, [4] their used streams.
+uint64_t g_chunk_stream_why[5];
 bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies[kMaxVertexStreams], u32 base,
-                      u32 zero_stride_mask) {
+                      u32 zero_stride_mask, int32_t *vertex_offset = nullptr, const MeshBind *binds = nullptr) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
+  // pgr4-nx (A/B 538): a stream's copy's span, from the mesh object's kept words when the caller has them (the record
+  // not read), else from the record.
+  const auto span_ref = [&](u32 stream) {
+    return binds ? plume::RenderBufferReference(binds[stream].buffer, binds[stream].offset) : copies[stream]->copy.Ref();
+  };
+  const auto span_bytes = [&](u32 stream) { return binds ? binds[stream].bytes : copies[stream]->bytes; };
+  // pgr4-nx (A/B 527): the copies' common place in vertices, or -1 (each copy bound at its own start, as before).
+  int64_t place = -1;
+  if (vertex_offset) {
+    *vertex_offset = 0;
+    if (base == 0 && ChunkStreamsOn()) {
+      bool ok = true;
+      u32 why = 3;
+      ++g_chunk_stream_why[3];
+      for (u32 left = layout.used_mask; left && ok; left &= left - 1) {
+        const u32 stream = u32(std::countr_zero(left));
+        const HostVertexStream &hs = layout.streams[stream];
+        if (!hs.used)
+          continue;
+        ++g_chunk_stream_why[4];
+        const CachedStream *c = copies[stream];
+        if (!c || !c->copy || ((zero_stride_mask >> stream) & 1) || hs.host_stride == 0) {
+          ok = false;
+          why = 0;
+          break;
+        }
+        const int64_t q = int64_t(c->copy.offset / hs.host_stride);
+        if (place < 0) {
+          place = q;
+        } else if (q != place) {
+          ok = false;
+          why = 1;
+        }
+      }
+      if (ok && place >= (int64_t(1) << 30)) {
+        ok = false;
+        why = 2;
+      }
+      if (!ok) {
+        place = -1;
+        ++g_chunk_stream_why[why];
+      }
+    }
+  }
   for (u32 left = layout.used_mask; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
     if (!hs.used)
       continue;
+    if (place >= 0) {
+      const CachedStream &c = *copies[stream];
+      const uint64_t phase = c.copy.offset - uint64_t(place) * hs.host_stride;
+      const plume::RenderVertexBufferView view(plume::RenderBufferReference(c.copy.buffer, phase),
+                                               u32(g_copy_pool.ChunkBytes(c.copy.chunk) - phase));
+      const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
+      BindHashed(cmd, view, slot);
+      continue;
+    }
     if (SparseStreamsOn()) {
       // deadpool-nx (deadpool_whole_sparse_streams): a stream WholeGeometryTry left without a copy is zeros at stride 0
       // (as BindStreams' unfilled buffer), a stride-0 one its single vertex at stride 0 (BindStreams' 'constant').
@@ -7801,29 +11378,36 @@ bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies
         continue;
       }
       if ((zero_stride_mask >> stream) & 1) {
-        const plume::RenderVertexBufferView view(copies[stream]->copy.Ref(), copies[stream]->bytes);
+        const plume::RenderVertexBufferView view(span_ref(stream), span_bytes(stream));
         const plume::RenderInputSlot slot(stream, 0, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
         BindHashed(cmd, view, slot);
         continue;
       }
     }
     // From the draw's base vertex (Geometry::whole_base; WholeGeometryLocked checked it is inside the copy).
-    plume::RenderBufferReference ref = copies[stream]->copy.Ref();
+    plume::RenderBufferReference ref = span_ref(stream);
     const u32 skip = base * hs.host_stride;
     ref.offset += skip;
-    const plume::RenderVertexBufferView view(ref, copies[stream]->bytes - skip);
+    const plume::RenderVertexBufferView view(ref, span_bytes(stream) - skip);
     const plume::RenderInputSlot slot(stream, hs.host_stride, plume::RenderInputSlotClassification::PER_VERTEX_DATA);
     BindHashed(cmd, view, slot);
   }
-  if (!g_bound.zero_stream) {
-    g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
-    if (!g_bound.zero_stream)
-      return false;
-    FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {  // pgr4-nx (A/B 590): once a list
+    if (!g_bound.zero_stream) {
+      g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
+      if (!g_bound.zero_stream)
+        return false;
+      FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+    }
+    const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
+    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    SetVertexBuffer(cmd, zero_view, zero_slot);
+    g_bound.zero_bound = true;
   }
-  const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-  const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
-  SetVertexBuffer(cmd, zero_view, zero_slot);
+  if (place >= 0) {
+    *vertex_offset = int32_t(place);
+    ++g_chunk_stream_draws;
+  }
   return true;
 }
 
@@ -7837,7 +11421,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   g_bound_stream_count = 0;
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_stream_mask): the used streams by their mask, in the same order (16 checks a draw
   // before, 1.3 % of the render thread in the second console run).
-  static const bool stream_mask = REXCVAR_GET(banjo_renut_stream_mask);
+  const bool stream_mask = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsBsStreamMask, REXCVAR_GET(banjo_renut_stream_mask));  // pgr4-nx (A/B 547)
   for (u32 left = stream_mask ? layout.used_mask : (1u << kMaxVertexStreams) - 1u; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
@@ -7878,7 +11462,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     const bool dumped = stream_dump && StreamDumpLog(vs, stream, src, hs, guest, first, count, call);
     // bangaio-nx (2026-10-29, banjo_renut_stream_second_sighting): none on a range's first sighting; it converts below as
     // a fresh entry's draw does, uncached.
-    CachedStream *const cached = queued && src.stride && !src.held ? RangeEntry(key) : nullptr;  // sasrt-nx: a kept export's is not cached
+    CachedStream *const cached = queued && src.stride && !src.held ? RangeEntry(key, src.data) : nullptr;  // sasrt-nx: a kept export's is not cached
     if (cached) {
       cached->last_used = g_stream_cache_frame;
       if (cached->copy && banjo::renut_gpu::ExactStreamsOn()) {
@@ -7888,7 +11472,7 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
             CardsProve(key.guest, size_t(key.count) * key.stride, cached->proven_flush, cached->hash)) {
           cached->proven_flush = g_flush_serial;  // banjo-nx: banjo_renut_store_cards
         } else if (cached->proven_flush != g_flush_serial) {
-          const bool same = ExactHash(key.guest, size_t(key.count) * key.stride) == cached->hash;
+          const bool same = SameAsProven(key.guest, size_t(key.count) * key.stride, cached->proven_flush, cached->hash);  // pgr3-nx
           g_card_diag[7] += same && cached->proven_flush != UINT64_MAX && banjo::renut_gpu::StoreCardsVerifyOn();
           banjo::renut_gpu::CountExactCheck(uint64_t(key.count) * key.stride, !same,
                                             cached->exact_frame == g_stream_cache_frame);
@@ -7931,6 +11515,8 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
       }
     }
     const bool reused = queued_alloc != nullptr;
+    if (!cached && fills && queued && !reused && RangeCensusOn()) [[unlikely]]
+      RangeCensusConverted(key, vs.hash, hs);  // pgr4-nx (2026-12-07)
     UploadAllocation alloc = reused ? *queued_alloc : Video::UploadsLocked().Allocate(bytes, 16);
     if (!alloc)
       return false;
@@ -7968,29 +11554,48 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
     BindHashed(cmd, view, slot);
   }
 
-  if (!g_bound.zero_stream) {
-    g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
-    if (!g_bound.zero_stream)
-      return false;
-    FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+  if (!(g_bound.zero_bound && ZeroStreamOnceOn())) {  // pgr4-nx (A/B 590): once a list
+    if (!g_bound.zero_stream) {
+      g_bound.zero_stream = Video::UploadsLocked().Allocate(kZeroStreamSize, 16);
+      if (!g_bound.zero_stream)
+        return false;
+      FillMissingInputDefaults(g_bound.zero_stream.cpu);  // keflings-nx (2026-10-30)
+    }
+    const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
+    const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
+    SetVertexBuffer(cmd, zero_view, zero_slot);
+    g_bound.zero_bound = true;
   }
-  const plume::RenderVertexBufferView zero_view(g_bound.zero_stream.ref, kZeroStreamSize);
-  const plume::RenderInputSlot zero_slot(kZeroStreamSlot, 0);
-  SetVertexBuffer(cmd, zero_view, zero_slot);
   return true;
 }
 
 // banjo-nx (2026-10-23, render-thread round): the stream cache keys BindStreams will look up for this draw (its strided
 // streams read from guest memory), as it makes them, for prefetching. Returns how many.
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_range_source_memo, A/B 528): a range draw's stream sources from the last
+// source of their stream slot when made of the same fetch words, buffer object, stride byte, shader and strides (the A/B
+// 37 / 471 rule, StreamSourceMemo), not from the buffer object's guest header read again for every stream of every
+// range draw (GetStreamSource ~0.8 % of the render thread in run e54). Exact as StreamSourceMemo is.
+REXCVAR_DEFINE_BOOL(renut_range_source_memo, true, "Renut",
+                    "Renut's renderer: a range draw's vertex stream sources from the stream slot's last source when "
+                    "its fetch words, buffer object, stride, shader and strides are the same (as the whole draws' and "
+                    "the bound fetches'). Exact. In-run A/B 528")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(RangeSourceMemoOn, ::banjo::renut_gpu::kDsRangeSourceMemoOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool RangeSourceMemoOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_range_source_memo);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRangeSourceMemoOn, on && banjo::renut_gpu::g_ab_off_plain != 528);
+}
 u32 DrawStreamKeys(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides,
                    const HostVertexLayout &layout, uint64_t layout_hash, const Geometry &g,
                    StreamKey keys[kMaxVertexStreams], StreamSource sources[kMaxVertexStreams]) {
   u32 n = 0;
+  const bool memo = RangeSourceMemoOn();
   for (u32 left = layout.used_mask; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     if (!layout.streams[stream].used)
       continue;
-    const StreamSource src = sources[stream] = GetStreamSource(device, call, vs, shader_strides, stream);
+    const StreamSource src = sources[stream] = memo ? StreamSourceMemo(device, call, vs, shader_strides, stream)
+                                                    : GetStreamSource(device, call, vs, shader_strides, stream);
     if (!src.stride)
       continue;
     const u32 first = g.first_vertex;
@@ -8006,6 +11611,45 @@ u32 DrawStreamKeys(const GuestDevice &device, const DrawCall &call, const Shader
   return n;
 }
 
+// pgr3-nx (2026-12-02, the user: "pixel identical gpu and shader optimisations"): a bound fetch's byte order in its
+// type word as well (bits 22-23, bit 24 set), the order of its stream source. shader_common.h's vfetchBound takes it
+// from there when the bit is set, else from the fetch slot (slot & 3) as before; a pipeline that has the type words as
+// constants (FetchSpecWords: 920-923, 980-984) then swaps each fetched word the one known way: Project Gotham Racing
+// 3's bound-fetch vertex shaders (vs_CAFD4C8595F5CD6B and vs_D0E0CD0495F77299 under Tokyo's ps_385C40D2E7A78580, 642
+// draws a frame; vs_4100C208869D1B3D) computed all four swaps and a pick for every word, about 400 of their 700-840
+// instructions. CheckBoundFetchEndians compares it with the slot the copy wrote and clears the bit where they differ
+// (an export window, a control-point fetch): the same value either way.
+REXCVAR_DEFINE_BOOL(pgr3_bound_fetch_endian, true, "Renut",
+                    "pgr3-nx: a bound vertex fetch's byte order in its type word too, so the pipelines that have the "
+                    "type as a constant swap each word one known way (the same values). false: from the fetch slot at "
+                    "run time, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(BoundFetchEndianOn, ::banjo::renut_gpu::kDsBoundFetchEndianOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool BoundFetchEndianOn_slow_() {
+  static const bool on = REXCVAR_GET(pgr3_bound_fetch_endian);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsBoundFetchEndianOn, on);
+}
+void CheckBoundFetchEndians(SharedConstants &sc, u32 bound_entries) {
+  if (!BoundFetchEndianOn())
+    return;
+  for (u32 bits = bound_entries; bits; bits &= bits - 1) {
+    u32 &word = sc.bound_fetch[std::countr_zero(bits)][3];
+    if (!(word & (1u << 24)))
+      continue;
+    const u32 index = sc.bound_fetch[std::countr_zero(bits)][0];
+    const u32 slot_endian = index < 96 ? (sc.vertex_fetch_slots[index] & 3u) : 0u;
+    if (((word >> 22) & 3u) == slot_endian)
+      continue;
+    word &= ~(7u << 22);
+    MarkShared(sc, &word, sizeof(word));
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+      RGPU_INFO("[renut] pgr3_bound_fetch_endian: fetch {} reads its slot in order {}, its source said another: the "
+                "order left to the slot for this draw",
+                index, slot_endian);
+  }
+}
+
 // The vertex inputs the shader reads from its declaration by an index other
 // than the vertex index (vfetchBound): each described from the declaration's
 // element for it. Returns the fetch constants (bit i = index 64 + i) whose
@@ -8017,6 +11661,51 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
   // shader has any input fetched by another index: most have none, and their draws skip the scan of cold input records.
   if (!vs.entry || !DrawSummaryOf(vs).bound_fetches)
     return 0;
+  // pgr4-nx (2026-12-05, A/B 252): the inputs' elements as matched for the last shader entry and declaration (each
+  // bound input against every element at every draw before: 13 % of the function's samples on the elements' walk).
+  // The record's own words decide the match, and a dropped record clears it (InvalidateFastDraw*).
+  if (StreamSourceMemoOn()) {
+    BoundFetchPlan &plan = g_bound_fetch_plan;
+    if (!(plan.valid && plan.entry == vs.entry && plan.declaration == &declaration &&
+          plan.layout_hash == declaration.layout_hash && plan.elements == declaration.elements.size())) {
+      const ShaderVertexInput *inputs = g_activeShaderVertexInputs + vs.entry->vertexInputOffset;
+      const u32 count = std::min<u32>(vs.entry->vertexInputCount, kMaxBoundFetches);
+      plan.n = 0;
+      for (u32 i = 0; i < count; ++i) {
+        if (!(inputs[i].flags & kVertexInputBoundFetch))
+          continue;
+        for (const GuestVertexElement &e : declaration.elements) {
+          if (e.Usage != inputs[i].usage || e.UsageIndex != inputs[i].usageIndex)
+            continue;
+          if (u32(e.Stream) < kMaxVertexStreams)
+            plan.m[plan.n++] = {u8(i), u8(e.Stream), u32(e.Offset) / 4, BoundDeclType(u32(e.Type)) & 0x3FFFFFu};
+          break;
+        }
+      }
+      plan.entry = vs.entry;
+      plan.declaration = &declaration;
+      plan.layout_hash = declaration.layout_hash;
+      plan.elements = declaration.elements.size();
+      plan.valid = true;
+    }
+    u32 mask = 0;
+    for (u32 k = 0; k < plan.n; ++k) {
+      const BoundFetchPlan::Match &m = plan.m[k];
+      const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(m.stream);
+      const StreamSource src = StreamSourceMemo(device, call, vs, shader_strides, m.stream);
+      u32 *const f = sc.bound_fetch[m.input];
+      f[0] = fetch_index;
+      f[1] = m.offset_words;
+      f[2] = src.stride / 4;
+      f[3] = m.type;
+      if (BoundFetchEndianOn() && fetch_index >= 64u && fetch_index - 64u < 32u)
+        f[3] |= (1u << 24) | ((src.endian & 3u) << 22) | (1u << 30) | ((fetch_index - 64u) << 25);
+      mask |= 1u << (fetch_index - 64);
+      if (entries)
+        *entries |= 1u << m.input;
+    }
+    return mask;
+  }
   const ShaderVertexInput *inputs = g_activeShaderVertexInputs + vs.entry->vertexInputOffset;
   const u32 count = std::min<u32>(vs.entry->vertexInputCount, kMaxBoundFetches);
   u32 mask = 0;
@@ -8030,11 +11719,15 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
       if (stream >= kMaxVertexStreams)
         break;
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
-      const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+      const StreamSource src = StreamSourceMemo(device, call, vs, shader_strides, stream);  // pgr4-nx (A/B 252)
       sc.bound_fetch[i][0] = fetch_index;
       sc.bound_fetch[i][1] = u32(e.Offset) / 4;
       sc.bound_fetch[i][2] = src.stride / 4;
       sc.bound_fetch[i][3] = BoundDeclType(u32(e.Type)) & 0x3FFFFFu;
+      // pgr3-nx (2026-12-02): its byte order and fetch index too (shader_common.h). Port 502, hardened: only an index
+      // the five bits hold (64-95); any other leaves the bits clear and the shader reads the slot, as before.
+      if (BoundFetchEndianOn() && fetch_index >= 64u && fetch_index - 64u < 32u)
+        sc.bound_fetch[i][3] |= (1u << 24) | ((src.endian & 3u) << 22) | (1u << 30) | ((fetch_index - 64u) << 25);
       mask |= 1u << (fetch_index - 64);
       if (entries)
         *entries |= 1u << i;  // banjo-nx (2026-10-26)
@@ -8059,6 +11752,19 @@ bool EnsureBuffer(std::unique_ptr<plume::RenderBuffer> &buffer, uint64_t &capaci
 // shader; UploadVertexFetchData then logs its fetch copies.
 bool g_dump_fetch = false;
 
+// Port 406 (2026-11-30; Fable 2 NX, github.com/Ad0ky/Fable-2-Recomp Fable2NX c9217e51, its fix of 2026-11-25 for the
+// "laser beams" from Bowerstone's candles and braziers): the 256 bytes of guest memory before a fetch constant's
+// buffer are copied with it and the fetch slot is moved past them, so a vertex fetch at a small negative index reads
+// what the console reads there. Fable 2's particle trails read four points a segment, the one before included
+// (vfetchBound at index q - 1): for the first segment that is before the buffer, and the address wrapped below the
+// copy to some other buffer's data, the trail's first point stretched out to it in a thin bright line. Not for a Draw*UP
+// stream, an export's window or the control points' index fetch. false: the buffer alone, as before.
+REXCVAR_DEFINE_BOOL(renut_fetch_lead_bytes, true, "Renut",
+                    "A vertex fetch buffer is copied with the 256 bytes of guest memory before it and its slot moved "
+                    "past them, so a fetch at a small negative index reads what the console reads (Fable 2 NX's "
+                    "particle trails). false: the buffer alone, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall &call, u32 mask,
                                        SharedConstants &sc) {
   struct Copy {
@@ -8069,15 +11775,29 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     bool exported;        // from the export window below
     u32 export_slot;
     uint64_t export_offset;
+    u32 lead;             // port 406: bytes before the buffer copied with it (the slot is moved past them)
   };
   Copy copies[32];
   u32 copy_count = 0;
   u32 total = 16;
   bool any_exported = false;
+  const bool fetch_lead = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsUvfFetchLead, REXCVAR_GET(renut_fetch_lead_bytes));  // pgr4-nx (A/B 547)  // port 406
+  // pgr4-nx (2026-12-08): the census's parts (g_fetch_census_part_ticks), only while it is on.
+  const bool census = g_cards_census;
+  uint64_t census_t = census ? CardTicks() : 0;
+  const auto census_part = [&](u32 k) {
+    if (census) [[unlikely]] {
+      const uint64_t now = CardTicks();
+      g_fetch_census_part_ticks[k] += now - census_t;
+      census_t = now;
+    }
+  };
+  if (census) [[unlikely]]
+    ++g_fetch_census_copies[7];
   const u32 up_fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(0);
   for (u32 bits = mask; bits; bits &= bits - 1) {  // banjo-nx (2026-10-23): the set bits, in the same order
     const u32 index = 64 + u32(std::countr_zero(bits));
-    Copy c{index, nullptr, 0, 0, false, 0, 0};
+    Copy c{index, nullptr, 0, 0, false, 0, 0, 0};
     const bool cp_fetch = call.tessellation && index == g_cp_fetch_index;  // vivapinata-nx: the control points' index buffer
     if (cp_fetch) {
       c.src = g_cp_fetch.src;
@@ -8099,13 +11819,25 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     c.size = std::min(c.size, kMaxFetchCopyBytes);
     // banjo-nx (2026-10-28, cache-miss audit 2): the fetch cache's entry for it (FetchPoolCopy's first load was a miss
     // at most fetch draws) and the cards its proof reads, while the other copies are gathered.
-    if (c.size && !(index == up_fetch_index && call.up_vertices)) {
+    if (c.size && !(index == up_fetch_index && call.up_vertices) &&
+        !(c.size > kFetchCacheMaxBytes && FetchCacheSmallOnlyOn())) {  // (A/B 522: not asked)
       const char *pe = reinterpret_cast<const char *>(&FetchPoolFor(c.src, c.size));
       __builtin_prefetch(pe);
       __builtin_prefetch(pe + 64);  // (its cards no longer: trimmed after the d4 profile)
     }
     if (c.size && !cp_fetch && FetchFromExportWindow(device, call, index, c.export_slot, c.export_offset))
       any_exported = c.exported = true;
+    // Port 406 (renut_fetch_lead_bytes): the guest memory just before the buffer too (guest physical memory is one
+    // mapping, so the 256 bytes below an address of 256 or more are there to read).
+    if (fetch_lead && c.size && !c.exported && !cp_fetch && !(index == up_fetch_index && call.up_vertices)) {
+      constexpr u32 kFetchLeadBytes = 256;
+      const u32 guest = device.VertexFetchWord(index, 0) & ~3u;
+      if (guest >= kFetchLeadBytes && c.size + kFetchLeadBytes <= kMaxFetchCopyBytes) {
+        c.src -= kFetchLeadBytes;
+        c.size += kFetchLeadBytes;
+        c.lead = kFetchLeadBytes;
+      }
+    }
     copies[copy_count++] = c;
     total += (c.size + 15u) & ~15u;
   }
@@ -8116,6 +11848,9 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   g_fetch_record.unusable = any_exported || call.up_vertices;
   for (u32 i = 0; i < copy_count; ++i)
     g_fetch_record.copies[i] = {copies[i].index, copies[i].src, copies[i].size, copies[i].endian};
+  if (census) [[unlikely]]
+    g_fetch_census_copies[0] += copy_count;
+  census_part(0);
 
   // Without exports the slots count from the start of the upload chunk, so a
   // buffer an earlier draw has queued a copy of in the same chunk is read
@@ -8125,7 +11860,42 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // the chunk is the draw's fetch data and the slots count from its start. Not for a draw with Draw*UP data in a fetch
   // or a fetch of no bytes (the ring's slot for it points at the draw's other copies; the pool's would not).
   g_fetch_from_pool = false;
-  if (shared && copy_count && FetchCacheOn(banjo::renut_gpu::g_ab_off_plain)) {
+  // pgr4-nx (2026-12-08, renut_fetch_pool_skip_contained, A/B 505): a draw with a copy inside one queued this kick (its
+  // bytes read at the kick, written this frame: PGR4's rewritten buffer, a fetch constant a draw from its own offset to
+  // the buffer's end) does not try the fetch cache. Each such draw's range was a new cache entry (another start), so it
+  // emptied the entry another range had and read the cards of its ~2.4 MB to find it written (WholeRangeHeld): the
+  // e28 census's "fetch data uploaded" ~70k a 10 s at ~4.4 us. The copies come from the queued one below, as without
+  // the cache. Exact: both read the guest bytes the GPU is meant to.
+  bool in_queued_copy = false;
+  // pgr4-nx (2026-12-08, A/B 515): each copy's place inside a copy queued this kick in the current chunk, found once
+  // (UINT32_MAX: not inside); valid with contained_known.
+  u32 contained_at[32];
+  bool contained_known = false;
+  const plume::RenderBuffer *contained_chunk = nullptr;
+  const bool contained_first = FetchContainedFirstOn();
+  if (shared && copy_count && FetchPoolSkipContainedOn()) {
+    const plume::RenderBuffer *chunk_now = Video::UploadsLocked().CurrentBuffer();
+    contained_chunk = chunk_now;
+    if (contained_first) {
+      for (u32 i = 0; i < copy_count; ++i) {
+        const Copy &c = copies[i];
+        contained_at[i] = c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)
+                              ? FetchContainedOffset(c.src, c.size, chunk_now)
+                              : UINT32_MAX;
+        in_queued_copy |= contained_at[i] != UINT32_MAX;
+      }
+      contained_known = true;
+    } else {
+      for (u32 i = 0; i < copy_count && !in_queued_copy; ++i) {
+        const Copy &c = copies[i];
+        in_queued_copy = c.size && !(c.index == up_fetch_index && call.up_vertices) &&
+                         FetchContainedOffset(c.src, c.size, chunk_now) != UINT32_MAX;
+      }
+    }
+    g_fetch_pool_skipped += in_queued_copy;
+  }
+  census_part(1);
+  if (shared && copy_count && !in_queued_copy && FetchCacheOn(banjo::renut_gpu::g_ab_off_plain)) {
     u32 offsets[32];
     uint64_t base = 0, chunk_bytes = 0;
     u8 *chunk_cpu = nullptr;
@@ -8138,12 +11908,26 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         all = false;
         break;
       }
-      const FetchPoolEntry *e = FetchPoolCopy(c.src, c.size);
+      if (c.size > kFetchCacheMaxBytes && FetchCacheSmallOnlyOn()) {  // pgr4-nx (A/B 522)
+        ++g_fetch_cache_big_skipped;
+        all = false;
+        break;
+      }
+      // pgr4-nx (A/B 525): a big range inside its family's widest kept copy reads it there.
+      u32 inside = 0;
+      const bool big = c.size > kFetchCacheMaxBytes && FetchFamilyOn();
+      const FetchPoolEntry *e = big ? FetchFamilyCopy(c.src, c.size, inside) : nullptr;
+      if (!e) {
+        inside = 0;
+        e = FetchPoolCopy(c.src, c.size);
+        if (e && big)
+          FetchFamilyNote(e);
+      }
       all = e && (chunk == UINT32_MAX || e->copy.chunk == chunk);
       if (all) {
         // (values now: a later buffer of this draw may take the same entry)
         chunk = e->copy.chunk;
-        offsets[i] = u32(e->copy.offset);
+        offsets[i] = u32(e->copy.offset) + inside;
         base = e->base;
         chunk_bytes = e->chunk_bytes;
         chunk_cpu = e->copy.cpu - e->copy.offset;
@@ -8151,11 +11935,11 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       }
     }
     if (all && chunk_cpu) {
-      static const bool verify = REXCVAR_GET(banjo_renut_fetch_cache_verify);
+      const bool verify = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsUvfVerify, REXCVAR_GET(banjo_renut_fetch_cache_verify));  // pgr4-nx (A/B 547)
       u32 bytes = 0;
       for (u32 i = 0; i < copy_count; ++i) {
         const Copy &c = copies[i];
-        sc.vertex_fetch_slots[c.index] = offsets[i] | c.endian;
+        sc.vertex_fetch_slots[c.index] = (offsets[i] + c.lead) | c.endian;  // port 406: past the lead bytes
         bytes += c.size;
         if (verify && std::memcmp(chunk_cpu + offsets[i], c.src, c.size) != 0) {
           ++g_fetch_pool_differ;
@@ -8175,9 +11959,13 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
       ++g_fetch_pool_draws;
       g_fetch_pool_bytes_used += bytes;
       g_fetch_from_pool = true;
+      if (census) [[unlikely]]
+        g_fetch_census_copies[2] += copy_count;
+      census_part(2);
       return alloc;
     }
   }
+  census_part(2);
   // banjo-nx (2026-10-19, render-thread proposal 10): room only for the copies to make: those already queued in the
   // chunk the allocation goes to are read there (before, their room was taken anyway, and cleaned at the submit). If
   // the allocation lands in another chunk, none is (that chunk has none of them): then room for all.
@@ -8189,26 +11977,56 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   u32 reused_offset[32] = {};
   u32 needed = total;
   const plume::RenderBuffer *chunk = shared ? Video::UploadsLocked().CurrentBuffer() : nullptr;
+  if (contained_known && chunk != contained_chunk)
+    contained_known = false;  // (A/B 515: the fetch cache's tries allocated into another chunk since)
   if (shared && chunk) {
     needed = 16;
     for (u32 i = 0; i < copy_count; ++i) {
       const Copy &c = copies[i];
-      if (c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)) {
+      // pgr4-nx (2026-12-08, the 16.5 ms goal; renut_fetch_contained_first, A/B 515): a copy inside one queued this kick
+      // (found above) is read there, before the fetch copies' table is asked: that entry, when it is this range's, is
+      // an earlier flush's copy, proven by the cards of the whole range (PGR4's rewritten buffer: a draw's offset to
+      // the buffer's end, ~2.4 MB) and found written. Exact: both hold the range's guest bytes as the kick reads them.
+      if (contained_known && contained_at[i] != UINT32_MAX) {
+        reused[i] = true;
+        reused_offset[i] = contained_at[i];
+        ++g_contained_draws;
+        g_contained_bytes += c.size;
+        ++g_contained_first;
+        if (census) [[unlikely]]
+          ++g_fetch_census_copies[1];
+      } else if (c.size && !c.exported && !(c.index == up_fetch_index && call.up_vertices)) {
         // banjo-nx (2026-10-23, batch 6): or kept from an earlier flush of the frame (FetchCopyHeld).
         FetchCopy &known = FetchCopyFor(c.src, c.size);
         reused[i] = FetchCopyHeld(known, c.src, c.size, chunk);
         reused_offset[i] = known.offset;
+        if (census && reused[i]) [[unlikely]]
+          ++g_fetch_census_copies[3];
+        if (!reused[i]) {
+          // pgr4-nx (2026-12-05, renut_fetch_copy_contained): or inside a copy queued this kick.
+          const u32 inside = contained_known ? contained_at[i] : FetchContainedOffset(c.src, c.size, chunk);
+          if (inside != UINT32_MAX) {
+            reused[i] = true;
+            reused_offset[i] = inside;
+            ++g_contained_draws;
+            g_contained_bytes += c.size;
+            if (census) [[unlikely]]
+              ++g_fetch_census_copies[4];
+          }
+        }
       }
       if (!reused[i])
         needed += (c.size + 15u) & ~15u;
     }
   }
+  census_part(3);
   UploadAllocation alloc = Video::UploadsLocked().Allocate(needed, 256);
   if (alloc && shared && chunk && alloc.ref.ref != chunk) {
     std::fill(std::begin(reused), std::end(reused), false);
     if (needed < total)
       alloc = Video::UploadsLocked().Allocate(total, 256);
   }
+  census_part(4);
   if (!alloc)
     return alloc;
   const uint64_t chunk_offset = shared ? alloc.ref.offset : 0;
@@ -8219,26 +12037,49 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     u32 at = u32(chunk_offset) + offset;
     if (reused[i]) {
       // Queued in this chunk by an earlier draw: read there, no room here.
-      sc.vertex_fetch_slots[c.index] = reused_offset[i] | c.endian;  // port 56: as found (see reused_offset)
+      sc.vertex_fetch_slots[c.index] = (reused_offset[i] + c.lead) | c.endian;  // port 56: as found; 406: the lead
       continue;
     }
     if (c.size && !c.exported) {
+      bool queued = false;  // pgr4-nx (renut_fetch_copy_census)
       if (c.index == up_fetch_index && call.up_vertices) {
         std::memcpy(dst, c.src, c.size);
       } else if (shared) {
         FetchCopy &known = FetchCopyFor(c.src, c.size);
+        u32 inside = UINT32_MAX;
         if (FetchCopyHeld(known, c.src, c.size, alloc.ref.ref)) {
           at = known.offset;
+        } else if ((inside = FetchContainedOffset(c.src, c.size, alloc.ref.ref)) != UINT32_MAX) {
+          at = inside;  // pgr4-nx (2026-12-05, renut_fetch_copy_contained): inside a copy queued this kick
+          ++g_contained_draws;
+          g_contained_bytes += c.size;
         } else {
           g_copy_fills.push_back({c.src, dst, c.size});
+          queued = true;
           known = {c.src, c.size, g_fetch_copy_generation, alloc.ref.ref, at, g_flush_serial + 1, UploadRing::Resets(),
                    0, dst};
+          FetchContainedNote(c.src, c.size, alloc.ref.ref, at);
         }
       } else {
         g_copy_fills.push_back({c.src, dst, c.size});
+        queued = true;
+      }
+      if (census && queued) [[unlikely]] {
+        ++g_fetch_census_copies[5];
+        g_fetch_census_copies[6] += c.size;
+      }
+      if (queued && FetchCensusOn()) [[unlikely]] {
+        // pgr4-nx (2026-12-05, renut_fetch_copy_census): this draw queued a copy of the buffer.
+        FetchCensusEntry &e = g_fetch_census[(uint64_t(PhysicalOf(c.src + c.lead)) << 32) | (c.size - c.lead)];
+        if (!e.copies) {
+          e.size = c.size - c.lead;
+          e.vs = g_fetch_census_vs;
+        }
+        ++e.copies;
+        e.bytes += c.size;
       }
     }
-    sc.vertex_fetch_slots[c.index] = at | c.endian;
+    sc.vertex_fetch_slots[c.index] = (at + c.lead) | c.endian;  // port 406: past the lead bytes
     if (g_dump_fetch) {
       static uint32_t logged = 0;
       if (logged++ < 48) {
@@ -8253,6 +12094,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
     }
     offset += (c.size + 15u) & ~15u;
   }
+  census_part(5);
   if (shared) {
     alloc.ref.offset = 0;
     alloc.gpu_address = alloc.gpu_address ? alloc.gpu_address - chunk_offset : 0;
@@ -8297,7 +12139,7 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   // (fetch_copy_cs): its own work waited for before (the exports' writes) and after (the vertex shader's reads), not the
   // whole GPU with the copy engine; and the vertex shader's reads no longer race the copy engine, which the barrier
   // after the copies (a wait for the 3D engine) did not wait for. The same words land in the same places.
-  if (IsDeko3D() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute)) {
+  if (IsDeko3DSw() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute)) {
     plume::RenderBuffer *const fallback = dest;  // a slot without an export buffer: never read
     const plume::RenderBuffer *buffers[kFetchCopyBuffers] = {
         s.memexport_buffer[0] ? s.memexport_buffer[0].get() : fallback,
@@ -8381,6 +12223,118 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   return alloc;
 }
 
+// pgr4-nx (2026-12-08, the 24.4 ms goal; renut_fetch_upload_memo, A/B 536): the fetch data uploads of a kick interval
+// kept by their fetch mask and words, so a draw whose words are those of one made earlier in the interval binds what
+// that upload made (its slots, its data's address and size, the fetch record). The fast path's kept fetch data (A/B 36)
+// takes only the draw before's, and only when no fetch field changed; PGR4's race alternates objects whose shaders read
+// the same few buffers by address (bone palettes, instance data), each such draw an upload: ~70-100k a 10 s at ~1.6 us
+// in UploadVertexFetchData alone (e60's steady census). Valid under the kept fetch data's own conditions: the same kick
+// interval, upload ring resets, command list, export generation, and the upload chunk still current (a copy queued there
+// is read from it, made at the kick from guest memory as every draw of the interval reads it) or the fetch cache's pool
+// (proven for the interval, as A/B 36 keeps it). Not for Draw*UP data, tessellation, exports in the windows (the record's
+// unusable) or masks of more than four fetches. Exact: the same guest ranges bound at the same places. The verify makes
+// the upload every time and compares its record with the kept one.
+REXCVAR_DEFINE_BOOL(renut_fetch_upload_memo, true, "Renut",
+                    "Renut's renderer: a draw's fetch data upload (the buffers its shaders read by address) reused from "
+                    "an earlier draw of the same kick interval with the same fetch mask and words. Exact. In-run A/B 536")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_fetch_upload_memo_verify, false, "Renut/Diagnostics",
+                    "renut_fetch_upload_memo: every upload made all the same and its guest ranges compared with the kept "
+                    "upload's (the 10 s line's differ count). Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchUploadMemoOn, ::banjo::renut_gpu::kDsFetchUploadMemo)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchUploadMemoOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_upload_memo);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchUploadMemo, on && banjo::renut_gpu::g_ab_off_plain != 536 && !NightBatchOff());
+}
+constexpr u32 kFetchMemoSlots = 4;
+constexpr u32 kFetchMemoEntries = 32;
+struct FetchUploadMemo {
+  uint64_t flush = ~0ull, resets = ~0ull, list = ~0ull, export_gen = ~0ull;
+  const plume::RenderBuffer *chunk = nullptr;
+  UploadAllocation alloc;
+  uint64_t data = 0;
+  u32 mask = 0;
+  u32 bytes = 0;
+  bool pool = false;
+  u32 words[kFetchMemoSlots][2] = {};
+  u32 slots[kFetchMemoSlots] = {};
+  FetchRecordCopy copies[kFetchMemoSlots];
+};
+FetchUploadMemo g_fetch_upload_memo[kFetchMemoEntries];
+uint64_t g_fetch_memo_hits = 0, g_fetch_memo_made = 0, g_fetch_memo_verified = 0, g_fetch_memo_differ = 0;  // 10 s line
+UploadAllocation UploadVertexFetchDataMemo(const GuestDevice &device, const DrawCall &call, u32 mask,
+                                           SharedConstants &sc, uint64_t list_generation,
+                                           uint64_t export_generation) {
+  const u32 n = u32(std::popcount(mask));
+  if (call.up_vertices || call.tessellation || n > kFetchMemoSlots)
+    return UploadVertexFetchData(device, call, mask, sc);
+  u32 words[kFetchMemoSlots][2] = {};
+  uint64_t h = uint64_t(mask) * 0x9E3779B97F4A7C15ull;
+  u32 k = 0;
+  for (u32 bits = mask; bits; bits &= bits - 1, ++k) {
+    const u32 index = 64 + u32(std::countr_zero(bits));
+    words[k][0] = device.VertexFetchWord(index, 0);
+    words[k][1] = device.VertexFetchWord(index, 1);
+    h = (h ^ words[k][0]) * 0xFF51AFD7ED558CCDull;
+    h = (h ^ words[k][1]) * 0xC4CEB9FE1A85EC53ull;
+  }
+  static_assert(kFetchMemoEntries == 32);
+  FetchUploadMemo &m = g_fetch_upload_memo[h >> 59];
+  const plume::RenderBuffer *const chunk_now = Video::UploadsLocked().CurrentBuffer();
+  const bool held = m.mask == mask && m.flush == g_flush_serial && m.resets == UploadRing::Resets() &&
+                    m.list == list_generation && m.export_gen == export_generation &&
+                    (m.pool || m.chunk == chunk_now) && std::memcmp(m.words, words, sizeof(words)) == 0;
+  static const bool verify = REXCVAR_GET(renut_fetch_upload_memo_verify);
+  if (held && !verify) {
+    k = 0;
+    for (u32 bits = mask; bits; bits &= bits - 1, ++k)
+      sc.vertex_fetch_slots[64 + std::countr_zero(bits)] = m.slots[k];
+    sc.vertex_fetch_data = m.data;
+    sc.vertex_fetch_bytes = m.bytes;
+    g_fetch_record.count = n;
+    g_fetch_record.unusable = false;
+    for (u32 i = 0; i < n; ++i)
+      g_fetch_record.copies[i] = m.copies[i];
+    g_fetch_from_pool = m.pool;
+    ++g_fetch_memo_hits;
+    return m.alloc;
+  }
+  const UploadAllocation alloc = UploadVertexFetchData(device, call, mask, sc);
+  if (held) [[unlikely]] {  // the verify: the same guest ranges as the kept upload's
+    ++g_fetch_memo_verified;
+    bool same = g_fetch_record.count == n && !g_fetch_record.unusable && g_fetch_from_pool == m.pool;
+    for (u32 i = 0; i < n && same; ++i)
+      same = g_fetch_record.copies[i] == m.copies[i];
+    if (!same) {
+      ++g_fetch_memo_differ;
+      static uint32_t logged = 0;
+      if (logged++ < 16)
+        RGPU_WARN("[renut] renut_fetch_upload_memo_verify: mask {:08X}: the upload's ranges are not the kept one's", mask);
+    }
+  }
+  if (!alloc || g_fetch_record.unusable || g_fetch_record.count != n)
+    return alloc;
+  m.flush = g_flush_serial;
+  m.resets = UploadRing::Resets();
+  m.list = list_generation;
+  m.export_gen = export_generation;
+  m.chunk = alloc.ref.ref;  // (the chunk the upload went to: a later draw takes it while it is still the current one)
+  m.alloc = alloc;
+  m.data = sc.vertex_fetch_data;
+  m.bytes = sc.vertex_fetch_bytes;
+  m.mask = mask;
+  m.pool = g_fetch_from_pool;
+  std::memcpy(m.words, words, sizeof(words));
+  k = 0;
+  for (u32 bits = mask; bits; bits &= bits - 1, ++k)
+    m.slots[k] = sc.vertex_fetch_slots[64 + std::countr_zero(bits)];
+  for (u32 i = 0; i < n; ++i)
+    m.copies[i] = g_fetch_record.copies[i];
+  ++g_fetch_memo_made;
+  return alloc;
+}
+
 // ---------------------------------------------------------------------------
 
 // banjo-nx (banjo_gpu_bool_spec): the bools a shader's SPIR-V specialises, read once.
@@ -8398,41 +12352,198 @@ const u32 *BoolSpecMask(const ShaderRecord *r) {
 // made): each + 1, 0 for none. The types only for a vertex shader with bound fetches. The pipeline caches that skip MakeKey
 // compare these too (a declaration's layout hash names its host formats, not its D3D types).
 struct FetchSpec {
-  u32 types[4];
+  u32 types[4];  // PipelineKey::fetch_types (fetches 0-3)
   u32 kind;
+  // ssasr-nx (2026-11-30, the shader census): PipelineKey::bound_fetch_words and fetch_types_hi (BoundSpecWords)
+  u32 bound[16];
+  // port 461: fetches 4-15, port 419's 4-8 (renut_fetch_spec_slots) and ssasr-nx's 4-15 (ssasr_gpu_vfetch_types_hi); both
+  // the word + 1 the shader reads, so either may set it
+  u32 types_hi[12];
 };
+// Port 419 (2026-11-30; sleeping-dogs-nx v1.0.3's 9 fetch-type slots, github.com/BanhMi93P/sleeping-dogs-nx 85306b04):
+// the bound fetches whose type words a pipeline gets as constants (920-923, then 980-984). Exact: a specialisation, the
+// same decode with the type known. 4: the first four, as before.
+REXCVAR_DEFINE_INT32(renut_fetch_spec_slots, 9, "Renut",
+                     "The bound vertex fetches whose type word a pipeline gets as a specialization constant "
+                     "(banjo_gpu_fetch_spec): 4 to 9. 4: the first four, as before")
+    .range(4, 9)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ssasr-nx (2026-11-30, the shader census; A/B 308-311): a vertex shader's bound fetches (an input the declaration
+// places: SharedConstants.bound_fetch[k], DescribeBoundFetches) read, per vertex, the fetch slot's word through an index
+// computed at run time (four constant-buffer loads and a select chain), its byte order (one of four swaps of every word
+// fetched), the address from the index, offset and stride (a 32-bit multiply), and for k > 3 the type (a switch over
+// fifteen formats; banjo_gpu_fetch_spec gives 0-3 constants 920-923). The race's 52 memory-fetch vertex shaders have 223
+// such fetches. As constants of the draw (1361 + k; the types 980-984 and 1389-1395; tools/deko3d_glsl_opt.py
+// pass vfetch) their live variants
+// compile to 44 % fewer instructions (uam: 11,891 to 6,651 over 36 variants; the heaviest 1,669 to 615). Each value is
+// the one the shader would read: the same vertices.
+REXCVAR_DEFINE_BOOL(ssasr_gpu_vfetch_index, true, "SSASR/GPU",
+                    "deko3d renderer: a vertex shader's bound fetches' fetch index as a constant of the draw (1361 + k "
+                    "bits 0-5; same vertices, A/B 308). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_vfetch_layout, true, "SSASR/GPU",
+                    "deko3d renderer: a vertex shader's bound fetches' offset and stride as constants of the draw (1361 + "
+                    "k bits 6 and 8-23; same vertices, A/B 309). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_vfetch_order, true, "SSASR/GPU",
+                    "deko3d renderer: the byte order of a vertex shader's bound fetches' slots as a constant of the draw "
+                    "(1361 + k bits 7 and 24-25; same vertices, A/B 310). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_vfetch_order_select, true, "SSASR/GPU",
+                    "deko3d renderer: with a bound fetch's byte order known (ssasr_gpu_vfetch_order), its swap's selects "
+                    "as ternaries the compiler folds (1361 + k bit 27; uam left mix()'s dead selects: 7 instructions a "
+                    "shader; same vertices, A/B 315). false: as mix()")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_vfetch_types_hi, true, "SSASR/GPU",
+                    "deko3d renderer: the types of a vertex shader's bound fetches 4-15 as constants of the draw "
+                    "(980-984 for 4-8, as port 419's renut_fetch_spec_slots; 1389-1395 for 9-15), as "
+                    "banjo_gpu_fetch_spec does for 0-3 (same vertices, A/B 311). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// The words, for bound fetch entries this draw set (fetch index 64-95; others stay read at run time). Exact: the index
+// (the slot word's place 576 + 4 * index), offset and stride below 256 dwords, the slot's bits 0-1 and the type word,
+// each as the shader reads it from this draw's constants.
+[[gnu::noinline]] void BoundSpecWords(const SharedConstants &sc, int ab_off, u32 bound[16], u32 types_hi[12]) {
+  static const bool index_on = REXCVAR_GET(ssasr_gpu_vfetch_index), layout_on = REXCVAR_GET(ssasr_gpu_vfetch_layout),
+                    order_on = REXCVAR_GET(ssasr_gpu_vfetch_order), types_on = REXCVAR_GET(ssasr_gpu_vfetch_types_hi),
+                    select_on = REXCVAR_GET(ssasr_gpu_vfetch_order_select);
+  if (!IsDeko3DSw())  // the deko3d GLSL's passes
+    return;
+  // ssasr-nx (2026-11-30): A/B 316, the whole of batch 1 off at once
+  const bool batch = ab_off != 316;
+  const bool i_on = batch && index_on && ab_off != 308, l_on = batch && layout_on && ab_off != 309,
+             o_on = batch && order_on && ab_off != 310, t_on = batch && types_on && ab_off != 311,
+             s_on = batch && select_on && ab_off != 315;
+  static_assert(kMaxBoundFetches == 16);
+  for (u32 k = 0; k < kMaxBoundFetches; ++k) {
+    const u32 *e = sc.bound_fetch[k];
+    if (e[0] < 64 || e[0] > 95)
+      continue;
+    u32 w = 0;
+    if (i_on)
+      w |= 32u | (e[0] - 64);
+    if (l_on && e[1] < 256 && e[2] < 256)
+      w |= 64u | (e[1] << 8) | (e[2] << 16);
+    if (o_on)
+      w |= 128u | ((sc.vertex_fetch_slots[e[0]] & 3u) << 24) | (s_on ? 1u << 27 : 0u);
+    bound[k] = w;
+    if (k >= 4 && t_on)
+      types_hi[k - 4] = e[3] + 1;
+  }
+}
 // vivapinata-nx (2026-11-12, the shader round; A/B 150): with vivapinata_shader_round the types for every draw whose vertex
 // shader has bound fetches, not only the tessellated ones (DescribeBoundFetches wrote them before both key paths call
 // this): such a shader decodes its vertex data from memory in every format its fetches could have (98381523's vertex
 // shaders: 1,561 instructions, about 205 with the type known). The off half of A/B 150: as before (tessellated only).
 FetchSpec FetchSpecWords(const SharedConstants &sc, const ShaderRecord &vs, bool per_instance, int ab_off) {
   FetchSpec s{};
+  if (DrawSummaryOf(vs).bound_fetches)  // ssasr-nx (2026-11-30): apart from banjo_gpu_fetch_spec's switches below
+    BoundSpecWords(sc, ab_off, s.bound, s.types_hi);
   if (!banjo::renut_gpu::FetchSpecOn() || ab_off == 83)  // A/B 83 here (69 in vivapinata-nx)
     return s;
   static const bool round_on = REXCVAR_GET(vivapinata_shader_round);
   if (per_instance)
     s.kind = sc.tessellation[0] + 1;
-  else if (!round_on || ab_off == 150 || !IsDeko3D())  // deko3d's GLSL has the types (pass fetchspec); Vulkan's not
+  else if (!round_on || ab_off == 150 || !IsDeko3DSw())  // deko3d's GLSL has the types (pass fetchspec); Vulkan's not
     return s;
   if (DrawSummaryOf(vs).bound_fetches) {
-    for (u32 k = 0; k < 4; ++k)
-      s.types[k] = sc.bound_fetch[k][3] + 1;
+    static const u32 slots = u32(std::clamp(REXCVAR_GET(renut_fetch_spec_slots), 4, 9));  // port 419
+    for (u32 k = 0; k < slots; ++k)
+      (k < 4 ? s.types[k] : s.types_hi[k - 4]) = sc.bound_fetch[k][3] + 1;  // port 461: 4-8 in types_hi
   }
   return s;
 }
-bool FetchSpecDiffers(const PipelineKey &key, const FetchSpec &s) {
+// pgr4-nx (2026-12-09, the inlining pass): always inline (a call in e98: 0.17 % of the line bench's render thread).
+[[gnu::always_inline]] inline bool FetchSpecDiffers(const PipelineKey &key, const FetchSpec &s) {
   // banjo-nx (2026-11-21): inline (a memcmp call at every fast draw before)
-  return key.tess_kind != s.kind || !SameBytes<sizeof(s.types)>(key.fetch_types, s.types);
+  return key.tess_kind != s.kind || !SameBytes<sizeof(s.types)>(key.fetch_types, s.types) ||
+         !SameBytes<sizeof(s.bound)>(key.bound_fetch_words, s.bound) ||  // ssasr-nx (2026-11-30)
+         !SameBytes<sizeof(s.types_hi)>(key.fetch_types_hi, s.types_hi);
 }
 
 // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec; the second GPU round): PipelineKey::reserved bit 3, set when the draw's
 // vertex shader must write its user clip distance: a plane is set (SetUserClipPlane wrote it into the shared constants
 // before the key is made), or the key is off (constant 929 stays 1, the clip slot as before).
-inline u32 SasrtClipBit(const SharedConstants &sc) {
+[[gnu::always_inline]] inline u32 SasrtClipBit(const SharedConstants &sc) {  // pgr4-nx (2026-12-09): always inline
   if (!sasrt::gpu_round::On(sasrt::gpu_round::kClipSpec))
     return 8u;
   const float *p = sc.user_clip_planes[0];
   return p[0] != 0.0f || p[1] != 0.0f || p[2] != 0.0f || p[3] != 0.0f ? 8u : 0u;
+}
+
+// Port 751 (Project G.E.C.K., robzilla10001, with its author's permission; its fo3_early_opaque of 2026-11-06): a pixel
+// shader that can discard has its depth tested after it, also for the pixels the test then rejects. banjo_deko3d_early_z
+// tests first where the draw writes no depth. A world shader writes it, and often has one clip of its own (the
+// material's alpha, taken only when a constant is below 1): in a draw that cannot take it, testing first gives the same
+// pixels and the hidden ones are never shaded. The renderer cannot know such a clip, so the port lists its shaders.
+// The draw's answer has a key bit of its own (sasrt_words[34] bit 5): reserved bit 3, which G.E.C.K. used, is the
+// vertex shader's clip distance here (SasrtClipBit), written after it.
+REXCVAR_DEFINE_STRING(renut_early_depth_shaders, "", "Renut",
+                      "deko3d: pixel shaders whose depth is tested before they run also in draws that write depth, as "
+                      "\"HASH:cN.x\" (16 hex digits; the shader discards nothing while float constant N's component is at "
+                      "least 1) or \"HASH\" (nothing but the alpha test ever discards), with commas between. Only draws "
+                      "with no alpha test, no alpha to coverage and no stencil writes take it. The same pixels when the "
+                      "list is right; a wrong entry leaves holes in the depth. Empty: none, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kEarlyDepthWord = 34, kEarlyDepthWordBit = 0x20u;
+struct EarlyDepthShader {
+  uint64_t hash = 0;
+  int32_t constant = -1;  // the pixel shader's float constant that says it, -1: none
+  u32 component = 0;
+};
+int8_t g_early_depth_listed = 0;  // 1: the list has an entry, -1: none, 0: not read yet
+const std::vector<EarlyDepthShader> &EarlyDepthShaders() {
+  static const std::vector<EarlyDepthShader> list = [] {
+    std::vector<EarlyDepthShader> out;
+    const std::string text = REXCVAR_GET(renut_early_depth_shaders);
+    size_t at = 0;
+    while (at < text.size()) {
+      const size_t comma = std::min(text.find(',', at), text.size());
+      std::string item = text.substr(at, comma - at);
+      at = comma + 1;
+      std::erase_if(item, [](char c) { return c == ' ' || c == '\t'; });
+      if (item.empty())
+        continue;
+      EarlyDepthShader e;
+      char *end = nullptr;
+      e.hash = std::strtoull(item.c_str(), &end, 16);
+      bool good = end == item.c_str() + 16 && e.hash != 0;
+      if (good && *end == ':') {
+        char *after = nullptr;
+        const long n = end[1] == 'c' ? std::strtol(end + 2, &after, 10) : -1;
+        const char c = after && after != end + 2 && *after == '.' ? after[1] : '\0';
+        good = n >= 0 && n < 256 && (c == 'x' || c == 'y' || c == 'z' || c == 'w') && !after[2];
+        if (good) {
+          e.constant = int32_t(n);
+          e.component = c == 'x' ? 0u : c == 'y' ? 1u : c == 'z' ? 2u : 3u;
+        }
+      } else if (good) {
+        good = *end == 0;
+      }
+      if (good)
+        out.push_back(e);
+      else
+        RGPU_WARN("[renut] renut_early_depth_shaders: \"{}\" is not HASH or HASH:cN.x: left out", item);
+    }
+    return out;
+  }();
+  return list;
+}
+// Whether this draw's pixel shader is a listed one that cannot discard here.
+[[gnu::cold, gnu::noinline]] bool EarlyDepthOf(const ShaderRecord *ps, const FloatConstants &constants) {
+  if (!g_early_depth_listed)
+    g_early_depth_listed = EarlyDepthShaders().empty() ? -1 : 1;
+  if (!ps)
+    return false;
+  for (const EarlyDepthShader &e : EarlyDepthShaders()) {
+    if (e.hash != ps->hash)
+      continue;
+    if (e.constant < 0)
+      return true;
+    u32 word;
+    std::memcpy(&word, constants.Register(u32(e.constant)) + 4 * e.component, 4);
+    return std::bit_cast<float>(__builtin_bswap32(word)) >= 1.0f;  // (a NaN: no)
+  }
+  return false;
 }
 
 // sasrt-nx (2026-11-08, sasrt_gpu_plain_fetches; the GPU round): the pixel shader's constant 926, bit r for each fetch
@@ -8451,7 +12562,7 @@ inline u32 SasrtClipBit(const SharedConstants &sc) {
 // three times through fetch constant 16, which no pixel shader of theirs samples.
 [[gnu::always_inline]] inline u32 SasrtPlainFetchMask(const SharedConstants &sc, const ShaderCacheEntry *ps_entry,
                                                       const ShaderCacheEntry *vs_entry = nullptr) {
-  if (!ps_entry || !IsDeko3D())
+  if (!ps_entry || !IsDeko3DSw())
     return 0;
   const bool plain_on = sasrt::gpu_round::On(sasrt::gpu_round::kPlainFetches);
   const bool one_x_on = sasrt::gpu_round::On(sasrt::gpu_round::kOneX);
@@ -8489,7 +12600,9 @@ inline u32 SasrtClipBit(const SharedConstants &sc) {
 //       vertex shader's constant buffer holds it (its literal's if it defines one; byte-swapped and NaN-flushed as
 //       CopyAndSwapGroup uploads it) is [9], [10] or [11] (941-943), by its order among the set bits (three at most)
 struct SasrtSpecWords {
-  u32 w[20];  // sasrt-nx (2026-11-09, the fifth round): [12]-[19] constants 950-973
+  // sasrt-nx (2026-11-09, the fifth round): [12]-[19] constants 950-973; ssasr-nx (2026-11-30): [20]-[27] 1308-1347,
+  // [28]-[33] 1350-1355, [34] bit 0 1360 (ssasr_gpu_size_roundtrip off) and bit 2 1378 (the pixel origin 0), [35] 1377
+  u32 w[36];
 };
 static_assert(sizeof(SasrtSpecWords::w) == sizeof(PipelineKey::sasrt_words));
 // banjo-nx (2026-11-21, the user's "make the spec words cheaper"; A/B 172): the spec answers of the draw that made them
@@ -8508,16 +12621,81 @@ constexpr u32 kSpecLines =
     SharedLinesOf(offsetof(SharedConstants, resolution_scale), sizeof(SharedConstants::resolution_scale)) |
     SharedLinesOf(offsetof(SharedConstants, user_clip_planes), sizeof(SharedConstants::user_clip_planes)) |
     SharedLinesOf(offsetof(SharedConstants, tessellation), sizeof(SharedConstants::tessellation)) |
-    SharedLinesOf(offsetof(SharedConstants, bound_fetch), sizeof(SharedConstants::bound_fetch));
+    SharedLinesOf(offsetof(SharedConstants, bound_fetch), sizeof(SharedConstants::bound_fetch)) |
+    SharedLinesOf(offsetof(SharedConstants, pixel_origin), sizeof(SharedConstants::pixel_origin)) |  // ssasr-nx
+    SharedLinesOf(offsetof(SharedConstants, pad_1352), sizeof(SharedConstants::pad_1352));  // ssasr-nx (2026-12-01)
 // When one of those lines was written, the words the answers read are compared, masked to the bits they read
 // (SpecInputsSame): the lines also hold what changes at most draws and the answers do not read (the fetch slots' copy
 // offsets, vertex_fetch_bytes, the texture words' slot numbers). Read, of fetch constant r of either shader:
 // texture_indices[0] and [2] bits 20-28 (exponent adjust, scale code), [1] whole (the null 3D slot compare),
 // sampler_indices bits 13-19 (signs, gamma); of the vertex shader's memory fetches i: vertex_fetch_slots[64 + i] bits
-// 0-1; and tessellation[0], bound_fetch[0-3][3], user_clip_planes[0], resolution_scale, screen_space, depth_remap[0].
+// 0-1; and tessellation[0], bound_fetch[0-8][3], user_clip_planes[0], resolution_scale, screen_space, depth_remap[0].
+// Port 450 (2026-11-30; a correctness fix of port 419, found by the review of the day's ports): bound_fetch[4-8][3]
+// too. Port 419 put fetches 4-8's types into the answers (FetchSpecWords), but the words compared for kept answers
+// stayed fetches 0-3: a draw whose only change was a type of fetch 4-8 kept the old types, and its pipeline decoded
+// those fetches as the old format.
 constexpr u32 kSpecTextureBits = 0x1FF00000u;
 constexpr u32 kSpecSamplerBits = 0x000FE000u;
-constexpr u32 kSpecScalars = 12;
+constexpr u32 kSpecScalars = 20;  // port 461 (ssasr-nx 2026-11-30): + pixel_origin[0-1] and tessellation[3]
+// pgr4-nx (2026-12-08, renut_spec_lines_narrow, A/B 498): the lines each group of the words SpecInputsSame compares lies
+// in, so a compare after lines were written reads only the groups whose lines were (the others hold what the answers
+// last saw): the texture and sampler words, the vertex fetch slots 64-95 (the memory fetches' and bound fetches' byte
+// order), the scalars, the bound fetch entries.
+constexpr u32 kSpecTextureLines =
+    SharedLinesOf(offsetof(SharedConstants, texture_indices), sizeof(SharedConstants::texture_indices)) |
+    SharedLinesOf(offsetof(SharedConstants, sampler_indices), sizeof(SharedConstants::sampler_indices));
+constexpr u32 kSpecSlotLines = SharedLinesOf(offsetof(SharedConstants, vertex_fetch_slots) + 64 * 4, 32 * 4);
+constexpr u32 kSpecBoundLines =
+    SharedLinesOf(offsetof(SharedConstants, bound_fetch), sizeof(SharedConstants::bound_fetch));
+constexpr u32 kSpecScalarLines =
+    SharedLinesOf(offsetof(SharedConstants, tessellation), sizeof(SharedConstants::tessellation)) | kSpecBoundLines |
+    SharedLinesOf(offsetof(SharedConstants, user_clip_planes), 16) |
+    SharedLinesOf(offsetof(SharedConstants, resolution_scale), 4) |
+    SharedLinesOf(offsetof(SharedConstants, screen_space), 4) | SharedLinesOf(offsetof(SharedConstants, depth_remap), 4) |
+    SharedLinesOf(offsetof(SharedConstants, pixel_origin), 8);
+// The line of the fetch data's byte count, which the answers do not read (screen_space, which they do, shares it).
+constexpr u32 kFetchBytesLine = SharedLinesOf(offsetof(SharedConstants, vertex_fetch_bytes), 4);
+static_assert((kSpecSlotLines & ~kSpecLines) == 0 && (kSpecTextureLines & ~kSpecLines) == 0 &&
+              (kSpecScalarLines & ~kSpecLines) == 0 && (kFetchBytesLine & ~kSpecLines) == 0);
+REXCVAR_DEFINE_BOOL(renut_spec_lines_narrow, true, "Renut",
+                    "Renut's renderer: the fast path's kept spec answers are compared after a written line only in the "
+                    "words of the lines written, and a vertex fetch upload that moved only its copies' offsets and byte "
+                    "count (not the slots' byte order or screen_space) does not count as a write to them. Exact. false: "
+                    "every word compared at any written line, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_fetch_none_kept, true, "Renut",
+                    "Renut's renderer: the fast path's fetch data section skipped for a vertex shader that fetches "
+                    "nothing by address after a draw that left no fetch words in the shared constants (nothing to "
+                    "describe, upload, put back or mark). Exact. false: gone through at every draw, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchNoneKeptOn, ::banjo::renut_gpu::kDsFetchNoneKept)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchNoneKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_none_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchNoneKept, on && banjo::renut_gpu::g_ab_off_plain != 500);  // A/B 500
+}
+// pgr4-nx (2026-12-08, the census of run e51_steady: "fetch data kept" ~165k draws a 10 s at ~1.0 us; A/B 523): a draw
+// whose fetch data the draw before kept (its copies in this kick's chunk or the fetch cache's, the same list, flush,
+// rings and exports) with the same shader entries, declaration record and shader strides and none of the fetch, vertex
+// fetch, stream or declaration fields changed: its bound fetch entries, fetch slots and fetch data are the ones the
+// shared constants hold (DescribeBoundFetches reads only those inputs, StreamSourceMemo's sources come from the same
+// words), so the section is skipped instead of describing them again, comparing and marking what it wrote back. Exact;
+// under the fast-draw verify the section runs and its words are compared with the kept ones.
+REXCVAR_DEFINE_BOOL(renut_fetch_same_kept, true, "Renut",
+                    "Renut's renderer: the fast path's fetch data section skipped for a draw whose fetch inputs (shader "
+                    "entries, declaration, strides, fetch and stream fields) are the draw before's and whose fetch data "
+                    "that draw kept. Exact. In-run A/B 523")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FetchSameKeptOn, ::banjo::renut_gpu::kDsFetchSameKeptOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FetchSameKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fetch_same_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchSameKeptOn, on && banjo::renut_gpu::g_ab_off_plain != 523);  // A/B 523
+}
+uint64_t g_fetch_same_kept = 0, g_fetch_same_differ = 0;  // (A/B 523) the 10 s line's: skipped, and verify finds
+RENUT_SWITCH_HOT(SpecLinesNarrowOn, ::banjo::renut_gpu::kDsSpecLinesNarrow)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SpecLinesNarrowOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_spec_lines_narrow);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecLinesNarrow, on && banjo::renut_gpu::g_ab_off_plain != 498);  // A/B 498
+}
 // asura-nx (v1.0.0): the per-target specialisation (SasrtSpecWordsOf's 7e3 clamp bits, MakeKey's gamma and bias bits)
 // only for the targets the colour mask writes: fewer pipeline variants, the same pixels. false: every bound target, as
 // before (the spec answers kept by SpecKeep then compare a constant mask).
@@ -8525,9 +12703,10 @@ REXCVAR_DEFINE_BOOL(asura_renut_spec_written_targets, true, "Banjo/Renut",
                     "From asura-nx: the pipeline's per-target constants (7e3 clamp, gamma, colour bias) only for the "
                     "targets the draw's colour mask writes. false: every bound target, as before. Read at start")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
-inline bool AsuraSpecWrittenTargetsOn() {
+RENUT_SWITCH_HOT(AsuraSpecWrittenTargetsOn, ::banjo::renut_gpu::kDsAsuraSpecWrittenTargetsOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool AsuraSpecWrittenTargetsOn_slow_() {
   static const bool on = REXCVAR_GET(asura_renut_spec_written_targets);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsAsuraSpecWrittenTargetsOn, on);
 }
 struct SpecKeep {
   bool valid = false;
@@ -8545,18 +12724,250 @@ struct SpecKeep {
   u32 fetches = 0, memory_fetches = 0;
   u32 scalars[kSpecScalars] = {};
   u32 tex0[32] = {}, tex1[32] = {}, tex2[32] = {}, sampler[32] = {}, slots[32] = {};
+  uint64_t dims_epoch = 0;  // ssasr-nx (2026-12-01): Video::TextureSlotDimsEpochLocked when made
+  // pgr4-nx (2026-12-09, renut_step_inputs_kept, A/B 551): the whole 2D texture words of the pixel shader's fetches 0-15
+  // and the heights word the texel step words (words [35] >> 16, [7] >> 11) were last made or found from (step_known:
+  // kept). Their other inputs are compared already wherever the step words are: the 3D words whole (tex1), the slots'
+  // sizes by the dims epoch (the keep's own test). Mutable: the compares (const keeps) note a match.
+  mutable u32 step_words[16] = {};
+  mutable u32 step_heights = 0;
+  mutable bool step_known = false;
+  // pgr4-nx (2026-12-09, A/B 559): a number of its answers (fetch, plain, clip, words), new at each making of them
+  // (g_spec_answers_seq): the fast pipeline entries note the keep and number their key's spec part agreed with.
+  uint64_t answers_gen = 0;
 };
-SpecKeep g_spec_keep;
+// pgr4-nx (2026-12-07, A/B 491): the keeps, the current one a pointer into them (one keep when renut_spec_keeps is off:
+// the first, as the single g_spec_keep was).
+uint64_t g_spec_answers_seq = 0;  // pgr4-nx (A/B 559): SpecKeep::answers_gen's source
+constexpr u32 kSpecPool = 9;
+SpecKeep g_spec_pool[kSpecPool];
+SpecKeep *g_spec_cur = &g_spec_pool[0];
+u32 g_spec_pool_next = 0;
 uint64_t g_spec_kept = 0, g_spec_by_words = 0, g_spec_made = 0, g_spec_verify_differ = 0;
-void ForgetSpecKeepLocked() { g_spec_keep.valid = false; }
+// pgr4-nx (2026-12-07, renut_key_spec_kept, A/B 489): raised whenever the spec answers are made again (their only
+// writer, FastDrawLocked's miss branch): the same number, the same answers.
+uint64_t g_spec_gen = 1;
+uint64_t g_key_spec_kept = 0, g_key_spec_verify_differ = 0;  // the 10 s line's: draws whose key's spec compares were left out
+[[gnu::always_inline]] inline bool KeySpecKeptOn();
+// pgr4-nx (2026-12-07, renut_spec_keeps, A/B 491): the answers of earlier states (FastDrawLocked's spec section).
+uint64_t g_spec_from_keeps = 0;  // the 10 s line's
+// pgr4-nx (2026-12-07, renut_spec_census, diagnostics): why the answers were made again, by the current keep: none,
+// other shaders (entries or bound fetches), other instancing or A/B word, other targets' colour words, another slot
+// dims epoch (all else held), or other words read; and the misses a keep of the pool held but for the dims epoch.
+REXCVAR_DEFINE_BOOL(renut_spec_census, false, "Renut/Diagnostics",
+                    "Renut's renderer: a 10 s census of why the fast path's spec answers were made again (no keep, "
+                    "other shaders, instancing, targets, the texture slots' dims epoch, other words read). Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SpecCensusOn, ::banjo::renut_gpu::kDsSpecCensus)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SpecCensusOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_spec_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecCensus, on);
+}
+uint64_t g_spec_why[6] = {}, g_spec_pool_dims_only = 0, g_spec_dims_moves = 0, g_spec_dims_last = 0;
+uint64_t g_spec_word_why[26] = {};  // SpecWordsWhy's bits
+std::string SpecCensusReport() {
+  if (!SpecCensusOn())
+    return {};
+  std::string out = fmt::format("; spec census (renut_spec_census): made again for no keep {}, shaders {}, instancing {}, "
+                                "targets {}, the dims epoch {}, words {}; pool keeps held but for the dims epoch {}; dims "
+                                "epoch moves {}",
+                                g_spec_why[0], g_spec_why[1], g_spec_why[2], g_spec_why[3], g_spec_why[4], g_spec_why[5],
+                                g_spec_pool_dims_only, g_spec_dims_moves);
+  std::fill(std::begin(g_spec_why), std::end(g_spec_why), 0);
+  g_spec_pool_dims_only = g_spec_dims_moves = 0;
+  static constexpr const char *kWord[26] = {
+      "texture bits", "3D words", "sampler bits", "fetch byte order", "tessellation", "bound type 0", "bound type 1",
+      "bound type 2", "bound type 3", "bound type 4", "bound type 5", "bound type 6", "bound type 7", "bound type 8",
+      "clip x", "clip y", "clip z", "clip w", "resolution scale", "screen space", "depth remap", "origin x", "origin y",
+      "base index", "bound words", "texel steps"};
+  out += "; words that differed:";
+  for (u32 b = 0; b < 26; ++b)
+    if (g_spec_word_why[b])
+      out += fmt::format(" {} {},", kWord[b], g_spec_word_why[b]);
+  std::fill(std::begin(g_spec_word_why), std::end(g_spec_word_why), 0);
+  return out;
+}
+REXCVAR_DEFINE_BOOL(renut_spec_keeps, false, "Renut",
+                    "OFF by default: slower on the console (Tokyo, A/B 491, run e12b: +5.0 % a draw; ~120k searches a "
+                    "10 s found ~20k). Renut's renderer: the fast path keeps the spec answers of the last 9 render "
+                    "states, each in a keep of its own; a state met again takes its kept answers when the words they "
+                    "read are the same (the kept answers' own test), instead of making them again. false: one keep, as "
+                    "before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SpecKeepsOn, ::banjo::renut_gpu::kDsSpecKeepsOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SpecKeepsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_spec_keeps);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecKeepsOn, on);
+}
+// pgr4-nx (2026-12-09, renut_spec_table, A/B 558): the spec answers of the frame's states, a keep each in a table
+// indexed by the state's shader entries, bound-fetch flag and instancing (one probe, not 491's search of nine): a fast
+// draw whose current keep does not hold takes its state's slot when that holds (the keep's own test and the words its
+// answers read, SpecInputsSame, as 491's pool asked), else makes the answers there (over the slot's earlier state).
+// The line bench made the answers again at ~6.4 % of its draws (~3 us each; e84: 53.7k of 845k a 10 s), the race at
+// 15-21 %: the scene's states come back every frame, between other states. Exact: a taken keep is one its own test
+// and its words' compare hold for, as the current keep's; the answers' verify below compares them with ones made.
+REXCVAR_DEFINE_BOOL(renut_spec_table, true, "Renut",
+                    "Renut's renderer: the fast path's spec answers kept for each state in a 256-entry table indexed "
+                    "by its shaders, taken back when the state returns and the words they read are the same. Exact. "
+                    "In-run A/B 558")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SpecTableOn, ::banjo::renut_gpu::kDsSpecTable)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SpecTableOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_spec_table);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecTable, on && banjo::renut_gpu::g_ab_off_plain != 558);
+}
+// pgr4-nx (2026-12-09, renut_spec_stamps, A/B 559): see FastPipeline::spec_keep. A fast draw whose key's inputs moved
+// looks its pipeline up in the fast pipeline cache, comparing the entry's key's spec part (fetch_pad, the clip bit, the
+// 144-byte sasrt words and the fetch spec: lines of the 472-byte key past the entry's check line) with the spec answers
+// at every lookup (~510 a frame on the line bench, the lookup ~0.67 % of the render thread in e86). An entry notes the
+// keep and the number of the answers that part was last found equal to (or made from); while the draw's keep and its
+// number are those, the part is equal without being read. Exact: a keep's answers change only with a new number.
+REXCVAR_DEFINE_BOOL(renut_spec_stamps, true, "Renut",
+                    "Renut's renderer: a fast pipeline cache entry's key compared without its spec part while the "
+                    "draw's spec keep and answers are the ones that part was last found equal to. Exact. In-run A/B 559")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SpecStampOn, ::banjo::renut_gpu::kDsSpecStamp)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SpecStampOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_spec_stamps);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecStamp, on && banjo::renut_gpu::g_ab_off_plain != 559);
+}
+// pgr4-nx (2026-12-09, renut_key_spec_by_keep, A/B 560): renut_key_spec_kept's test (the kept key agrees with the spec
+// answers it was last compared with) by the keep and its answers' number instead of the global spec generation, which
+// moves at every making or taking of any keep's answers and whose line the draw reads only for this. Exact: a keep's
+// answers change only with a new number.
+REXCVAR_DEFINE_BOOL(renut_key_spec_by_keep, true, "Renut",
+                    "Renut's renderer: the kept key's spec agreement (renut_key_spec_kept) tested by its spec keep and "
+                    "answers' number, not the global spec generation. Exact. In-run A/B 560")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(KeySpecByKeepOn, ::banjo::renut_gpu::kDsKeySpecByKeep)  // pgr4-nx (2026-12-09, the inlining pass)
+bool KeySpecByKeepOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_key_spec_by_keep);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeySpecByKeep, on && banjo::renut_gpu::g_ab_off_plain != 560);
+}
+constexpr u32 kSpecTable = 256;
+SpecKeep *g_spec_table = nullptr;  // made at its first use (~300 KB)
+uint64_t g_spec_from_table = 0, g_spec_table_made = 0;  // the 10 s line's (A/B 558)
+[[gnu::always_inline]] inline SpecKeep &SpecTableSlot(const ShaderCacheEntry *vs, const ShaderCacheEntry *ps, bool bound,
+                                                      bool per_instance) {
+  if (!g_spec_table) [[unlikely]]
+    g_spec_table = new SpecKeep[kSpecTable];
+  uint64_t h = (uint64_t(uintptr_t(vs)) >> 4) * 0x9E3779B97F4A7C15ull ^ (uint64_t(uintptr_t(ps)) >> 4) * 0xC2B2AE3D27D4EB4Full;
+  h ^= (uint64_t(bound) << 1 | uint64_t(per_instance)) * 0x165667B19E3779F9ull;
+  return g_spec_table[(h ^ (h >> 29)) >> 56];
+}
+void ForgetSpecKeepLocked() {
+  for (SpecKeep &k : g_spec_pool)  // pgr4-nx (A/B 491): every keep
+    k.valid = false;
+  if (g_spec_table)  // pgr4-nx (A/B 558): and the table's
+    for (u32 i = 0; i < kSpecTable; ++i)
+      g_spec_table[i].valid = false;
+  ++g_spec_gen;  // pgr4-nx (2026-12-09, A/B 549): no keep is held across this
+}
+// pgr4-nx (2026-12-09, A/B 549): a fast draw whose spec keep the draw before found holding (or made), with none of
+// what the keep's own test (sk_holds) reads changed since: the same keep (no answers made in between: the spec
+// generation), the same shaders' cache entries and depth-only answer, the same targets (their RB_COLOR_INFO format
+// and bias, which the answers read, move the surface epoch: renut_color_info_epoch), instancing, bound-fetch flag, A/B
+// word, colour mask and dims epoch. The keep holds without its test: its ten compares and the targets' colour words,
+// an out-of-line call at every fast draw (0.75 % of the line bench's render thread in e84). The words the answers read
+// keep their own test (g_spec_lines_seen). Under the fast-draw verify the test runs too (a differing EDRAM base alone is
+// counted, the answers' own check follows).
+REXCVAR_DEFINE_BOOL(renut_spec_held, true, "Renut",
+                    "Renut's renderer: the fast path's spec keep taken as holding without its test when the draw "
+                    "before found it holding and none of the test's inputs changed since. Exact. In-run A/B 549")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SpecHeldOn, ::banjo::renut_gpu::kDsSpecHeld)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SpecHeldOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_spec_held);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecHeld, on && banjo::renut_gpu::g_ab_off_plain != 549);
+}
+uint64_t g_spec_held = 0, g_spec_held_differ = 0;  // the 10 s line's (A/B 549)
 [[gnu::always_inline]] inline void SpecScalarsOf(const SharedConstants &sc, u32 out[kSpecScalars]) {
   out[0] = sc.tessellation[0];
-  for (u32 k = 0; k < 4; ++k)
+  for (u32 k = 0; k < 9; ++k)  // port 450: every slot FetchSpecWords reads (renut_fetch_spec_slots at most 9)
     out[1 + k] = sc.bound_fetch[k][3];
-  std::memcpy(out + 5, sc.user_clip_planes[0], 16);
-  std::memcpy(out + 9, &sc.resolution_scale, 4);
-  out[10] = sc.screen_space;
-  std::memcpy(out + 11, &sc.depth_remap[0], 4);
+  std::memcpy(out + 10, sc.user_clip_planes[0], 16);
+  std::memcpy(out + 14, &sc.resolution_scale, 4);
+  out[15] = sc.screen_space;
+  std::memcpy(out + 16, &sc.depth_remap[0], 4);
+  std::memcpy(out + 17, sc.pixel_origin, 8);  // ssasr-nx (2026-11-30, ssasr_gpu_pixel_origin_spec)
+  out[19] = sc.tessellation[3];               // ssasr-nx (2026-11-30, ssasr_gpu_base_index_spec)
+}
+// pgr4-nx (2026-12-09, renut_step_inputs_kept, A/B 551): the texel step words made again only when their inputs moved.
+// A kept spec answer whose texture lines were written made the step words again to compare them with its own
+// (SsasrTexelStepWords: two slot lookups a sampled fetch, in tables indexed by the descriptor slot: ~0.3 % of the line
+// bench's render thread in e84, misses mostly); with the 2D words and the heights word as they were then, the step words
+// are the same (the 3D words and the slots' sizes are compared already). Exact; under the fast-draw verify they are made
+// again and compared.
+REXCVAR_DEFINE_BOOL(renut_step_inputs_kept, false, "Renut",
+                    "OFF by default: no gain on the console (line bench e88: +0.17 %, se 0.05 %; ~9.5k step words "
+                    "kept a 10 s, too few). Renut's renderer: the kept spec answers' texel step words made again only "
+                    "when the 2D texture words or the heights word they read changed. Exact. In-run A/B 551")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(StepMemoOn, ::banjo::renut_gpu::kDsStepMemo)  // pgr4-nx (2026-12-09, the inlining pass)
+bool StepMemoOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_step_inputs_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsStepMemo, on && banjo::renut_gpu::g_ab_off_plain != 551);
+}
+// banjo_renut_fast_draw_verify: FastDrawLocked's config byte in the switch table when it has one (A/B 547), else the key.
+inline bool FastDrawVerifyOn() {
+  if (const uint8_t c = ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsFdlConfig])
+    return (c & 16) != 0;
+  static const bool verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
+  return verify;
+}
+uint64_t g_step_kept = 0, g_step_kept_differ = 0;  // the 10 s line's (A/B 551)
+[[gnu::always_inline]] inline u32 StepHeightsWord(const SharedConstants &sc) {
+  u32 heights;
+  std::memcpy(&heights, &sc.pad_1352[1], 4);  // the internal heights word (InternalHeightsWord)
+  return heights;
+}
+// The step words' inputs into the keep, when its step words are in use (bits 2-3 of [35]) for a pixel shader.
+[[gnu::always_inline]] inline void StepInputsKeep(const SpecKeep &k, const SharedConstants &sc) {
+  if (!((k.words.w[35] & 12u) && k.ps_entry)) {
+    k.step_known = false;
+    return;
+  }
+  for (u32 bits = k.ps_entry->textureFetchMask & 0xFFFFu; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    k.step_words[r] = sc.texture_indices[0][r];
+  }
+  k.step_heights = StepHeightsWord(sc);
+  k.step_known = true;
+}
+// Whether the step words' inputs are the keep's (then its step words are this draw's).
+[[gnu::always_inline]] inline bool StepInputsSame(const SpecKeep &k, const SharedConstants &sc) {
+  if (!k.step_known || StepHeightsWord(sc) != k.step_heights)
+    return false;
+  u32 d = 0;
+  for (u32 bits = k.ps_entry->textureFetchMask & 0xFFFFu; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    d |= sc.texture_indices[0][r] ^ k.step_words[r];
+  }
+  return d == 0;
+}
+void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]);
+// The keep's step words against this draw's (made again unless their inputs are the keep's); a match notes the inputs.
+// Inline: A/B 551's off half is then the compare as it was.
+[[gnu::always_inline]] inline bool StepWordsHold(const SpecKeep &k, const SharedConstants &sc) {
+  const bool memo = StepMemoOn();
+  const bool same_inputs = memo && StepInputsSame(k, sc);
+  if (same_inputs && !FastDrawVerifyOn()) {
+    ++g_step_kept;
+    return true;
+  }
+  u32 known[2];
+  SsasrTexelStepWords(sc, k.ps_entry->textureFetchMask, known);
+  const bool hold = known[0] == (k.words.w[35] >> 16) && known[1] == ((k.words.w[7] >> 11) & 0xFFFFu);
+  if (same_inputs && !hold) [[unlikely]] {
+    ++g_step_kept_differ;
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("renut_step_inputs_kept: the step words differ with their inputs the keep's ({:04X} {:04X} against "
+                "{:04X} {:04X})", known[0], known[1], k.words.w[35] >> 16, (k.words.w[7] >> 11) & 0xFFFFu);
+  }
+  if (hold && memo)
+    StepInputsKeep(k, sc);
+  return hold;
 }
 // The words read, kept with the answers made (fetches and memory_fetches set).
 [[gnu::noinline]] void SpecKeepInputs(SpecKeep &k, const SharedConstants &sc) {
@@ -8572,7 +12983,68 @@ void ForgetSpecKeepLocked() { g_spec_keep.valid = false; }
     k.slots[i] = sc.vertex_fetch_slots[64 + i] & 3u;
   }
   SpecScalarsOf(sc, k.scalars);
+  StepInputsKeep(k, sc);  // pgr4-nx (A/B 551): what the step words just made read
 }
+// ssasr-nx (2026-12-01, ssasr_gpu_texel_step_size / _rcp): bit r of out[0] (2D) / out[1] (3D): fetch constant r's word
+// of that dimension names a slot whose texel step size at the word's scale code is certain
+// (plume::Deko3DTexelStepSize, the slot's size as the texture size buffer has it) and at most 16384 (the GPU's
+// reciprocal table). Memoised by size, code and heights (the proof tries 17 reciprocals for each of two sizes).
+struct TexelStepMemo {
+  uint64_t key = ~0ull;
+  u32 heights = 0;
+  bool known = false;
+};
+TexelStepMemo g_texel_step_memo[256];
+bool TexelStepKnown(u32 slot, u32 code, u32 heights) {
+#if defined(PLUME_DEKO3D)
+  // pgr4-nx (2026-12-08, A/B 503): at scale code 0 the answer is the slot's sizes' test alone, kept with them.
+  if ((code & 7u) == 0 && DrawSmallKeepsOn() && banjo::renut_gpu::g_ab_off_plain != 503) {
+    // (Assigned once at the video's start, at the descriptor count: kept here, asked again until it has a size.)
+    static const uint8_t *ok = nullptr;
+    static u32 count = 0;
+    if (!count) [[unlikely]]
+      ok = Video::TextureSlotDimsOkLocked(count);
+    return slot < count && ok[slot];
+  }
+  const u32 *dims = Video::TextureSlotDimsLocked(slot);
+  if (!dims[0] || !dims[1] || dims[0] > 16384 || dims[1] > 16384)
+    return false;
+  if ((code & 7u) == 0)
+    return true;
+  const uint64_t key = uint64_t(dims[0]) | uint64_t(dims[1]) << 20 | uint64_t(code & 7u) << 40;
+  TexelStepMemo &m = g_texel_step_memo[(key * 0x9E3779B97F4A7C15ull) >> 56];
+  if (m.key == key && m.heights == heights)
+    return m.known;
+  u32 n[2];
+  m.known = plume::Deko3DTexelStepSize(dims[0], dims[1], code, heights, n) && n[0] <= 16384 && n[1] <= 16384;
+  m.key = key;
+  m.heights = heights;
+  return m.known;
+#else
+  (void)slot;
+  (void)code;
+  (void)heights;
+  return false;
+#endif
+}
+void SsasrTexelStepWords(const SharedConstants &sc, u32 ps_fetches, u32 out[2]) {
+  u32 heights;
+  std::memcpy(&heights, &sc.pad_1352[1], 4);  // the internal heights word (InternalHeightsWord)
+  out[0] = out[1] = 0;
+  for (u32 bits = ps_fetches & 0xFFFFu; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    for (u32 d = 0; d < 2; ++d) {
+      const u32 word = sc.texture_indices[d][r];
+      if (TexelStepKnown(word & 0xFFFFFu, (word >> 26) & 7u, heights))
+        out[d] |= 1u << r;
+    }
+  }
+}
+// pgr4-nx (2026-12-07, renut_spec_census, diagnostics): which of the words SpecInputsSame compares differ, as a mask:
+// bit 0 the texture words' bits, 1 the 3D words, 2 the sampler bits, 3 the memory fetches' byte order, 4 + j scalar j
+// (SpecScalarsOf: 0 tessellation[0], 1-9 bound_fetch[0-8][3], 10-13 clip plane 0, 14 resolution scale, 15 screen space,
+// 16 depth remap, 17-18 pixel origin, 19 tessellation[3]), 24 the bound fetch words, 25 the texel step words.
+[[gnu::cold, gnu::noinline]] u32 SpecWordsWhy(const SpecKeep &k, const SharedConstants &sc);
 [[gnu::noinline]] bool SpecInputsSame(const SpecKeep &k, const SharedConstants &sc) {
   u32 d = 0;
   for (u32 bits = k.fetches; bits; bits &= bits - 1) {
@@ -8589,7 +13061,104 @@ void ForgetSpecKeepLocked() { g_spec_keep.valid = false; }
   SpecScalarsOf(sc, now);
   for (u32 j = 0; j < kSpecScalars; ++j)
     d |= now[j] ^ k.scalars[j];
+  // ssasr-nx (2026-11-30): the bound fetch words read all sixteen entries and their slots' byte order: made again here
+  // (they read only those) and compared with the kept ones.
+  if (d == 0 && k.bound_fetches) {
+    u32 bound[16] = {}, types_hi[12] = {};
+    BoundSpecWords(sc, k.ab, bound, types_hi);
+    if (!SameBytes<sizeof(bound)>(bound, k.fetch.bound) || !SameBytes<sizeof(types_hi)>(types_hi, k.fetch.types_hi))
+      return false;
+  }
+  // ssasr-nx (2026-12-01, ssasr_gpu_texel_step_size / _rcp): the step words read the 2D words' slots (not compared
+  // above) and the heights: made again and compared with the kept ones.
+  if (d == 0 && (k.words.w[35] & 12u) && k.ps_entry && !StepWordsHold(k, sc))  // pgr4-nx (A/B 551)
+    return false;
   return d == 0;
+}
+// pgr4-nx (2026-12-07, renut_spec_bound_only, A/B 495): SpecInputsSame's compares with the bound fetch words apart:
+// kSpecSame, kSpecBoundOnly (every word but the bound fetch words and their types 4-15 the same), or kSpecDiffer.
+// The console's Tokyo race (run e16, renut_spec_census) made the answers again ~60k times a 10 s for other words read,
+// ~95 % of them the bound fetch words alone (meshes of one shader pair with other strides, offsets or slots).
+enum : u32 { kSpecDiffer = 0, kSpecSame = 1, kSpecBoundOnly = 2 };
+[[gnu::noinline]] u32 SpecInputsCompare(const SpecKeep &k, const SharedConstants &sc, u32 lines) {
+  // pgr4-nx (A/B 498): 'lines', the lines written since the answers were last found to hold (all: every group).
+  u32 d = 0;
+  const bool texture_lines = (lines & kSpecTextureLines) != 0, slot_lines = (lines & kSpecSlotLines) != 0;
+  for (u32 bits = texture_lines ? k.fetches : 0u; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    d |= ((sc.texture_indices[0][r] & kSpecTextureBits) ^ k.tex0[r]) | (sc.texture_indices[1][r] ^ k.tex1[r]) |
+         ((sc.texture_indices[2][r] & kSpecTextureBits) ^ k.tex2[r]) |
+         ((sc.sampler_indices[r] & kSpecSamplerBits) ^ k.sampler[r]);
+  }
+  for (u32 bits = slot_lines ? k.memory_fetches : 0u; bits; bits &= bits - 1) {
+    const u32 i = u32(std::countr_zero(bits));
+    d |= (sc.vertex_fetch_slots[64 + i] & 3u) ^ k.slots[i];
+  }
+  if (lines & kSpecScalarLines) {
+    u32 now[kSpecScalars];
+    SpecScalarsOf(sc, now);
+    for (u32 j = 0; j < kSpecScalars; ++j)
+      d |= now[j] ^ k.scalars[j];
+  }
+  if (d != 0)
+    return kSpecDiffer;
+  if (texture_lines && (k.words.w[35] & 12u) && k.ps_entry && !StepWordsHold(k, sc))  // pgr4-nx (A/B 551)
+    return kSpecDiffer;
+  if (k.bound_fetches && (lines & (kSpecBoundLines | kSpecSlotLines))) {
+    u32 bound[16] = {}, types_hi[12] = {};
+    BoundSpecWords(sc, k.ab, bound, types_hi);
+    if (!SameBytes<sizeof(bound)>(bound, k.fetch.bound) || !SameBytes<sizeof(types_hi)>(types_hi, k.fetch.types_hi))
+      return kSpecBoundOnly;
+  }
+  return kSpecSame;
+}
+REXCVAR_DEFINE_BOOL(renut_spec_bound_only, true, "Renut",
+                    "Renut's renderer: when the only words the fast path's kept spec answers read that changed are the "
+                    "vertex shader's bound fetch words (strides, offsets, slots, byte order, types 4-15), only the "
+                    "fetch answers are made again (FetchSpecWords); the others (plain fetches, clip bit, the spec words) "
+                    "read none of them and are kept. Exact. false: every answer made again, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SpecBoundOnlyOn, ::banjo::renut_gpu::kDsSpecBoundOnlyOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SpecBoundOnlyOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_spec_bound_only);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSpecBoundOnlyOn, on && banjo::renut_gpu::g_ab_off_plain != 495);  // A/B 495
+}
+uint64_t g_spec_bound_only = 0;  // the 10 s line's
+u32 SpecWordsWhy(const SpecKeep &k, const SharedConstants &sc) {
+  u32 why = 0;
+  for (u32 bits = k.fetches; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    if (((sc.texture_indices[0][r] & kSpecTextureBits) ^ k.tex0[r]) |
+        ((sc.texture_indices[2][r] & kSpecTextureBits) ^ k.tex2[r]))
+      why |= 1u;
+    if (sc.texture_indices[1][r] != k.tex1[r])
+      why |= 2u;
+    if ((sc.sampler_indices[r] & kSpecSamplerBits) != k.sampler[r])
+      why |= 4u;
+  }
+  for (u32 bits = k.memory_fetches; bits; bits &= bits - 1) {
+    const u32 i = u32(std::countr_zero(bits));
+    if ((sc.vertex_fetch_slots[64 + i] & 3u) != k.slots[i])
+      why |= 8u;
+  }
+  u32 now[kSpecScalars];
+  SpecScalarsOf(sc, now);
+  for (u32 j = 0; j < kSpecScalars; ++j)
+    if (now[j] != k.scalars[j])
+      why |= 16u << j;
+  if (k.bound_fetches) {
+    u32 bound[16] = {}, types_hi[12] = {};
+    BoundSpecWords(sc, k.ab, bound, types_hi);
+    if (!SameBytes<sizeof(bound)>(bound, k.fetch.bound) || !SameBytes<sizeof(types_hi)>(types_hi, k.fetch.types_hi))
+      why |= 1u << 24;
+  }
+  if ((k.words.w[35] & 12u) && k.ps_entry) {
+    u32 known[2];
+    SsasrTexelStepWords(sc, k.ps_entry->textureFetchMask, known);
+    if (known[0] != (k.words.w[35] >> 16) || known[1] != ((k.words.w[7] >> 11) & 0xFFFFu))
+      why |= 1u << 25;
+  }
+  return why;
 }
 // sasrt-nx (2026-11-08, sasrt_gpu_export_format_spec): [8]-[11] (cold: export shaders only).
 [[gnu::noinline]] void SasrtExportFormatWords(SasrtSpecWords &s, const ShaderCacheEntry &vs, const FloatConstants &vsc) {
@@ -8618,7 +13187,11 @@ void ForgetSpecKeepLocked() { g_spec_keep.valid = false; }
       continue;
     }
     s.w[8] |= 1u << r;
-    s.w[9 + n++] = z;
+    // fable2-nx (2026-11-20, the compile storm): only the bits the export reads (shader_common.h memExport: the endian
+    // 0-2, the format 8-13, the number format 16-18; the rest of the word is not read). Fable 2's z words differ draw by
+    // draw in the bits nothing reads (0x4B0724AA, 0x4B07E6A2, ...), and each value compiled the 420 KB export shader
+    // c1e1cfbaa4ecf8ae again, blocking (deko3d.log 2026-11-20: 60 compiles of it in one session).
+    s.w[9 + n++] = z & 0x00073F07u;
     sasrt::gpu_round::Count(sasrt::gpu_round::kExportFmtSpec);
   }
 }
@@ -8632,9 +13205,10 @@ REXCVAR_DEFINE_BOOL(asura_renut_fixed16_bias, false, "Banjo/Renut",
                     "them, in the draw and in a biased resolve. Needs the GLSL package made with "
                     "ASURA_GLSL_FIXED16_BIAS=1. false: as before. Read at start")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
-inline bool AsuraFixed16BiasOn() {
+RENUT_SWITCH_HOT(AsuraFixed16BiasOn, ::banjo::renut_gpu::kDsAsuraFixed16BiasOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool AsuraFixed16BiasOn_slow_() {
   static const bool on = REXCVAR_GET(asura_renut_fixed16_bias);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsAsuraFixed16BiasOn, on);
 }
 // A 16-bit fixed-point colour target: as the header made it (sasrt_fixed16), or with the key by RB_COLOR_INFO format 4
 // or 5.
@@ -8648,13 +13222,199 @@ inline bool IsFixed16Surface(const HostSurface *s) {
   const u32 cf = (u32(s->color_info_word) >> 16) & 0xFu;
   return cf == 4u || cf == 5u;
 }
+// ssasr-nx (2026-11-30, the shader census; A/B 306): sasrt_gpu_fetch_conversion_spec and _exp_3d_spec for fetch
+// constants 8-15 as well. SSASR's pixel shaders read fetch constant 12 (its stacked shadow texture, sampled about 25 times
+// a pixel) and 14-15, and each sample chose among the sign, gamma and exponent conversions at run time: 5,799 of its
+// 6,337 pixel shaders. With the draw's words as constants (1308-1315, 1324-1331, 1340-1347; tools/deko3d_glsl_opt.py pass
+// fetchconv), the race's heaviest shaders compile to 29-37 % fewer instructions (uam, their console variants). The same
+// operations on the same values: the same pixels.
+REXCVAR_DEFINE_BOOL(ssasr_gpu_fetch_conversion_hi, true, "SSASR/GPU",
+                    "deko3d renderer: fetch constants 8-15's sign, gamma and exponent words as constants of the draw "
+                    "(1308-1347), as sasrt_gpu_fetch_conversion_spec and sasrt_gpu_fetch_exp_3d_spec do for 0-7 (same "
+                    "pixels; A/B 306). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SsasrFetchConvHiOn, ::banjo::renut_gpu::kDsSsasrFetchConvHiOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SsasrFetchConvHiOn_slow_() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_fetch_conversion_hi);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSsasrFetchConvHiOn, on && banjo::renut_gpu::g_ab_off_plain != 306 && banjo::renut_gpu::g_ab_off_plain != 316);
+}
+// ssasr-nx (2026-11-30, the shader census; A/B 307): each fetch's resolution scale code as a constant of the draw. A
+// texture word's bits 26-28 say how its guest size relates to the image's (render targets drawn at the internal
+// resolution); the shaders turn the code into a factor through a seven-way select at every fetch, for the half-texel
+// offset and the size. sasrt_gpu_one_x folds them only for a draw at exactly 1x, never at SSASR's 612 / 837 lines (nor
+// in any port at another resolution than its game's). With the codes of fetch constants 0-15 as constants (1350-1355;
+// tools/deko3d_glsl_opt.py pass scalespec) each select folds: the race's heaviest shaders 16-20 % fewer instructions
+// (uam, their console variants), some fewer registers. The same values: the same pixels.
+// Port 545 (2026-12-03, the user through pgr3-nx's session: "turn off the two small shader optimisations that made
+// PGR3's render thread worse"): off by default. PGR3's console, in-run A/B pairs against two no-op controls (targets 1
+// and 509, within 0.07 ms render / 0.04 ms GPU): on a still start grid, off minus on = render -0.31 ms and GPU -0.76 ms
+// (off faster on both); in a race, no gain measured. With it off, sasrt_gpu_one_x still folds the codes at 1x, and
+// ssasr_gpu_size_roundtrip (pass sizert) works where that says the code is 0. docs/off-by-default.md, 3a.
+REXCVAR_DEFINE_BOOL(ssasr_gpu_fetch_scale_spec, false, "SSASR/GPU",
+                    "deko3d renderer: fetch constants 0-15's texture scale codes (2D, 3D and cube words) as constants "
+                    "of the draw (1350-1355), at any resolution (sasrt_gpu_one_x folds them at 1x only); same pixels "
+                    "(A/B 307). Off by default since port 545 (PGR3's console: render -0.31 ms and GPU -0.76 ms a frame "
+                    "with it off, no gain in a race). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SsasrScaleSpecOn, ::banjo::renut_gpu::kDsSsasrScaleSpecOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SsasrScaleSpecOn_slow_() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_fetch_scale_spec);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSsasrScaleSpecOn, on && banjo::renut_gpu::g_ab_off_plain != 307 && banjo::renut_gpu::g_ab_off_plain != 316);
+}
+// ssasr-nx (2026-11-30, the shader census; A/B 312): a fetch's texel step divides by the texture's size at the draw's
+// scale, `uvec2(roundEven(vec2(SIZE) / factor))` back to float: two conversions each way and a round a fetch constant.
+// banjo-nx's onexsize drops that round trip at 1x for one of the translator's forms; most fetches (2D from a uvec3 size,
+// stacked, 3D: 130,000 places) kept it, in the race's 1x variants too. Where the scale code is known 0 (1x, or
+// ssasr_gpu_fetch_scale_spec's word) the factor is 1.0 and the round trip gives the float size back for every size, so
+// tools/deko3d_glsl_opt.py pass sizert uses the float size there: the same values. Constant 1360 bit 0 keeps it (off).
+REXCVAR_DEFINE_BOOL(ssasr_gpu_size_roundtrip, true, "SSASR/GPU",
+                    "deko3d renderer: a texel step's float size without its integer round trip where the texture's scale "
+                    "code is known 0 (same pixels; A/B 312). false: the round trip kept (pixel constant 1360 = 1)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(SsasrSizeRoundTripOn, ::banjo::renut_gpu::kDsSsasrSizeRoundTripOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SsasrSizeRoundTripOn_slow_() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_size_roundtrip);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSsasrSizeRoundTripOn, on && banjo::renut_gpu::g_ab_off_plain != 312 && banjo::renut_gpu::g_ab_off_plain != 316);
+}
+// ssasr-nx (2026-11-30, the shader census; A/B 313): the translator's pixel position (the Xenos VPOS input, read by
+// 1,905 of SSASR's pixel shaders) subtracts the draw's pixel origin (pixel_origin: a draw predicated to one tile has the
+// tile's corner), (0, 0) for every other draw. Constant 1378 = 1 says so (tools/deko3d_glsl_opt.py pass porigin): x -
+// 0.0 is x for every x, so the subtractions go. About one instruction a variant that reads it.
+REXCVAR_DEFINE_BOOL(ssasr_gpu_pixel_origin_spec, true, "SSASR/GPU",
+                    "deko3d renderer: a draw's pixel origin known (0, 0) in its pixel shader (constant 1378; same "
+                    "pixels, A/B 313). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ssasr-nx (2026-11-30, the shader census; A/B 314): the word the host vertex index lacks of the guest's
+// (tessellation[3]: the first vertex of a draw without indices) is 0 in most draws; constant 1377 bit 0 says so to the
+// vertex shaders that add it (60 of them, the memory-fetch ones among them; pass vfetch). Exact: + 0u.
+REXCVAR_DEFINE_BOOL(ssasr_gpu_base_index_spec, true, "SSASR/GPU",
+                    "deko3d renderer: the host vertex index's offset known 0 in the vertex shader (constant 1377 bit 0; "
+                    "same vertices, A/B 314). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ssasr-nx (2026-12-01, the Sunshine Tour shader work; the user: "do 1 and 4 ... also come up with 3 other exact ones to
+// do with translator overhead"): five more of Renut's run-time reads as the draw's constants, each exact, each its own
+// switch and A/B (330-334; 335 all five).
+// - 330 ssasr_gpu_stack_layers_spec: a stacked texture's layer count (the 2D array's layers, Video::TextureSlotDimsLocked
+//   of its 3D word's slot), a power of two up to 64, for fetch constants 8-15 (the race's stacked shadow texture is 12):
+//   constant 1400, 3 bits a fetch constant (log2 + 1; 0 read at run time). The layer arithmetic (layers times the
+//   coordinate, floors, the wrap's division, the clamp to layers - 1) then folds: with a power of two every product and
+//   quotient of it is exact, so the GPU's own (FMUL, MUFU.RCP of a power of two) give what the compiler's folding does.
+//   Pass layers.
+// - 331 ssasr_gpu_flt_max_neg: the Xenos clamps' lower bound -FLT_MAX read from the shared block (pad_1512[1], every draw)
+//   instead of negated in the shader: a register held across the shader and an instruction. Constant 1403. Pass fltneg.
+// - 332 ssasr_gpu_texel_step_size (off since port 545: PGR3's console, off minus on on the grid, render -0.24 ms and GPU
+//   -0.80 ms; nothing in a race): a fetch's texel step at a scaled texture's size (Renut's
+//   uvec2(roundEven(vec2(size) / factor)): conversions both ways, a reciprocal, the code's select) from the texture size
+//   buffer's entry 64 + k, which plume computes per draw (plume::Deko3DTexelStepSize) where this draw's spec word says
+//   it is certain: constant 1401 (2D words) / 1402 (3D words), bit r for fetch constant r (SsasrTexelStepWords), and
+//   1404 = 1. Pass scaledsize.
+// - 333 ssasr_gpu_texel_step_rcp: the texel step's K / size as K times the GPU's own reciprocal of the size (the table
+//   the GPU made at start, backend/video.cpp RequestRcpTableLocked), where 1401 / 1402 say the size is certain:
+//   constant 1405 = 1. Pass rcptab.
+// - 334 ssasr_gpu_preshader: the pixel shader's uniform-only arithmetic that a CPU makes bit for bit (adds, compares,
+//   conversions, floors: no products that the GPU may fuse, no reciprocals) made once a draw: constant 1406 = 1.
+//   Port 532 (2026-12-03, the user: "turn these off by default ... these make render thread more expensive but reduce
+//   gpu workload"): off, with 336 (ssasr_gpu_preshader_rcp) below. PGR3's console: con97, no GPU time saved and the
+//   render thread 1.5 ms a frame more; 336 on the grid, the render thread 0.51 ms more (PushPreshaderLocked). A
+//   GPU-bound port whose render thread has room turns them on in its own toml (docs/off-by-default.md, 3a).
+REXCVAR_DEFINE_BOOL(ssasr_gpu_stack_layers_spec, true, "SSASR/GPU",
+                    "deko3d renderer: a stacked texture's layer count (a power of two) as its pixel shader's constant "
+                    "(1400; same pixels, A/B 330). false: read at run time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_flt_max_neg, true, "SSASR/GPU",
+                    "deko3d renderer: the Xenos clamps' -FLT_MAX read from the shared constants, not negated in the "
+                    "shader (constant 1403; same pixels, A/B 331). false: negated as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_texel_step_size, false, "SSASR/GPU",
+                    "deko3d renderer: a fetch's texel step size at a scaled texture's size made on the CPU where it is "
+                    "certain (constants 1401, 1402, 1404; same pixels, A/B 332). Off by default since port 545 (PGR3's "
+                    "console: render -0.24 ms and GPU -0.80 ms a frame with it off, no gain in a race; "
+                    "ssasr_gpu_texel_step_rcp, A/B 333, still on, sets the same certain-size words 1401 / 1402 itself). "
+                    "false: made in the shader")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_texel_step_rcp, true, "SSASR/GPU",
+                    "deko3d renderer: a fetch's texel step divided as the GPU's own reciprocal of the size (a table the "
+                    "GPU makes at start; constant 1405; same pixels, A/B 333). false: divided in the shader")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(ssasr_gpu_preshader, false, "SSASR/GPU",
+                    "deko3d renderer: a pixel shader's exact uniform-only arithmetic made once a draw on the CPU "
+                    "(constant 1406; same pixels, A/B 334). Off by default since port 532: it moves GPU work to the "
+                    "render thread (PGR3's console: render thread +1.5 ms a frame, no GPU time saved). false: made at "
+                    "every pixel")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline bool SsasrSunOn(bool cvar, int ab) {
+  return cvar && banjo::renut_gpu::g_ab_off_plain != ab && banjo::renut_gpu::g_ab_off_plain != 335;
+}
+[[gnu::always_inline]] inline bool SsasrStackLayersOn() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_stack_layers_spec);
+  return SsasrSunOn(on, 330);
+}
+[[gnu::always_inline]] inline bool SsasrFltNegOn() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_flt_max_neg);
+  return SsasrSunOn(on, 331);
+}
+[[gnu::always_inline]] inline bool SsasrTexelStepSizeOn() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_texel_step_size);
+  return SsasrSunOn(on, 332);
+}
+[[gnu::always_inline]] inline bool SsasrTexelStepRcpOn() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_texel_step_rcp);
+#if defined(PLUME_DEKO3D)
+  return SsasrSunOn(on, 333) && plume::Deko3DRcpTableCount() >= 16384;
+#else
+  return false && on;
+#endif
+}
+// ssasr-nx (2026-12-01; the user: "Add the census"): how often the Xenos clamps of reciprocals change a value (off):
+// constant 1409 = 1 in every pixel shader (tools/deko3d_glsl_opt.py pass clampcensus: a pixel where one did painted
+// cyan) and the preshader's own count of its FLT_MAX clamps that did (PushPreshaderLocked; every 10 s).
+REXCVAR_DEFINE_BOOL(ssasr_diag_clamp_census, false, "SSASR/GPU",
+                    "Diagnostic: where the Xenos FLT_MAX clamps of reciprocals change a value: such pixels painted cyan "
+                    "(constant 1409) and the preshader's clamps counted (a [ssasr] line every 10 s)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool SsasrClampCensusOn() { return REXCVAR_GET(ssasr_diag_clamp_census); }
+// The check of the five (off): constant 1407 = 1 in every pixel shader: where an item is on, both values made, the
+// shader's used and the pixel painted magenta when any bit differs (tools/deko3d_glsl_opt.py _sun_sel). For a test run.
+REXCVAR_DEFINE_BOOL(ssasr_gpu_sun_verify, false, "SSASR/GPU",
+                    "Diagnostic: the Sunshine Tour shader items (A/B 330-334) checked on the GPU: a pixel where an "
+                    "item's value differs from the shader's own is painted magenta (constant 1407)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ssasr-nx (2026-12-01, the second set; A/B 336): the preshader's reciprocals and min / max against constants (pass
+// preshader's prx=, constant 1408), once the GPU's reciprocal model is in and checked (plume::Deko3DRcpModelReady).
+REXCVAR_DEFINE_BOOL(ssasr_gpu_preshader_rcp, false, "SSASR/GPU",
+                    "deko3d renderer: a pixel shader's uniform reciprocals and min / max against constants made once a "
+                    "draw on the CPU, from the GPU's own reciprocals (constant 1408; same pixels, A/B 336). Off by "
+                    "default since port 532: it moves GPU work to the render thread (PGR3's grid: render thread +0.51 "
+                    "ms a frame)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool SsasrPreshaderRcpOn() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_preshader_rcp);
+#if defined(PLUME_DEKO3D)
+  return on && banjo::renut_gpu::g_ab_off_plain != 336 && banjo::renut_gpu::g_ab_off_plain != 341 &&
+         plume::Deko3DRcpModelReady();
+#else
+  return false && on;
+#endif
+}
+bool SsasrPreshaderOn() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_preshader);
+  return SsasrSunOn(on, 334);
+}
+}  // namespace
+// Port 532: whether the reciprocal model is made at start (backend/video.cpp RequestRcpTableLocked: 2^23 significands,
+// a 32 MB readback). With ssasr_gpu_preshader_rcp off (the default since port 532) nothing reads it.
+bool PreshaderRcpWanted() {
+  static const bool on = REXCVAR_GET(ssasr_gpu_preshader_rcp);
+  return on;
+}
+namespace {
 [[gnu::always_inline]] inline SasrtSpecWords SasrtSpecWordsOf(const SharedConstants &sc, const ShaderCacheEntry *vs_entry,
                                                               const ShaderCacheEntry *ps_entry,
                                                               const FloatConstants *vsc = nullptr,
                                                               const Targets *targets = nullptr,
                                                               u32 color_mask = 0xFFFFu) {  // asura-nx
   SasrtSpecWords s{};
-  if (!IsDeko3D())
+  if (!IsDeko3DSw())
     return s;
   // dishonored-nx (2026-10-31, dishonored_renut_clamp_7e3; port 106): [7] bits 28-31, colour target i a
   // 2_10_10_10_FLOAT (7e3) one with colour exponent bias 0 (RB_COLOR_INFO format 3, or 12,
@@ -8780,7 +13540,8 @@ inline bool IsFixed16Surface(const HostSurface *s) {
     for (u32 bits = ps_entry->textureFetchMask & 0xFFu; bits; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
       const u32 sampler = sc.sampler_indices[r], word = sc.texture_indices[0][r];
-      const u32 field = 0x8000u | ((sampler >> 16) & 15u) | ((sampler >> 13) & 7u) << 4 | ((word >> 20) & 63u) << 7;
+      const u32 field = 0x8000u | ((sampler >> 16) & 15u) | ((sampler >> 13) & 7u) << 4 | ((word >> 20) & 63u) << 7 |
+                        ((sampler & 0x1FE0u) ? 0x2000u : 0u);  // port 569: an integer range (bit 13)
       s.w[12 + r / 2] |= field << (16 * (r & 1));
     }
   }
@@ -8792,6 +13553,90 @@ inline bool IsFixed16Surface(const HostSurface *s) {
       s.w[18 + r / 4] |= (0x80u | ((sc.texture_indices[2][r] >> 20) & 63u)) << (8 * (r & 3));
     }
   }
+  // ssasr-nx (2026-11-30, ssasr_gpu_fetch_conversion_hi): [20]-[27], fetch constants 8-15 as [12]-[19] hold 0-7.
+  if (ps_entry && (ps_entry->textureFetchMask & 0xFF00u) && SsasrFetchConvHiOn()) {
+    const u32 hi = ps_entry->textureFetchMask & 0xFF00u;
+    if (On(sasrt::gpu_round::kFetchConvSpec)) {
+      for (u32 bits = hi; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits)), k = r - 8;
+        const u32 sampler = sc.sampler_indices[r], word = sc.texture_indices[0][r];
+        const u32 field = 0x8000u | ((sampler >> 16) & 15u) | ((sampler >> 13) & 7u) << 4 | ((word >> 20) & 63u) << 7 |
+                          ((sampler & 0x1FE0u) ? 0x2000u : 0u);  // port 569: an integer range (bit 13)
+        s.w[20 + k / 2] |= field << (16 * (k & 1));
+      }
+    }
+    if (On(sasrt::gpu_round::kFetchExpSpec)) {
+      for (u32 bits = hi; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits)), k = r - 8;
+        s.w[24 + k / 4] |= (0x80u | ((sc.texture_indices[1][r] >> 20) & 63u)) << (8 * (k & 3));
+        s.w[26 + k / 4] |= (0x80u | ((sc.texture_indices[2][r] >> 20) & 63u)) << (8 * (k & 3));
+      }
+    }
+  }
+  // ssasr-nx (2026-11-30, ssasr_gpu_fetch_scale_spec): [28]-[33], the scale codes of fetch constants 0-15's 2D, 3D and
+  // cube words (4 bits each: 8 | the code). Known only for the codes whose factor the shader then divides by exactly as
+  // before: 0 (1.0), 3 (2.0), 5 (4.0) and 4 / 6 (the heights over 720 from the constant buffer, still read at run time);
+  // codes 1, 2 and 7 (2/3, 3/2, 4/3) stay read at run time, so a reciprocal the compiler would fold never replaces the
+  // GPU's own.
+  if (ps_entry && (ps_entry->textureFetchMask & 0xFFFFu) && SsasrScaleSpecOn()) {
+    constexpr u32 kExactCodes = (1u << 0) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6);
+    for (u32 bits = ps_entry->textureFetchMask & 0xFFFFu; bits; bits &= bits - 1) {
+      const u32 r = u32(std::countr_zero(bits)), shift = 4 * (r & 7);
+      for (u32 d = 0; d < 3; ++d) {
+        const u32 code = (sc.texture_indices[d][r] >> 26) & 7u;
+        if (kExactCodes >> code & 1u)
+          s.w[28 + 2 * d + r / 8] |= (8u | code) << shift;
+      }
+    }
+  }
+  // ssasr-nx (2026-11-30, ssasr_gpu_size_roundtrip): [34] bit 0, the pixel shader's constant 1360 in the off half.
+  if (ps_entry && (ps_entry->textureFetchMask & 0xFFFFu) && !SsasrSizeRoundTripOn())
+    s.w[34] |= 1u;
+  // ssasr-nx (2026-11-30, ssasr_gpu_pixel_origin_spec): [34] bit 2 (constant 1378), the pixel origin is (0, 0).
+  static const bool origin_on = REXCVAR_GET(ssasr_gpu_pixel_origin_spec);
+  if (ps_entry && origin_on && banjo::renut_gpu::g_ab_off_plain != 313 && banjo::renut_gpu::g_ab_off_plain != 316 &&
+      sc.pixel_origin[0] == 0.0f &&
+      sc.pixel_origin[1] == 0.0f && !std::signbit(sc.pixel_origin[0]) && !std::signbit(sc.pixel_origin[1]))
+    s.w[34] |= 4u;
+  // ssasr-nx (2026-11-30, ssasr_gpu_base_index_spec): [35] bit 0, the vertex shader's constant 1377: tessellation[3] is 0.
+  static const bool base_on = REXCVAR_GET(ssasr_gpu_base_index_spec);
+  if (vs_entry && base_on && banjo::renut_gpu::g_ab_off_plain != 314 && banjo::renut_gpu::g_ab_off_plain != 316 &&
+      sc.tessellation[3] == 0)
+    s.w[35] |= 1u;
+#if defined(PLUME_DEKO3D)
+  // ssasr-nx (2026-12-01, the Sunshine Tour shader work; A/B 330-334): [34] bits 8-31 (1400), [35] bits 1-4 (1403-1406)
+  // and 16-31 (1401), [7] bits 11-26 (1402).
+  if (ps_entry && (ps_entry->textureFetchMask & 0xFF00u) && SsasrStackLayersOn()) {
+    for (u32 bits = ps_entry->textureFetchMask & 0xFF00u; bits; bits &= bits - 1) {
+      const u32 r = u32(std::countr_zero(bits));
+      const u32 word = sc.texture_indices[1][r];
+      if (word == kNullTexture3DSlot || !(word >> 31))
+        continue;  // not a stacked texture
+      const u32 layers = Video::TextureSlotDimsLocked(word & 0xFFFFFu)[2];
+      if (layers && layers <= 64 && !(layers & (layers - 1)))
+        s.w[34] |= (u32(std::countr_zero(layers)) + 1u) << (8 + 3 * (r - 8));
+    }
+  }
+  if ((ps_entry || vs_entry) && SsasrFltNegOn())
+    s.w[35] |= 2u;
+  const bool step_size = ps_entry && SsasrTexelStepSizeOn(), step_rcp = ps_entry && SsasrTexelStepRcpOn();
+  if (step_size || step_rcp) {
+    u32 known[2];
+    SsasrTexelStepWords(sc, ps_entry->textureFetchMask, known);
+    s.w[35] |= known[0] << 16 | (step_size ? 4u : 0u) | (step_rcp ? 8u : 0u);
+    s.w[7] |= known[1] << 11;
+  }
+  if (ps_entry && SsasrPreshaderOn())
+    s.w[35] |= 16u;
+  if (ps_entry && SsasrPreshaderRcpOn())
+    s.w[35] |= 64u;  // 1408 (the second set)
+  static const bool sun_verify = REXCVAR_GET(ssasr_gpu_sun_verify);
+  if (ps_entry && sun_verify)
+    s.w[35] |= 32u;  // 1407
+  static const bool clamp_census = REXCVAR_GET(ssasr_diag_clamp_census);
+  if (ps_entry && clamp_census)
+    s.w[35] |= 128u;  // 1409
+#endif
   return s;
 }
 
@@ -8802,6 +13647,10 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   std::memset(&key, 0, sizeof(key));
   std::memcpy(key.fetch_types, fetch_spec.types, sizeof(key.fetch_types));  // banjo-nx (banjo_gpu_fetch_spec)
   key.tess_kind = fetch_spec.kind;
+  static_assert(sizeof(key.bound_fetch_words) == sizeof(fetch_spec.bound) &&
+                sizeof(key.fetch_types_hi) == sizeof(fetch_spec.types_hi));
+  std::memcpy(key.bound_fetch_words, fetch_spec.bound, sizeof(key.bound_fetch_words));  // ssasr-nx (2026-11-30)
+  std::memcpy(key.fetch_types_hi, fetch_spec.types_hi, sizeof(key.fetch_types_hi));
   // banjo-nx (banjo_gpu_bool_spec): the draw's values of the bools its shaders specialise (the same words the shaders
   // read at run time, SharedConstants.booleans).
   if (banjo::renut_gpu::BoolSpecOn()) {
@@ -8917,7 +13766,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   // banjo-nx (banjo_deko3d_alpha_spec, 2026-10-18): the alpha test's function as the pixel shader's constant 903 (+1):
   // without the test (7) no compare and no discard, and the GPU tests depth before the pixel shader.
   if (ps && (banjo::renut_gpu::AlphaSpecOn() ||
-             (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kAlphaSpec))))  // sasrt-nx (2026-11-08)
+             (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kAlphaSpec))))  // sasrt-nx (2026-11-08)
     key.alpha_func = alpha_test_func + 1;
   // banjo-nx (2026-10-20, in-run A/B targets 15 / 16): in the off half of banjo_deko3d_light_branch's or
   // banjo_deko3d_gpr32's A/B the pipelines are built without its constant (911 / 910): keys of their own (reserved
@@ -9050,6 +13899,77 @@ struct SlotExports {
   uint64_t used = 0;
 };
 SlotExports g_exports[kFramesInFlight];
+
+// Port 408 (2026-11-30; Fable 2 NX, github.com/Ad0ky/Fable-2-Recomp Fable2NX c9217e51, its heap corruption fixes of
+// 2026-11-20; renut_export_changed_words): a memory export window is the game's whole stream (its element count times
+// the element size), seeded when the export is recorded and written back a frame or more later. Written back whole, it
+// put the seed's bytes back over whatever the CPU wrote inside the range in between (Fable 2's heap allocated blocks
+// there: their headers overwritten, a crash). Here each fresh window's seed is kept (by its offset in the slot's export
+// buffer) and the write-back writes only the words the GPU changed from it; the others keep what the CPU put there, as
+// on the console, where an export writes only the words it writes. The seed is the one the GPU starts from: guest
+// memory now with the still-pending windows that cover it laid over (SeedFromPendingExportsLocked seeds from those on
+// the GPU; comparing with guest memory alone took the older window's stale bytes for the GPU's and wrote them back).
+// A window with no kept seed (one rewritten in place) is written whole, as before.
+REXCVAR_DEFINE_BOOL(renut_export_changed_words, true, "Renut",
+                    "A memory export's write-back to guest memory writes only the words the GPU changed from the "
+                    "window's seed, keeping what the CPU wrote in the range since (Fable 2 NX's heap corruption). "
+                    "false: the whole window, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool ExportChangedWordsOn() {
+  static const bool on = REXCVAR_GET(renut_export_changed_words);
+  return on;
+}
+std::unordered_map<uint64_t, std::vector<u8>> g_export_snapshots[kFramesInFlight];
+uint64_t g_export_bytes_kept = 0, g_export_bytes_written = 0, g_export_whole_writes = 0;
+// sasrt-nx (2026-12-03, sasrt_export_cpu_wins): the windows not written back because the CPU had changed them since
+// their seed, and their bytes.
+uint64_t g_export_windows_dropped = 0, g_export_cpu_kept = 0;
+// sasrt-nx (2026-12-03), SASRT's frames-ahead-1 crash (console, Ocean View, 2.5 min in): sub_827866E0 read a game
+// object's "pointer" at physical 0x16C4AE80 that held float triples (-63.7, -136.5, -77.3, ...: exported skinned
+// positions, stride 12), beside the per-frame dynamic vertex allocations the skinning exports write. The write-back
+// comes when the slot's fence is waited, a frame or more after the draw (two with frames ahead 1); the D3D fence
+// the game waits completes when the render thread has read the work, before that, so the game had freed the
+// memory and handed it to an object, and the old results went over it. Port 408's word rule did not catch it: the
+// new owner's zero-initialised fields matched the seed's zeros. So: if the CPU changed any word of a window since
+// its seed, the memory is the CPU's again (reused, or the next frame's) and none of the late results is written;
+// the next frame's export makes its own. In SASRT's race about half the windows (3,000 of 6,000 a 10 s) are
+// dropped so, with the picture right and no crash in 10 minutes at frames ahead 1.
+// The exact alternative is banjo_fence_waits_exports (the D3D fence waits for the write-back): it stalls the
+// render thread at every fence.
+REXCVAR_DEFINE_BOOL(sasrt_export_cpu_wins, false, "Banjo/Enhancements",
+                    "A memory export's write-back is dropped whole when the CPU changed any word of its window "
+                    "since the export's seed: on the console the GPU's write came during the frame, before the game "
+                    "freed and reused the memory; here it comes a frame or two later (SASRT's frames-ahead-1 crash: "
+                    "a game object's pointer overwritten with exported positions). false: port 408's words")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+inline bool SasrtExportCpuWinsOn() {
+  static const bool on = REXCVAR_GET(sasrt_export_cpu_wins);
+  return on;
+}
+
+// Port 408: the seed of a fresh window as the GPU will have it: guest memory now, then every pending window's own
+// seed that covers part of it laid over, oldest first so the newest one wins where they overlap (as
+// SeedFromPendingExportsLocked takes the newest).
+static void ExportSeedSnapshot(const VideoState &s, const MemExportStream &stream, std::vector<u8> &snap) {
+  snap.clear();
+  const u8 *now = GuestPhysicalPtr<const u8>(stream.base);
+  if (!now)
+    return;
+  snap.assign(now, now + stream.size);
+  const u32 begin0 = stream.base, end0 = stream.base + stream.size;
+  for (u32 k = 1; k <= kFramesInFlight; ++k) {  // oldest slot first; the current frame's (k = kFramesInFlight) last
+    const u32 slot = (s.frame + k) % kFramesInFlight;
+    for (const PendingExport &p : g_exports[slot].pending) {  // older first within a slot
+      const u32 b = std::max(p.base, begin0), e = std::min(p.base + p.size, end0);
+      if (b >= e)
+        continue;
+      const auto it = g_export_snapshots[slot].find(p.offset);
+      if (it == g_export_snapshots[slot].end() || it->second.size() < p.size)
+        continue;
+      std::memcpy(snap.data() + (b - begin0), it->second.data() + (b - p.base), e - b);
+    }
+  }
+}
 
 // The 64 KiB granules of physical memory any pending export writes: most
 // ranges a draw reads touch none, and skip the lists (PendingExportSlots runs
@@ -9463,7 +14383,7 @@ plume::RenderBuffer *MemExportBufferSlowLocked(VideoState &s, uint64_t size) {
   // so a cache line belongs to one window, and the CPU never reads the buffer.
   if (!sasrt::gpu_round::g_latched_ready.load(std::memory_order_acquire)) [[unlikely]]
     sasrt::gpu_round::LatchNow();
-  const bool cached = IsDeko3D() && sasrt::gpu_round::g_latched.on[sasrt::gpu_round::kRtCachedExportSeeds];
+  const bool cached = IsDeko3DSw() && sasrt::gpu_round::g_latched.on[sasrt::gpu_round::kRtCachedExportSeeds];
   if (!EnsureBuffer(buffer, s.memexport_capacity[s.frame], size,
                     cached ? plume::RenderBufferDesc::UploadBuffer(0, StorageBufferFlags() | AddressableBufferFlags() |
                                                                           plume::RenderBufferFlag::HOST_CACHED)
@@ -9671,7 +14591,7 @@ SasrtExportWrite g_sasrt_export_write;
 bool SasrtSeedExportsCpuLocked(plume::RenderBuffer *buffer, const MemExportStream *fresh, const u32 *fresh_offsets,
                                const u32 *indices, u32 count) {
 #if defined(PLUME_DEKO3D)
-  if (!IsDeko3D() || !sasrt::gpu_round::On(sasrt::gpu_round::kSeedCpu))
+  if (!IsDeko3DSw() || !sasrt::gpu_round::On(sasrt::gpu_round::kSeedCpu))
     return false;
   u8 *const window = static_cast<u8 *>(buffer->map());
   if (!window)
@@ -9814,6 +14734,16 @@ bool PrepareMemExportLocked(VideoState &s, const MemExportStream *streams, u32 c
     fresh_offsets[fresh_count++] = offsets[i];
     total += (streams[i].size + 255u) & ~255u;
   }
+  // Port 408 (renut_export_changed_words): each fresh window's seed as the GPU will have it.
+  // Port 446 (2026-11-30; the user: "optimise 1-5 ... a little more"): made in a scratch vector and swapped into the
+  // map (no second copy of the window: the map's emptied vector, with its memory, becomes the next scratch).
+  if (ExportChangedWordsOn()) {
+    for (u32 k = 0; k < fresh_count; ++k) {
+      static std::vector<u8> snap;
+      ExportSeedSnapshot(s, fresh[k], snap);
+      g_export_snapshots[s.frame][fresh_offsets[k]].swap(snap);
+    }
+  }
   plume::RenderBuffer *buffer = MemExportBufferLocked(s, total);
   // banjo-nx (2026-10-23, batch 6): CPU-cached (plume's deko3d buffer drops the read range's lines at map).
   if (!buffer || !EnsureBuffer(s.memexport_readback[s.frame], s.memexport_readback_capacity[s.frame],
@@ -9837,7 +14767,7 @@ bool PrepareMemExportLocked(VideoState &s, const MemExportStream *streams, u32 c
   // full barrier, and the export draw that follows no longer races the copy engine (the barrier below waits for the 3D
   // engine only, and the copy engine is not it). The same bytes from the same upload in the same places.
   bool dispatched = false;
-  if (IsDeko3D() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute) &&
+  if (IsDeko3DSw() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kFetchCopyCompute) &&
       SasrtSeedExportsComputeLocked(s, buffer, fresh, fresh_count, fresh_offsets, in_place, &dispatched)) {
 #if defined(PLUME_DEKO3D)
     // sasrt-nx (2026-11-08, sasrt_gpu_seed_cpu_direct; the third GPU round): no dispatch recorded (the seeds written by
@@ -9904,11 +14834,16 @@ uint64_t g_memexport_draws = 0, g_readback_groups = 0;  // the 10 s line's
 // 3D work, fragments included), and the CPU reads after the slot's fence.
 // sasrt-nx (2026-11-08, sasrt_gpu_convert_lead_wait): g_sasrt_export_write (before SasrtSeedExportsComputeLocked).
 
+std::atomic<int64_t> g_export_recorded_ms{-1000000};  // port 549: when the last export draw was recorded (steady ms)
 bool FinishMemExportLocked(VideoState &s, const MemExportStream *streams, u32 count,
                            const u32 *offsets) {
+  if (count)  // port 549 (renut_read_waits_exports): the time of this export draw, for BeforeGuestFileRead
+    g_export_recorded_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch()).count(),
+                               std::memory_order_relaxed);
   plume::RenderCommandList *cmd = s.command_list;
 #if defined(PLUME_DEKO3D)
-  if (IsDeko3D())
+  if (IsDeko3DSw())
     g_sasrt_export_write = {cmd, banjo::renut_gpu::record::BufferWaits(cmd)};
 #endif
   if (SasrtOrderEvery() > 0 && count) [[unlikely]]  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
@@ -9970,7 +14905,7 @@ void FlushExportReadbacksLocked() {
   // fetch_copy_cs dispatches on the 3D engine when every source is one of the slots' export buffers: a wait for the 3D
   // engine before (the exports' writes) instead of a full barrier, then a wait and the L2's dirty lines to memory for the
   // CPU (Deko3DFlushL2). The copy engine's copies had no flush of their own; its full barrier waited for everything.
-  if (IsDeko3D() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kReadbackCompute)) {
+  if (IsDeko3DSw() && s.fetch_copy_pipeline && sasrt::gpu_round::On(sasrt::gpu_round::kReadbackCompute)) {
     plume::RenderBuffer *e0 = s.memexport_buffer[0].get(), *e1 = kFramesInFlight > 1 ? s.memexport_buffer[1].get() : nullptr;
     bool ok = true;
     for (const DeferredReadback &r : g_deferred_readbacks)
@@ -10304,7 +15239,7 @@ bool ConvertExportedStreamsLocked(VideoState &s, const GuestDevice &device, cons
   // writes is fresh (past 'used'): no wait first. The barrier after it stays.
   bool lead = true;
 #if defined(PLUME_DEKO3D)
-  if (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLead) && g_sasrt_export_write.cmd == cmd &&
+  if (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLead) && g_sasrt_export_write.cmd == cmd &&
       banjo::renut_gpu::record::BufferWaits(cmd) > g_sasrt_export_write.waits) {
     lead = false;
     sasrt::gpu_round::Count(sasrt::gpu_round::kConvertLead);
@@ -10317,7 +15252,7 @@ bool ConvertExportedStreamsLocked(VideoState &s, const GuestDevice &device, cons
     // sasrt-nx (2026-11-08, sasrt_gpu_convert_lead_data_only; the second GPU round): the conversion reads the export
     // windows by storage-buffer loads (the global-data cache) and its push constants from fresh transient memory
     // (Deko3DOptions::freshComputeConstants): the wait drops that cache alone, not the texture and constant caches.
-    if (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLeadData)) {
+    if (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertLeadData)) {
       banjo::renut_gpu::record::BufferWait(cmd, plume::Deko3DGlobalDataInvalidate, true);
       sasrt::gpu_round::Count(sasrt::gpu_round::kConvertLeadData);
     } else
@@ -10374,7 +15309,7 @@ bool ConvertExportedStreamsLocked(VideoState &s, const GuestDevice &device, cons
   // the shaders' global-data and constant caches, which no reader of the stream buffer goes through.
   if (SasrtExpNoChainWaits()) {  // sasrt-nx (2026-11-08): an EXPERIMENT (not identical): no wait
   } else
-  if (IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertTail)) {
+  if (IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kConvertTail)) {
     // sasrt-nx (2026-11-08, sasrt_gpu_convert_tail_no_texture_drop; the third GPU round): the converted streams were
     // written past 'used' (fresh in the frame: nothing read them since the last queue flush, which dropped the texture
     // cache): no cache holds their lines, so the wait keeps the texture cache too.
@@ -10448,6 +15383,74 @@ const VertexDeclarationRecord *DeviceDeclarationLocked(const GuestDevice &device
   }
   last_hash = hash;
   last = record.get();
+  return last;
+}
+
+// Port 624 (nier-nx, LoLrD/nier-nx 112a0aa8, 2026-12-07): a vertex declaration the game initialised in its own memory.
+// NieR's engine fills declarations by calling the XDK's initializer directly (its 82570910, from four places), not
+// through CreateVertexDeclaration, so Renut had no record of them and dropped the draws (a black scene with no models).
+// Read from the guest object when a draw names a declaration the renderer does not know: Common's type 5, the
+// D3DVERTEXELEMENT9s at +52 ended by D3DDECL_END (as the device's own declaration above), the count word at +24 when no
+// end is found in 64 elements (nier-nx's form reads that word alone); one record per element list (by hash), each new
+// list logged once. Hardened: the type checked, at most 64 elements, at most 4,096 lists (then none: the draw dropped as
+// before). renut_guest_declaration_read = false: the draw dropped, as before.
+REXCVAR_DEFINE_BOOL(renut_guest_declaration_read, true, "Renut",
+                    "A draw whose vertex declaration Renut did not create (the game initialised it in its own memory) "
+                    "reads it from the guest object instead of being dropped (nier-nx). false: dropped, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+constexpr u32 kGuestDeclarationCountOffset = 24;
+constexpr u32 kGuestDeclarationMaxElements = 64;
+constexpr size_t kGuestDeclarationMaxRecords = 4096;
+
+const VertexDeclarationRecord *GuestDeclarationLocked(u32 declaration_va) {
+  static const bool on = REXCVAR_GET(renut_guest_declaration_read);
+  static std::unordered_map<uint64_t, std::unique_ptr<VertexDeclarationRecord>> records;
+  static u32 last_va = 0;
+  static uint64_t last_hash = 0;
+  static const VertexDeclarationRecord *last = nullptr;
+  if (!on || !declaration_va)
+    return nullptr;
+  const auto *bytes = GuestPtr<const u8>(declaration_va);
+  if (!bytes)
+    return nullptr;
+  const auto *words = reinterpret_cast<const be_u32 *>(bytes);
+  if ((u32(words[0]) & d3d::kCommonTypeMask) != u32(d3d::ResourceType::VertexDeclaration))
+    return nullptr;
+  const u8 *first = bytes + kDeclarationElementsOffset;
+  const auto *elements = reinterpret_cast<const GuestVertexElement *>(first);
+  u32 count = 0;
+  while (count < kGuestDeclarationMaxElements && u32(elements[count].Type) != kDeclTypeUnused)
+    ++count;
+  if (count == kGuestDeclarationMaxElements) {  // no end: the object's own count
+    count = words[kGuestDeclarationCountOffset / 4];
+    if (count > kGuestDeclarationMaxElements)
+      return nullptr;
+  }
+  if (!count)
+    return nullptr;
+  const uint64_t hash = XXH3_64bits(first, count * 12);
+  if (last && declaration_va == last_va && hash == last_hash)
+    return last;
+  auto it = records.find(hash);
+  if (it == records.end()) {
+    if (records.size() >= kGuestDeclarationMaxRecords)
+      return nullptr;
+    auto record = std::make_unique<VertexDeclarationRecord>();
+    record->elements.assign(elements, elements + count);
+    BuildDeclarationLayout(*record);
+    static uint32_t logged = 0;
+    if (LogLimited(logged, 64)) {
+      std::string text;
+      for (const GuestVertexElement &e : record->elements)
+        text += fmt::format(" s{}+{}:{:06X}:{}.{}", u32(e.Stream), u32(e.Offset), u32(e.Type), e.Usage, e.UsageIndex);
+      RGPU_INFO("[declaration] the game's own declaration {:08X} ({:016X}): {} elements{} "
+                "(renut_guest_declaration_read)", declaration_va, hash, count, text);
+    }
+    it = records.emplace(hash, std::move(record)).first;
+  }
+  last_va = declaration_va;
+  last_hash = hash;
+  last = it->second.get();
   return last;
 }
 
@@ -10765,11 +15768,378 @@ static size_t GuestReadablePrefix(const u8 *p, size_t len) {
   return done;
 }
 
+// sasrt-nx (2026-12-02, the user: "try and fix vertex explosions with the other frames ahead setting"):
+// sasrt_renut_kick_stream_copies. One frame ahead (rr6_frames_ahead 1; SASRT's sasrt_renut_frames_ahead), the game writes the next frame's dynamic
+// vertex data (its per-draw allocations from a ring) while the render thread still converts this frame's at the kicks
+// (FlushVertexFillsLocked): those draws took the next frame's vertices with this frame's constants, the skinned and
+// animated meshes' "explosions" (sasrt_renut_diag_late_streams on the PC, one frame ahead with the render thread 40 ms
+// late: 400-3,200 of ~20,000 streams a 10 s changed between the draw call and the conversion; none at 0 frames ahead).
+// So the game thread copies, at each kick and at the Swap's flush (banjo_renut_checks.cpp QueueKickFlush), before it can
+// write the next frame, the vertex streams its draws since the last kick bound (SasrtNoteKickStreams, from the device at
+// the draw's capture) that lie on pages the render thread's fills read recently (g_fill_page_stamp: the dynamic ones;
+// a static stream is converted once and cached, so its pages go quiet); the render thread converts that kick's fills
+// (and fetch data copies) from the copies. Exact: the bytes the draw would have read at its call. Only with frames ahead
+// (at 0 the game waits at its Swap for the render thread, and nothing is late).
+// renut-ultimate (from sasrt-nx 2026-12-03): OFF by default here. Its cost is on the game thread: on SASRT's console
+// race 0.5 s a 10 s (629 MB copied: copy 413 ms, page scan 103 ms); the PC 86-129 ms a 10 s. A port whose skinned or
+// animated meshes 'explode' with frames ahead 1 turns it on (SASRT does).
+}  // namespace renut::gpu
+REXCVAR_DECLARE(int32_t, rr6_frames_ahead);  // backend/render_thread.cpp (global)
+namespace renut::gpu {
+REXCVAR_DEFINE_BOOL(sasrt_renut_kick_stream_copies, false, "Banjo/Enhancements",
+                    "With frames ahead (rr6_frames_ahead 1): at each kick and at the Swap the game thread copies "
+                    "the dynamic vertex streams its draws since the last kick bound, and the render thread converts "
+                    "those draws' vertices from the copies, not from guest memory the game may already have rewritten "
+                    "for the next frame (the skinned meshes' explosions one frame ahead). Exact. Nothing at 0 frames "
+                    "ahead")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 536 (sasrt-nx's patch 7; hardened): the two holes patch 7 closed, each with a key of its own (both on: exact, and
+// nothing unless sasrt_renut_kick_stream_copies is on with frames ahead).
+REXCVAR_DEFINE_BOOL(sasrt_renut_kick_fetch_notes, true, "Banjo/Enhancements",
+                    "sasrt_renut_kick_stream_copies: a draw's notes cover every vertex fetch constant 64-95 with a "
+                    "buffer (the data vertex shaders fetch by address: bone palettes, instance data), each with the 256 "
+                    "bytes before it. Off: the four bound stream sources only, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(sasrt_renut_kick_recording_notes, true, "Banjo/Enhancements",
+                    "sasrt_renut_kick_stream_copies: a recorded command buffer's draws are noted at each of its runs "
+                    "(their ranges collected as they are recorded) with the running device's own. Off: replayed "
+                    "recordings' data is read at the kick, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(sasrt_renut_diag_kick_late, false, "Banjo/Enhancements",
+                    "Diagnostic (sasrt-nx 2026-12-03): each fill and fetch-data copy converted from a kick copy is "
+                    "compared with guest memory at the conversion; a difference is a late read the copy kept out "
+                    "(counted in the kick copies' 10 s line). Costs a compare of every converted byte")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(sasrt_renut_kick_copy_max_kb, 16384, "Banjo/Enhancements",
+                     "sasrt_renut_kick_stream_copies: a stream buffer larger than this (KB) is not looked at (read at the "
+                     "kick as before); within the others only the pages the render thread's fills read recently are copied")
+    .range(4, 65536)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+struct SasrtKickCopies {
+  using Range = KickRange;  // port 514: stream_cache_math.h (offset: in data)
+  std::vector<Range> ranges;  // by physical address, not overlapping
+  std::vector<u8> data;
+};
+
+namespace {
+
+bool KickCopiesOn() {
+  static const bool on = [] {
+    const int ahead = int(REXCVAR_GET(rr6_frames_ahead));
+    const bool want = REXCVAR_GET(sasrt_renut_kick_stream_copies) && ahead >= 1;
+    if (want)
+      RGPU_INFO("[sasrt] kick stream copies on (sasrt_renut_kick_stream_copies, {} frame(s) ahead)", ahead);
+    return want;
+  }();
+  return on;
+}
+
+// Port 536 (sasrt_renut_kick_fetch_notes): every vertex fetch constant's buffer noted, not only the bound streams'.
+bool KickFetchNotesOn() {
+  static const bool on = REXCVAR_GET(sasrt_renut_kick_fetch_notes);
+  return on;
+}
+
+// The pages (physical, 4 KB) the kicks' fills read, by the render thread's frame (low byte + 1; 0: never). Written by the
+// render thread at each flush, read by the game thread at its kicks (a stale byte only copies one stream more or less).
+uint8_t g_fill_page_stamp[0x20000];
+std::atomic<uint32_t> g_fill_stamp_now{1};
+constexpr uint32_t kRecentFrames = 32;
+
+uint8_t FillStampNow() { return uint8_t(g_fill_stamp_now.load(std::memory_order_relaxed) % 255u + 1u); }
+
+void StampFilledPages(u32 physical, size_t bytes) {
+  if (!bytes || physical >= 0x20000000u)
+    return;
+  const uint8_t now = FillStampNow();
+  const u32 first = physical >> 12, last = std::min<u32>(u32((uint64_t(physical) + bytes - 1) >> 12), 0x1FFFFu);
+  for (u32 page = first; page <= last; ++page)
+    g_fill_page_stamp[page] = now;
+}
+
+// The game thread's streams since its last kick (physical address, size).
+std::mutex g_kick_note_mutex;
+std::vector<std::pair<u32, u32>> g_kick_notes;
+
+// The copies of the kick being flushed (render thread), and the buffers to reuse.
+std::shared_ptr<SasrtKickCopies> g_kick_copies;
+std::mutex g_kick_pool_mutex;
+std::vector<std::vector<u8>> g_kick_pool;
+
+// 10 s figures.
+std::atomic<uint64_t> g_kick_noted{0}, g_kick_copied{0}, g_kick_copied_bytes{0}, g_kick_too_big{0};
+std::atomic<uint64_t> g_kick_ns_scan{0}, g_kick_ns_check{0}, g_kick_ns_copy{0};  // the game thread's time in the takes
+uint64_t g_kick_fills_from_copies = 0, g_kick_fill_bytes_from_copies = 0, g_kick_fills = 0;
+std::atomic<uint64_t> g_kick_run_ranges{0}, g_kick_runs{0};  // sasrt-nx (2026-12-03): SasrtNoteKickRanges's
+uint64_t g_kick_fetch_fills = 0, g_kick_fetch_fills_from_copies = 0;  // sasrt-nx (2026-12-03): the fetch-data copies
+// sasrt-nx (2026-12-03, sasrt_renut_diag_kick_late): fills and fetch-data copies whose kick copy differs from guest memory
+// at the conversion: each a late read (the next frame's bytes) the copy kept out.
+uint64_t g_kick_late_streams = 0, g_kick_late_fetch = 0;
+
+// The copy holding [physical, physical + bytes), or null.
+const u8 *KickCopyOf(u32 physical, size_t bytes) {
+  const SasrtKickCopies *k = g_kick_copies.get();
+  if (!k || k->ranges.empty() || physical == UINT32_MAX)
+    return nullptr;
+  // Port 514: stream_cache_math.h's lookup (tested); an offset past the data (never: the ranges are built from it) reads
+  // guest memory as before.
+  const size_t at = KickRangeOffset(k->ranges.data(), k->ranges.size(), physical, bytes);
+  if (at == SIZE_MAX || at > k->data.size() || bytes > k->data.size() - at)
+    return nullptr;
+  return k->data.data() + at;
+}
+
+}  // namespace
+
+bool SasrtKickNotesOn() {  // pgr4-nx (2026-12-10): see draw.h
+  return KickCopiesOn();
+}
+
+// Game thread, at a draw's capture: the device's vertex fetch constants with a buffer.
+// sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 1): every vertex fetch constant with a buffer, not
+// only the four bound stream sources'. The data the vertex shaders fetch by address (bone palettes, instance data:
+// UploadVertexFetchData's copies, converted at the kick from guest memory as the streams were) was never noted, so never
+// copied, and one frame ahead a skinned mesh could take the next frame's bones; a draw with more than four streams had
+// the rest uncovered too. 64-95: UploadVertexFetchData fetches from 64 + bit, below the streams' 78 as well; there only a
+// vertex fetch constant (type 3) counts, not a texture's words. Each range with the 256 bytes before it, which a
+// fetch-data copy also reads (renut_fetch_lead_bytes). A constant still holding an old buffer costs only a copy of the
+// pages the render thread read recently.
+// (SASRT, Carrier Zone, sasrt_renut_diag_kick_late: 140-1,160 fetch-data copies a 10 s differed from guest memory at the
+// conversion, each a late read the copies now keep out.)
+void SasrtNoteKickStreams(const u8 *device_bytes) {
+  if (!KickCopiesOn() || !device_bytes)
+    return;
+  std::pair<u32, u32> found[kSasrtKickFetchSlots];
+  const u32 n = SasrtKickFetchRanges(device_bytes, found);
+  if (!n)
+    return;
+  std::lock_guard lock(g_kick_note_mutex);
+  // sasrt-nx (2026-12-03, the race starts' slow stretches, run c1203_sf_prof): a range noted by one of the last notes of
+  // this kick is not noted again (consecutive draws bind the same buffers); the take sorted and merged every note (its
+  // sort 2.8 % of the game's render thread there). The same set reaches the take: under the same lock, so a take in
+  // between empties the list and the next note goes in. (Port 520: stream_cache_math.h's AppendUnseen, tested. The
+  // look-back 8 -> 24 with the fetch data's ranges; 8 with sasrt_renut_kick_fetch_notes off, as port 520 had it.)
+  AppendUnseen(g_kick_notes, found, n, KickFetchNotesOn() ? 24 : 8);
+}
+
+// Port 536: the recording thread's check before it collects a recorded draw's ranges (command_buffers.cpp NewOp), and the
+// game thread's at a run.
+bool SasrtKickRecordingNotesOn() {
+  static const bool on = KickCopiesOn() && REXCVAR_GET(sasrt_renut_kick_recording_notes);
+  return on;
+}
+
+// Any thread: the device's vertex fetch constants with a buffer (64-95; each with the 256 bytes before it). Returns how
+// many it wrote (kSasrtKickFetchSlots at most). Port 536: the rule is stream_cache_math.h's KickFetchRange (tested); with
+// sasrt_renut_kick_fetch_notes off, port 513's: the bound stream sources' constants, four at most, without the lead.
+u32 SasrtKickFetchRanges(const u8 *device_bytes, std::pair<u32, u32> *out) {
+  if (!device_bytes || !out)
+    return 0;
+  const u8 *constants = device_bytes + offsetof(d3d::Device, m_Constants);
+  u32 n = 0;
+  if (!KickFetchNotesOn()) {
+    for (u32 s = 0; s < 16u && n < 4; ++s) {
+      if (!u32(*reinterpret_cast<const be_u32 *>(device_bytes + d3d::kDeviceOffsetStreamSources + s * 4)))
+        continue;
+      const u8 *w = constants + (d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(s)) * 8;
+      const u32 w0 = *reinterpret_cast<const be_u32 *>(w), w1 = *reinterpret_cast<const be_u32 *>(w + 4);
+      const u32 va = w0 & ~3u, size = w1 & 0x3FFFFFCu;
+      if (va && size && va < 0x20000000u)
+        out[n++] = {va, size};
+    }
+    return n;
+  }
+  static_assert(kSasrtKickFetchFirst + kSasrtKickFetchSlots == 96, "the vertex fetch constants end at 95");
+  for (u32 k = 0; k < kSasrtKickFetchSlots; ++k) {
+    const u32 index = kSasrtKickFetchFirst + k;
+    const u8 *w = constants + index * 8;
+    const u32 w0 = *reinterpret_cast<const be_u32 *>(w), w1 = *reinterpret_cast<const be_u32 *>(w + 4);
+    if (KickFetchRange(index, d3d::kFirstVertexFetchIndex, w0, w1, 256u, out[n]))
+      ++n;
+  }
+  return n;
+}
+
+// Game thread, at a recorded command buffer's run (QueueRunCommandBuffer): its recordings' ranges.
+// sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 2): about half of SASRT's race draws are replays of
+// recordings (its Model Instance thread's: the characters), and none of their streams or fetch data were noted: only
+// 45-92 % of the fetch-data copies came from the kick's copies; the rest read guest memory late, which one frame ahead
+// can be the next frame's bones (a character "spaghetti" for a few frames). Each recording's ranges are unique within
+// it; the take sorts and merges.
+void SasrtNoteKickRanges(const std::pair<u32, u32> *ranges, size_t count) {
+  if (!count || !KickCopiesOn())
+    return;
+  g_kick_run_ranges.fetch_add(count, std::memory_order_relaxed);
+  g_kick_runs.fetch_add(1, std::memory_order_relaxed);
+  std::lock_guard lock(g_kick_note_mutex);
+  g_kick_notes.insert(g_kick_notes.end(), ranges, ranges + count);
+}
+
+// Game thread, at a kick or the Swap's flush (before the fence lets the game write the next frame): the noted streams
+// on recently filled pages, copied now.
+std::shared_ptr<SasrtKickCopies> SasrtTakeKickCopies() {
+  if (!KickCopiesOn())
+    return nullptr;
+  std::vector<std::pair<u32, u32>> notes;
+  {
+    std::lock_guard lock(g_kick_note_mutex);
+    notes.swap(g_kick_notes);
+  }
+  if (notes.empty())
+    return nullptr;
+  g_kick_noted.fetch_add(notes.size(), std::memory_order_relaxed);
+  const auto t0 = std::chrono::steady_clock::now();
+  static const u32 max_bytes = u32(REXCVAR_GET(sasrt_renut_kick_copy_max_kb)) << 10;
+  std::sort(notes.begin(), notes.end());
+  // The buffers' extents merged (a buffer's draws share it; an allocator's neighbours touch), then within them only
+  // the pages the render thread's fills read recently: what the conversions will read (a dynamic VB of 1 MB whose draws
+  // read 8 KB of it copies those pages), in runs of whole pages.
+  std::vector<std::pair<u32, u32>> extents;  // [start, end)
+  for (const auto &[va, size] : notes) {
+    if (size > max_bytes) {
+      g_kick_too_big.fetch_add(1, std::memory_order_relaxed);
+      continue;
+    }
+    const u32 end = va + size;
+    if (!extents.empty() && va <= extents.back().second)
+      extents.back().second = std::max(extents.back().second, end);
+    else
+      extents.emplace_back(va, end);
+  }
+  std::vector<std::pair<u32, u32>> ranges;  // [start, end) on page bounds
+  const uint8_t now = FillStampNow();
+  for (const auto &[a, b] : extents) {
+    const u32 first = a >> 12, last = std::min<u32>((b - 1) >> 12, 0x1FFFFu);
+    for (u32 page = first; page <= last; ++page) {
+      const uint8_t st = g_fill_page_stamp[page];
+      if (!st || uint8_t(now - st) >= kRecentFrames)
+        continue;
+      const u32 lo = page << 12, hi = lo + 0x1000u;
+      if (!ranges.empty() && lo <= ranges.back().second)
+        ranges.back().second = std::max(ranges.back().second, hi);
+      else
+        ranges.emplace_back(lo, hi);
+    }
+  }
+  const auto t1 = std::chrono::steady_clock::now();
+  g_kick_ns_scan.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count()),
+                           std::memory_order_relaxed);
+  if (ranges.empty())
+    return nullptr;
+  auto copies = std::make_shared<SasrtKickCopies>();
+  size_t total = 0;
+  for (const auto &[a, b] : ranges)
+    total += b - a;
+  {
+    std::lock_guard lock(g_kick_pool_mutex);
+    if (!g_kick_pool.empty()) {
+      copies->data = std::move(g_kick_pool.back());
+      g_kick_pool.pop_back();
+    }
+  }
+  if (copies->data.size() < total)  // a reused buffer keeps its size: only the growth is zeroed
+    copies->data.resize(total);
+  copies->ranges.reserve(ranges.size());
+  size_t at = 0;
+  uint64_t check_ns = 0;
+  for (const auto &[a, b] : ranges) {
+    const u8 *src = GuestPhysicalPtr<const u8>(a);
+    const auto c0 = std::chrono::steady_clock::now();
+    const size_t readable = src ? GuestReadablePrefix(src, b - a) : 0;
+    check_ns += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - c0).count());
+    if (readable < size_t(b - a))
+      continue;  // a page not committed: read at the kick as before
+    std::memcpy(copies->data.data() + at, src, b - a);
+    copies->ranges.push_back({a, b - a, at});
+    at += b - a;
+  }
+  const uint64_t all_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t1).count());
+  g_kick_ns_check.fetch_add(check_ns, std::memory_order_relaxed);
+  g_kick_ns_copy.fetch_add(all_ns > check_ns ? all_ns - check_ns : 0, std::memory_order_relaxed);
+  g_kick_copied.fetch_add(copies->ranges.size(), std::memory_order_relaxed);
+  g_kick_copied_bytes.fetch_add(at, std::memory_order_relaxed);
+  return copies;
+}
+
+// Render thread, around the kick's FlushVertexFillsLocked (QueueKickFlush): the copies its fills read, then none. The
+// buffer goes back to the pool once nothing holds it.
+void SasrtSetKickCopies(std::shared_ptr<SasrtKickCopies> copies) {
+  if (!copies && g_kick_copies && g_kick_copies.use_count() == 1) {
+    std::vector<u8> data = std::move(g_kick_copies->data);
+    std::lock_guard lock(g_kick_pool_mutex);
+    if (g_kick_pool.size() < 8 && data.size() <= (16u << 20))
+      g_kick_pool.push_back(std::move(data));
+  }
+  g_kick_copies = std::move(copies);
+}
+
+// The render thread's frame, for the page stamps (AdvanceStreamCacheFrameLocked), and the 10 s line.
+void SasrtKickCopiesFrame() {
+  if (!KickCopiesOn())
+    return;
+  g_fill_stamp_now.fetch_add(1, std::memory_order_relaxed);
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  if (std::chrono::steady_clock::now() < next)
+    return;
+  next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  RGPU_INFO("[sasrt] kick stream copies in 10 s: {} streams noted, {} ranges copied ({:.1f} MB), {} too big; {} of {} "
+            "fills ({:.1f} MB) converted from them; {} of {} fetch-data copies from them; late reads kept out "
+            "(sasrt_renut_diag_kick_late): {} fills, {} fetch-data copies (sasrt_renut_kick_stream_copies)",
+            g_kick_noted.exchange(0), g_kick_copied.exchange(0), double(g_kick_copied_bytes.exchange(0)) / 1048576.0,
+            g_kick_too_big.exchange(0), g_kick_fills_from_copies, g_kick_fills,
+            double(g_kick_fill_bytes_from_copies) / 1048576.0, g_kick_fetch_fills_from_copies, g_kick_fetch_fills,
+            g_kick_late_streams, g_kick_late_fetch);
+  RGPU_INFO("[sasrt] kick stream copies in 10 s, the game thread's time: scan {:.1f} ms, commit checks {:.1f} ms, "
+            "copy {:.1f} ms; recordings' fetch ranges noted at their runs: {} ranges from {} recordings",
+            g_kick_ns_scan.exchange(0) / 1e6, g_kick_ns_check.exchange(0) / 1e6, g_kick_ns_copy.exchange(0) / 1e6,
+            g_kick_run_ranges.exchange(0), g_kick_runs.exchange(0));
+  g_kick_fills_from_copies = g_kick_fill_bytes_from_copies = g_kick_fills = 0;
+  g_kick_fetch_fills = g_kick_fetch_fills_from_copies = 0;
+  g_kick_late_streams = g_kick_late_fetch = 0;
+}
+
+namespace {
+#if defined(RENUT_DIAG_CENSUS_OFF)
+// pgr4-nx (2026-12-09): renut_steady_census compiled out with the stage census (BANJO_SWITCH_DIAG_CENSUS OFF, the
+// Switch's default): FastDrawLocked's ~20 timer sites were each a branch out of line and back with it off (GCC laid
+// the timer read out inline). A build with BANJO_SWITCH_DIAG_CENSUS ON has both censuses.
+constexpr bool SteadyCensusOn() { return false; }
+#else
+[[gnu::always_inline]] inline bool SteadyCensusOn();
+#endif
+}
 void FlushVertexFillsLocked() {
   ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   banjo::renut_gpu::CountKick();
   static uint32_t unreadable_logged = 0;  // dishonored-nx (2026-10-30; port 101)
+  static const bool redeem = REXCVAR_GET(banjo_renut_stream_redeem);  // port 145 (tw2de_nx's), on by default
   for (const PendingStreamFill &f : g_stream_fills) {
+    // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies): the kick's copy of these bytes when there is one: the
+    // conversion and the stream cache's tracking (its hash and its copy) read it, not the guest bytes, which may be the
+    // next frame's already. The pages stamped either way.
+    if (KickCopiesOn()) [[unlikely]] {
+      const size_t fill_bytes = size_t(f.count) * f.stride;
+      const u32 physical = PhysicalOf(f.guest);
+      StampFilledPages(physical, fill_bytes);
+      ++g_kick_fills;
+      if (const u8 *copy = KickCopyOf(physical, fill_bytes)) {
+        ++g_kick_fills_from_copies;
+        static const bool diag_late = REXCVAR_GET(sasrt_renut_diag_kick_late);
+        if (diag_late && std::memcmp(copy, f.guest, fill_bytes) != 0) [[unlikely]]
+          ++g_kick_late_streams;
+        g_kick_fill_bytes_from_copies += fill_bytes;
+        if (::renut::gpu::host_batch::CensusOn())  // port 514: counted as the guest path counts it (blur-nx's #12)
+          ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kConvertRangeBytes, uint64_t(f.count) * f.host_stride);
+        ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, copy, f.stride,
+                        f.count, f.endian, f.host);
+        if (f.cacheable)
+          TrackConvertedStream(f, copy);
+        else if (redeem && f.stride)
+          RedeemQuietStream(f);
+        continue;
+      }
+    }
     // dishonored-nx (2026-10-30/31; port 101): a range with an uncommitted page: the vertices before the first such page
     // convert, the rest are zeros, and the stream is not cached.
     const size_t bytes = size_t(f.count) * f.stride;
@@ -10796,13 +16166,24 @@ void FlushVertexFillsLocked() {
     }
     if (::renut::gpu::host_batch::CensusOn())  // blur-nx (2026-11-18, the census's #12): the range fills at the kick
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kConvertRangeBytes, uint64_t(f.count) * f.host_stride);
+    // pgr4-nx (2026-12-08, the census, to size a GPU form of these conversions): their time and bytes at the kick, and
+    // the stream cache's tracking after them.
+    const bool convert_census = SteadyCensusOn();
+    const uint64_t convert_t0 = convert_census ? CardTicks() : 0;
     ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, f.guest, f.stride,
                     f.count, f.endian, f.host);
-    static const bool redeem = REXCVAR_GET(banjo_renut_stream_redeem);  // port 145 (tw2de_nx's), on by default
+    const uint64_t convert_t1 = convert_census ? CardTicks() : 0;
     if (f.cacheable)
       TrackConvertedStream(f);
     else if (redeem && f.stride)
       RedeemQuietStream(f);
+    if (convert_census) [[unlikely]] {
+      ++g_kick_convert_census[0];
+      g_kick_convert_census[1] += uint64_t(f.count) * f.stride;
+      g_kick_convert_census[2] += uint64_t(f.count) * f.host_stride;
+      g_kick_convert_census[3] += convert_t1 - convert_t0;
+      g_kick_convert_census[4] += CardTicks() - convert_t1;
+    }
   }
   g_stream_fills.clear();
   g_fill_elements.clear();
@@ -10813,14 +16194,103 @@ void FlushVertexFillsLocked() {
       g_held_pool.push_back(std::move(p));
   g_held_retired.clear();  // sasrt-nx (2026-10-21, sasrt_renut_exports_held): no fill points into them now
   ++g_queued_generation;  // banjo-nx (2026-10-19): the table emptied
+  // pgr4-nx (2026-12-08, A/B 526): the copies made off the render thread (render_thread.cpp's kick copier).
+  const bool off_thread = render_thread::KickCopierOn();
+  std::vector<render_thread::KickCopy> off_copies;
   for (const PendingCopy &c : g_copy_fills) {
+    // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies): the kick's copy when there is one.
+    if (KickCopiesOn()) [[unlikely]] {
+      const u32 physical = PhysicalOf(c.src);
+      StampFilledPages(physical, c.size);
+      ++g_kick_fetch_fills;
+      if (const u8 *copy = KickCopyOf(physical, c.size)) {
+        ++g_kick_fetch_fills_from_copies;
+        static const bool diag_late = REXCVAR_GET(sasrt_renut_diag_kick_late);
+        if (diag_late && std::memcmp(copy, c.src, c.size) != 0) [[unlikely]]
+          ++g_kick_late_fetch;
+        std::memcpy(c.dst, copy, c.size);
+        g_fetch_fill_bytes += c.size;
+        continue;
+      }
+    }
     // dishonored-nx (2026-10-30/31; port 101): the fetch data copies the same way: the readable part, the rest zeros.
     const size_t readable = GuestReadablePrefix(c.src, c.size);
+    if (off_thread) {
+      off_copies.push_back({c.src, c.dst, c.size, u32(readable)});
+      g_fetch_fill_bytes += c.size;
+      g_kick_copies_off_bytes += c.size;
+      continue;
+    }
     if (readable)
       std::memcpy(c.dst, c.src, readable);
     if (readable < c.size) [[unlikely]]
       std::memset(c.dst + readable, 0, c.size - readable);
     g_fetch_fill_bytes += c.size;  // banjo-nx (2026-10-27): the 10 s line's
+  }
+  if (!off_copies.empty()) {
+    render_thread::KickCopiesEnqueue(std::move(off_copies));  // pgr4-nx (A/B 526)
+    ++g_kick_copies_off_jobs;
+  }
+  if (FetchContainedOn()) {
+    // pgr4-nx (2026-12-05, renut_fetch_copy_contained): what it saved, every 10 s.
+    static auto next_contained = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (std::chrono::steady_clock::now() >= next_contained) {
+      next_contained = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      if (g_contained_draws)  // port 570: said only when it saved something (most games never meet the case)
+        RGPU_INFO("[renut] fetch copies inside a copy queued this kick (renut_fetch_copy_contained), 10 s: {} draws read "
+                "one, {:.1f} MB not copied",
+                g_contained_draws, double(g_contained_bytes) / 1048576.0);
+      g_contained_draws = g_contained_bytes = 0;
+    }
+  }
+  if (FetchCensusOn()) [[unlikely]] {
+    // pgr4-nx (2026-12-05, renut_fetch_copy_census): the kicks, and every 10 s the buffers copied most (by bytes).
+    ++g_fetch_census_kicks_all;
+    if (!g_copy_fills.empty())
+      ++g_fetch_census_kicks;
+    static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    if (std::chrono::steady_clock::now() >= next) {
+      next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      std::vector<std::pair<uint64_t, FetchCensusEntry>> top(g_fetch_census.begin(), g_fetch_census.end());
+      std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
+      uint64_t all_bytes = 0, all_copies = 0;
+      for (const auto &t : top) {
+        all_bytes += t.second.bytes;
+        all_copies += t.second.copies;
+      }
+      RGPU_INFO("[fetch census] 10 s: {} copies, {:.1f} MB, of {} buffers; {} of {} kicks copied fetch data",
+                all_copies, double(all_bytes) / 1048576.0, top.size(), g_fetch_census_kicks, g_fetch_census_kicks_all);
+      for (size_t i = 0; i < top.size() && i < 8; ++i)
+        RGPU_INFO("[fetch census]   {:08X} {} bytes: {} copies, {:.1f} MB; first vertex shader {:016X}",
+                  uint32_t(top[i].first >> 32), top[i].second.size, top[i].second.copies,
+                  double(top[i].second.bytes) / 1048576.0, top[i].second.vs);
+      g_fetch_census.clear();
+      g_fetch_census_kicks = g_fetch_census_kicks_all = 0;
+    }
+  }
+  if (SteadyCensusOn()) [[unlikely]] {
+    // pgr4-nx (2026-12-08, the census): the big copies' pages whose store cards show a write since they were last read
+    // (the cards only read: none is cleared here), to size a copy of only what was written.
+    if (u8 *cards = StoreCards()) {
+      for (const PendingCopy &c : g_copy_fills) {
+        if (c.size <= kFetchCacheMaxBytes)
+          continue;
+        const u32 offset = PhysicalOf(c.src);
+        if (offset == UINT32_MAX)
+          continue;
+        const u32 first = offset >> 12, last = u32((uint64_t(offset) + c.size - 1) >> 12);
+        u32 written = 0;
+        for (u32 page = first; page <= last && page < 0x20000u; ++page) {
+          const bool w = !cards[0xA0000u + page] || !cards[0xC0000u + page] ||
+                         (page && !cards[0xE0000u + page - 1]) || (page < 0x1000u && !cards[0x7F000u + page]);
+          written += w;
+        }
+        ++g_kick_written_census[0];
+        g_kick_written_census[1] += last - first + 1;
+        g_kick_written_census[2] += written;
+        g_kick_written_census[3] += c.size;
+      }
+    }
   }
   g_copy_fills.clear();
   ++g_fetch_copy_generation;
@@ -10928,6 +16398,71 @@ bool DrawLogFrameLocked(uint64_t frame) {
 
 // banjo-nx (2026-10-18, matching RenderDoc captures of Ryujinx to the game's shaders): banjo_renut_diag_draw_log_s
 // seconds after the first draw, every draw of the next two frames: its shaders, counts, target and state, in order.
+// Port 444 (2026-11-30; Theft4-NX's U12 / U13, renut_diag_ps_constants "HASH:FIRST-LAST"): every 5 s, the float
+// constants FIRST..LAST the draws of pixel shader HASH read, as the game wrote them (the values the guest device holds
+// for the draw), then the shader's texture slots as this draw binds them: the device's header address (the address
+// banjo_renut_diag_show_texture takes), the fetch constant's base, format, size and exponent adjust, and the words the
+// host put in the shared constants for the slot (texture_indices[0], sampler_indices). The same line on the PC and the
+// console says whether the game hands both renderers the same parameters. A spec that cannot be read: off, said once.
+void LogPsConstants(const ShaderRecord *ps, const FloatConstants &constants, const SharedConstants &sc,
+                    const TextureFetch *fetches, const GuestDevice &device) {
+  struct Spec {
+    uint64_t hash = 0;
+    u32 first = 0, last = 0;
+  };
+  static const Spec spec = [] {
+    Spec out;
+    const std::string v = REXCVAR_GET(renut_diag_ps_constants);
+    const size_t colon = v.find(':');
+    const size_t dash = colon == std::string::npos ? std::string::npos : v.find('-', colon);
+    if (colon != std::string::npos && dash != std::string::npos) {
+      out.hash = std::strtoull(v.substr(0, colon).c_str(), nullptr, 16);
+      out.first = u32(std::strtoul(v.substr(colon + 1, dash - colon - 1).c_str(), nullptr, 10));
+      out.last = std::min(u32(std::strtoul(v.substr(dash + 1).c_str(), nullptr, 10)), 255u);
+    }
+    if (!out.hash || out.first > out.last) {
+      RGPU_WARN("renut_diag_ps_constants \"{}\" is not HASH:FIRST-LAST (0-255): off", v);
+      out.hash = 0;
+    }
+    return out;
+  }();
+  if (!ps || !spec.hash || ps->hash != spec.hash)
+    return;
+  static auto next = std::chrono::steady_clock::time_point{};
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next)
+    return;
+  next = now + std::chrono::seconds(5);
+  std::string line;
+  for (u32 r = spec.first; r <= spec.last; ++r) {
+    const u8 *p = constants.Register(r);
+    float f[4];
+    for (int i = 0; i < 4; ++i) {
+      u32 w;
+      std::memcpy(&w, p + 4 * i, 4);
+      w = __builtin_bswap32(w);  // the guest's big-endian words
+      std::memcpy(&f[i], &w, 4);
+    }
+    line += fmt::format(" c{}=({:.6g} {:.6g} {:.6g} {:.6g})", r, f[0], f[1], f[2], f[3]);
+  }
+  RGPU_INFO("[psconst] ps {:016X}:{}", spec.hash, line);
+  if (!ps->entry || !fetches)
+    return;
+  std::string tex;
+  for (u32 bits = ps->entry->textureFetchMask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    if (r >= d3d::kTextureFetchSlots)
+      break;
+    const TextureFetch &f = fetches[r];
+    u32 w = 0, h = 0, d = 0;
+    f.Size(w, h, d);
+    tex += fmt::format(" t{}: header {:08X} base {:08X} fmt {} {}x{} exp {} signs {:02X} ti {:08X} si {:08X};", r,
+                       device.U32(d3d::kDeviceOffsetTextures + r * 4), f.BasePage() << 12, u32(f.Format()), w, h,
+                       f.ExpAdjust(), (f.dword[0] >> 2) & 0xFF, sc.texture_indices[0][r], sc.sampler_indices[r]);
+  }
+  RGPU_INFO("[pstex] ps {:016X}:{}", spec.hash, tex);
+}
+
 void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord *vs, const ShaderRecord *ps,
              const Targets &targets, const PipelineKey &key, const SharedConstants &sc, u32 export_count) {
   static uint32_t ordinal = 0;
@@ -10947,15 +16482,18 @@ void DrawLog(const DrawCall &call, const Geometry &geometry, const ShaderRecord 
   const plume::RenderRect &hs = g_bound.scissor;
   RGPU_INFO("[drawlog] frame {} draw {}: vs {:016X} ps {:016X} prim {} count {} -> {} {} inst {}{} target {}x{} fmt {} "
             "x{} depth {} dc {:08X} blend {:08X} mask {:X} a2c {} vfetch {} bytes, exports {}; colour at {:08X}, depth at "
-            "{:08X}; viewport {} {} {} {} scissor {} {} {} {} screen space {}",
+            "{:08X}, guest colour format {} key {:X}; viewport {} {} {} {} scissor {} {} {} {} screen space {}; sref "
+            "{:06X}/{:06X} pk {:016X} edram {:X}/{:X}",  // port 437 (Theft4-NX's U22): the stencil words, front/back, and the key's hash; port 608 (kanelynch-nx): the colour / depth EDRAM bases
             frame, ordinal++, vs ? vs->hash : 0, ps ? ps->hash : 0, call.primitive, call.count,
             geometry.indexed ? "indices" : "vertices", geometry.indexed ? geometry.index_count : geometry.vertex_count,
             geometry.instance_count, call.tessellation ? " tess" : "", c0 ? c0->width : 0, c0 ? c0->height : 0,
             c0 ? int(c0->format) : -1, targets.color_count, targets.depth ? int(targets.depth->format) : -1,
             key.depth_control, key.blend_control[0], key.color_mask, key.alpha_to_coverage, sc.vertex_fetch_bytes,
             export_count, c0 ? c0->guest_va : 0, targets.depth ? targets.depth->guest_va : 0,
+            c0 ? int((c0->color_info_word >> 16) & 0xF) : -1, key.reserved,  // ssasr-nx (2026-11-28): 1 = 8_8_8_8_GAMMA
             g_bound.viewport_set ? hv.x : -1.0f, hv.y, hv.width, hv.height, hs.left, hs.top, hs.right, hs.bottom,
-            uint32_t(sc.screen_space));
+            uint32_t(sc.screen_space), key.stencil_ref_mask, key.stencil_ref_mask_bf, XXH3_64bits(&key, sizeof(key)),
+            c0 ? c0->color_info_word & 0xFFF : 0xFFFFu, targets.depth ? targets.depth->color_info_word & 0xFFF : 0xFFFFu);
 }
 
 #if defined(PLUME_DEKO3D)
@@ -11188,6 +16726,7 @@ struct ViewportReuse {
   uint64_t seq = 0;
 
   u32 width = 0, height = 0, guest_width = 0, guest_height = 0, scale = 0, predication = 0;
+  uint64_t scale_ratio = 0;  // port 482 (sd_renut_scale_ratio_keys): the scale code's ratio, else 0
   size_t tiles = 0;
   ViewportState viewport;
 };
@@ -11199,12 +16738,44 @@ void SurfaceDescWords(u32 va, u32 out[4]) {
   out[0] = out[1] = out[2] = out[3] = 0;
   if (!va)
     return;
+  // Port 458: a replayed operation's captured header when GetHostSurfaceLocked would take it (port 174 / Blur's stack
+  // headers): the live words are the latest re-point's, the same for every draw of the replay.
+  d3d::SurfaceDesc captured;
+  if (CapturedSurfaceDescLocked(va, captured)) [[unlikely]] {
+    out[0] = captured.Size;
+    out[1] = captured.SurfaceInfo;
+    out[2] = captured.Format;
+    out[3] = captured.ColorInfo;
+    return;
+  }
   if (const auto *desc = GuestPtr<const d3d::SurfaceDesc>(va + sizeof(d3d::Resource))) {
     out[0] = desc->Size;
     out[1] = desc->SurfaceInfo;
     out[2] = desc->Format;
     out[3] = desc->ColorInfo;
   }
+}
+
+// Port 458 (2026-11-30; the cache-key audit, gap 1): whether a bound target's header words (as GetHostSurfaceLocked
+// reads them: SurfaceDescWords) differ from the ones its surface was found with: a header re-pointed and bound again at
+// the same address (SetRenderTarget then changes the destination packet only). FastDrawLocked asks it when the
+// destination packet changed, which is much more often than a re-point: a compare, not a gather. A target the gather
+// mapped to another surface (the UI target) or left out compares unequal: gathered again, as before the fix.
+bool TargetHeadersMovedLocked(const u8 *device_state, const Targets &t) {
+  const GuestDevice device(device_state);
+  auto moved = [](u32 va, const HostSurface *s) {
+    if (!s)
+      return true;
+    u32 w[4];
+    SurfaceDescWords(va, w);
+    return w[0] != u32(s->size_word) || w[1] != u32(s->info_word) || w[2] != u32(s->format_word) ||
+           w[3] != u32(s->color_info_word);
+  };
+  for (u32 i = 0; i < t.color_count; ++i) {
+    if (moved(device.U32(d3d::kDeviceOffsetRenderTargets + i * 4), t.colors[i]))
+      return true;
+  }
+  return t.depth && moved(device.U32(d3d::kDeviceOffsetDepthStencil), t.depth);
 }
 
 // banjo-nx (2026-10-23, batch 6b, banjo_renut_diag_repeat_census): frames 0, 1 and 2 of every 32
@@ -11407,7 +16978,17 @@ struct FastState {
   bool declaration_from_va = false;  // the device's declaration (not the shader's own), kept while kFieldDecl is not set
   Targets targets;
   uint64_t surface_epoch = 0;
+  // pgr4-nx (2026-12-07, renut_fast_target_words, A/B 484): the device's target words (the four render targets and the
+  // depth target, device bytes kDeviceOffsetRenderTargets.., as stored) the kept targets were taken with; not valid
+  // after a draw of DrawStateLocked's own.
+  u32 target_words[d3d::kMaxRenderTargets + 1] = {};
+  bool target_words_valid = false;
+  // pgr4-nx (2026-12-07, renut_texture_slot_chunks, A/B 483): the slots the last fill sampled (their device bytes:
+  // tex_fetch_bytes and tex_word_bytes, at the end).
+  u32 tex_bytes_mask = 0;
+  bool tex_bytes_valid = false;
   uint64_t sasrt_write_seq = 0;  // sasrt-nx (2026-10-29): g_surface_write_seq after the last draw (the EDRAM depth restore)
+  uint64_t handed_none_gen = 0;  // pgr4-nx (A/B 533): g_handed_gen when the kept targets were seen holding no hand-over
   ViewportState viewport;
   size_t viewport_tiles = 0;
   u32 viewport_predication = 0;
@@ -11416,15 +16997,15 @@ struct FastState {
   bool textures_valid = false;
   u32 texture_mask = 0;
   uint64_t texture_frame = 0, texture_epoch = 0, depth_epoch = 0;
-  u32 texture_va[32] = {};
-  u32 texture_header[32][6] = {};
-  const TextureObject *texture_obj[32] = {};  // banjo-nx (2026-10-27, Phase A): the slots' objects at the last fill
-  BindEffects fx[32];
-  PipelineKey key{};
+  uint64_t texture_bind_gen = 0;  // pgr4-nx (A/B 492): g_texture_bind_gen after the last fill (0: unknown)
   // banjo-nx (2026-10-27, render thread night): the draw's key where it is (a pipeline cache entry's, or 'key' for one
   // made here: the full path's, a verify's): not copied out of the cache at every key change (about 200 bytes), and
   // whether its blend controls read the blend constant (DrawBlendConstant's loop only when they do).
   const PipelineKey *kp = nullptr;
+  // pgr4-nx (2026-12-07, renut_key_spec_kept, A/B 489): the spec answers' generation (g_spec_gen) the key at kp was last
+  // found to agree with, and that key (null: not known to agree, as after a draw of DrawStateLocked's own).
+  uint64_t key_spec_gen = 0;
+  const PipelineKey *key_spec_kp = nullptr;
   KeyHot kp_hot;  // banjo-nx (2026-10-28): KeyHot::Of(*kp)
   bool blend_used = true;
   uint64_t key_rs_epoch = 0;  // the render-state epoch and the rest (FastDrawLocked's misc) the key was made for
@@ -11470,6 +17051,34 @@ struct FastState {
   // banjo-nx (2026-10-27, banjo_renut_fetch_cache): the kept data was the fetch cache's pool (proven for the kick: kept
   // for the same kick whatever the upload chunk is now).
   bool fetch_kept_pool = false;
+  // pgr4-nx (2026-12-09, renut_spec_held, A/B 549): the spec keep this state's last draw found holding (or made answers
+  // in), and what that keep's own test (sk_holds) read besides the shaders' entries, the depth-only answer and the
+  // targets: the chain number of that draw, the spec generation after it, instancing, the bound-fetch flag, the A/B
+  // word, the colour mask and the slots' dims epoch.
+  const void *spec_held_keep = nullptr;
+  uint64_t spec_held_seq = 0, spec_held_gen = 0, spec_held_dims = 0;
+  u32 spec_held_mask = 0;
+  int spec_held_ab = 0;
+  bool spec_held_per_instance = false, spec_held_bound = false;
+  // pgr4-nx (2026-12-09, A/B 567): whether the vertex shader's cache entry samples textures (textureFetchMask != 0),
+  // taken when the shaders' entries change (and at the full path's store): the vertex texture barrier's test read
+  // the entry's line at every draw.
+  bool vs_texture_fetch = false;
+  // pgr4-nx (2026-12-09, renut_key_spec_by_keep, A/B 560): the spec keep and its answers' number (SpecKeep::answers_gen)
+  // the key at key_spec_kp was last found to agree with (489's check by them, not the global g_spec_gen).
+  const void *key_spec_keep = nullptr;
+  uint64_t key_spec_answers = 0;
+  // pgr4-nx (2026-12-09): the arrays last (~3.4 KB), so the fields above, most of them read at every draw, are
+  // contiguous (they were three groups split by these).
+  // pgr4-nx (2026-12-07, renut_texture_slot_chunks, A/B 483): the device bytes of the slots the last fill sampled
+  // (their fetch constants and texture words, as stored; the slots: tex_bytes_mask).
+  u8 tex_fetch_bytes[d3d::kTextureFetchSlots][24] = {};
+  u32 tex_word_bytes[d3d::kTextureFetchSlots] = {};
+  u32 texture_va[32] = {};
+  u32 texture_header[32][6] = {};
+  const TextureObject *texture_obj[32] = {};  // banjo-nx (2026-10-27, Phase A): the slots' objects at the last fill
+  BindEffects fx[32];
+  PipelineKey key{};
 };
 
 // banjo-nx (2026-10-27): the render-state numbers by content (FastState::rs_epoch). Never two contents for one number:
@@ -11567,12 +17176,12 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
     for (u32 i = 0; i < 20; i += 2) {
       uint64_t w;
       std::memcpy(&w, rs + i, 8);
-      c = __builtin_aarch64_crc32cx(c, w);
+      c = __crc32cd(c, w);  // port 637 (nier-nx 8942cc94): ACLE's intrinsic, as GCC's builtin, also for clang
     }
     for (u32 i = 0; i < 8; i += 2) {
       uint64_t w;
       std::memcpy(&w, sig + i, 8);
-      c = __builtin_aarch64_crc32cx(c, w);
+      c = __crc32cd(c, w);
     }
     slot = (c ^ (c >> 8) ^ (c >> 16) ^ (c >> 24)) & 0xFFu;
     if (ways) {
@@ -11585,7 +17194,10 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
     uint64_t h = 0x9E3779B97F4A7C15ull;
     for (u32 i = 0; i < 20; ++i)
       h = (h ^ rs[i]) * 0xFF51AFD7ED558CCDull;
-    for (u32 i = 0; i < 7; ++i)
+    // Port 429 (2026-11-30; Theft4-NX's U18 MAX): every word of sig, [7] too (the targets' gamma, exponent biases and
+    // dmc's wide alpha), as the CRC path above: states that differed only there landed in one slot and evicted each other
+    // (a new number each time, fast-pipeline misses). Only which slot a state lands in changes.
+    for (u32 i = 0; i < 8; ++i)
       h = (h ^ sig[i]) * 0xC4CEB9FE1A85EC53ull;
     slot = u32(h >> 56);
     if (ways) {
@@ -11609,7 +17221,9 @@ uint64_t RenderStateIdLocked(const u32 rs[20], const Targets &t) {
   e.id = ++g_rs_next_id;
   return e.id;
 }
-FastState g_fast;
+FastState g_fast_single;
+inline FastState &Fast() { return g_fast_single; }
+inline const BindEffects *FastSlotFx() { return g_fast_single.fx; }  // pgr4-nx (A/B 566)
 
 // banjo-nx (2026-10-28, host packets, banjo_renut_host_packets; the user's mandate): a replayed draw's derived state kept
 // by its packet key (ChainHint::packet_key: the device words these answers read, guest/command_buffers.cpp
@@ -11646,9 +17260,10 @@ struct alignas(64) HostPacket {
 };
 constexpr u32 kHostPacketBits = 13;  // 8,192 packets, direct-mapped (a city frame draws ~4,800 states)
 HostPacket *g_host_packets = nullptr;
-inline bool HostPacketsOn() {
+RENUT_SWITCH_HOT(HostPacketsOn, ::banjo::renut_gpu::kDsHostPackets)  // pgr4-nx (2026-12-09, the inlining pass)
+bool HostPacketsOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_host_packets);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsHostPackets, on);
 }
 inline u32 HostPacketIndex(uint64_t key) { return u32((key * 0x9E3779B97F4A7C15ull) >> (64 - kHostPacketBits)); }
 // The slot of a key (the table made at first use).
@@ -11698,6 +17313,42 @@ inline void FastRenderState(const d3d::Device &dev, const u32 *booleans, u32 out
 // key MakeKey made and the pipeline GetPipelineLocked gave, while no prebuilt pipeline came in since.
 // banjo-nx (2026-10-28, total CPU): the pipeline first, with the words its check compares (line 0; it was after the key,
 // on line 3, which the entry's prefetch did not take), then the key's draw-time fields (line 1, KeyHot), then the key.
+// Port 743 (Project G.E.C.K., its draw.cpp of 2026-11-07): an answer on a shader's generic variant, while its own is
+// built, held only until the next built pipeline of any draw came in (the prebuild epoch): while a scene's variants came
+// in one after another, every such draw looked its pipeline up again each time (there 5,000 lookups in 10 s and a render
+// thread at 40-80 ms a frame while ~180 variants arrived). It now also holds renut_provisional_keep_ms. The pixels are
+// the same (the generic variant draws what its own does, at more GPU time), so only the swap to its own is up to that
+// late; a new generation (a pipeline released) still ends every answer at once.
+REXCVAR_DEFINE_INT32(renut_provisional_keep_ms, 250, "Renut",
+                     "Renut's renderer: a draw whose own shader variant is still being built keeps the generic one this "
+                     "many milliseconds before its pipeline is looked up again, instead of at every built pipeline. The "
+                     "same pixels; its own variant is used up to that much later. 0: as before")
+    .range(0, 5000)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+[[gnu::always_inline]] inline uint64_t ProvisionalTicks() {
+#if defined(__aarch64__)
+  uint64_t v;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(v));  // (libnx armGetSystemTick)
+  return v;
+#else
+  return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count());
+#endif
+}
+uint64_t ProvisionalKeepTicks() {
+  static const uint64_t keep = [] {
+    const uint64_t ms = uint64_t(std::clamp(int(REXCVAR_GET(renut_provisional_keep_ms)), 0, 5000));
+#if defined(__aarch64__)
+    uint64_t hz;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    return ms * hz / 1000u;
+#else
+    return ms * 1'000'000ull;
+#endif
+  }();
+  return keep;
+}
+
 struct FastPipeline {
   plume::RenderPipeline *pipeline = nullptr;
   uint64_t rs_epoch = 0, layout_hash = 0, prebuild_epoch = 0, generation = 0;
@@ -11707,6 +17358,12 @@ struct FastPipeline {
   bool provisional = true;  // banjo-nx (2026-10-28): the answer holds only for its prebuild epoch (LastPipelineProvisional)
   uint8_t stamp = 0;  // blur-nx (2026-11-18, #16): g_fast_pipeline_stamp at its last use (the older way is replaced)
   KeyHot hot;
+  // pgr4-nx (2026-12-09, A/B 559): the spec keep and its answers' number the key's spec part (fetch_pad, the clip bit,
+  // sasrt_words, the fetch spec) was last found equal to or made from: while they are the draw's, that part is equal
+  // without reading it (the key's own lines).
+  const void *spec_keep = nullptr;
+  uint64_t spec_gen = 0;
+  uint64_t made_ticks = 0;  // port 743: when a provisional answer was made (ProvisionalTicks)
   PipelineKey key{};
 };
 static_assert(offsetof(FastPipeline, hot) == 64, "FastPipeline: line 0 the check, line 1 the key's draw-time fields");
@@ -11721,7 +17378,11 @@ inline u32 FastPipelineIndex(uint64_t rs_epoch, const ShaderCacheEntry *vs, cons
   uint64_t h = rs_epoch * 0x9E3779B97F4A7C15ull;
   h ^= (uint64_t(reinterpret_cast<uintptr_t>(vs)) >> 4) * 0xFF51AFD7ED558CCDull;
   h ^= (uint64_t(reinterpret_cast<uintptr_t>(ps)) >> 4) * 0xC4CEB9FE1A85EC53ull;
-  h ^= layout_hash + misc;
+  // pgr4-nx (2026-12-09): the set from misc without its A/B bits (16 up): an entry still compares the whole misc, so no
+  // pipeline crosses halves, but each A/B target's off half had a set layout of its own, with conflicts of its own:
+  // A/B 516, whose halves run the same code since 574, read -0.63 % (se 0.04 %), 501's 0.0 %. Measuring only:
+  // without an A/B (the A/B word 0) the sets are as before.
+  h ^= layout_hash + (misc & 0xFFFFu);
   return u32(h ^ (h >> 29)) & (kFastPipelines - 1);
 }
 // banjo-nx (2026-10-27, banjo_renut_diag_draw_kinds): the last draw's kind, fields and path, set by FastDrawLocked and
@@ -11794,6 +17455,28 @@ u32 FastForceFields() {
   return mask;
 }
 
+// pgr4-nx (2026-12-09, A/B 555): whether any per-draw diagnostic FastDrawLocked's entry test reads can be set at all:
+// the resolve trace's frames (banjo_renut_diag_resolve_trace, or an S4 frame capture: ResolveTraceFrameStart) or a
+// stream dump (banjo_renut_diag_stream_dump_vs, g_dump_fetch's only source). Without any, the traced frame's flag and
+// g_dump_fetch stay false and g_trace_draws is never read. A/B 555's off half reads them at every draw, as before.
+inline bool FdlDiagAnySw() {
+  return ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsFdlDiagAny, [] {
+    static const bool any = REXCVAR_GET(banjo_renut_diag_resolve_trace) || S4CaptureOn() ||
+                            !REXCVAR_GET(banjo_renut_diag_stream_dump_vs).empty();
+    return any || banjo::renut_gpu::g_ab_off_plain == 555 || !::banjo::renut_gpu::DrawRound3KeepsOn();  // (port 659)
+  });
+}
+// pgr4-nx (2026-12-09, A/B 553): whether banjo_renut_diag_fast_force (a diagnostic, empty by default) names anything,
+// from the switch table: FastForceFields read its window list's guard and bounds (two lines) at every fast draw to find
+// it empty. A/B 553's off half asks FastForceFields at every draw, as before.
+RENUT_SWITCH_HOT(FastForceAnySw, ::banjo::renut_gpu::kDsFastForceAny)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FastForceAnySw_slow_() {
+  static const bool any = !REXCVAR_GET(banjo_renut_diag_fast_force).empty();
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFastForceAny,
+                                            any || banjo::renut_gpu::g_ab_off_plain == 553 ||
+                                                !::banjo::renut_gpu::DrawRound3KeepsOn());  // (port 659)
+}
+
 // The reasons a draw went to DrawStateLocked, by the first met (the 10 s line).
 enum FastWhy : u32 {
   kFastNoState, kFastBreak, kFastCall, kFastFields, kFastSurfaces, kFastDiag, kFastShaders, kFastDecl, kFastExports,
@@ -11809,7 +17492,7 @@ inline int FastMiss(u32 why) {
 // banjo-nx (2026-10-26, the record-time draw path's round 3: the next draw's lookups ahead): the texture slots the
 // last draw bound (most next draws bind the same ones), and a slot's memo entry fetched for the given texture and
 // fetch constant (render thread).
-u32 FastTextureMaskGuess() { return g_fast.valid ? g_fast.texture_mask : 0u; }
+u32 FastTextureMaskGuess() { return Fast().valid ? Fast().texture_mask : 0u; }
 void PrefetchTextureMemoLocked(u32 va, const d3d::TextureFetchConstant &fetch) {
   const TextureSlotMemo &m = TextureMemoSlot(va, TextureFetch::FromGuest(fetch));
   __builtin_prefetch(&m);
@@ -11848,9 +17531,10 @@ inline bool AsuraClearBindsClearedOnlyOn() {
   static const bool on = REXCVAR_GET(asura_renut_clear_binds_cleared_only);
   return on;
 }
-bool ClearRepeatOn() {
+RENUT_SWITCH_HOT(ClearRepeatOn, ::banjo::renut_gpu::kDsClearRepeat)  // pgr4-nx (2026-12-09, the inlining pass)
+bool ClearRepeatOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_clear_repeat);
-  return on && banjo::renut_gpu::g_ab_off_plain != 67;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsClearRepeat, on && banjo::renut_gpu::g_ab_off_plain != 67);
 }
 // The levels the resolves since the last ones left, from level 0 as it is now: the same as at those resolves (only
 // resolves, each widening the region, wrote level 0 since; anything else that writes it flushes first). Outside the
@@ -11884,11 +17568,12 @@ void ForgetBoundGraphicsStateLocked() {
 
 void InvalidateFastDrawLocked() {
   ForgetSpecKeepLocked();
-  g_fast.valid = false;
+  Fast().valid = false;
   ++g_fast_pipeline_generation;
   ++g_packet_epoch;  // banjo-nx (2026-10-28, host packets)
   for (LastStreamSource &l : g_last_stream_sources)  // banjo-nx (2026-10-27): they name the shader record
     l.valid = false;
+  g_bound_fetch_plan.valid = false;  // pgr4-nx (A/B 252)
 }
 // banjo-nx (2026-10-28, per-draw night, render/draw.h). The fast state names records by its shader pointers, its
 // declaration (a vertex shader's bound or fetch declaration is inside that shader's record's ownership) and its
@@ -11897,13 +17582,32 @@ void InvalidateFastDrawLocked() {
 // the full path and made their pipeline keys again.
 void InvalidateFastDrawForRecordLocked(const void *record) {
   ForgetSpecKeepLocked();  // banjo-nx (2026-11-21): the kept spec answers read the vertex shader record's summary
-  if (g_fast.vs == record || g_fast.ps == record || g_fast.declaration == record)
-    g_fast.valid = false;
+  if (Fast().vs == record || Fast().ps == record || Fast().declaration == record)
+    Fast().valid = false;
   for (LastStreamSource &l : g_last_stream_sources)
     l.valid = false;
+  g_bound_fetch_plan.valid = false;  // pgr4-nx (A/B 252)
   ++g_fast_record_drops;
   ++g_packet_epoch;  // banjo-nx (2026-10-28, host packets): a packet may name the record (a few a 10 s in the city)
 }
+
+// Port 550 (renut_edram_stencil): the EDRAM writes' order and the stencil taken from the colour (defined before
+// DrawStateLockedInner).
+void EdramStencilNoteDrawLocked(const Targets &t, const PipelineKey &key);
+void EdramStencilNoteDrawSlow(const Targets &t, u32 color_count, u32 color_mask, u32 depth_control,
+                              u32 stencil_ref_mask);  // pgr4-nx: the fast path's (its KeyHot)
+// pgr4-nx (2026-12-09): the fast path's note with renut_edram_stencil's test inline (off for PGR4 since e68: the call
+// returned at once, 0.38 % of the line bench's render thread in e101 once GCC stopped inlining it).
+namespace {
+[[gnu::always_inline]] inline bool EsOn();  // (defined with the EDRAM stencil, below)
+}  // namespace
+[[gnu::always_inline]] inline void EdramStencilNoteDrawLocked(const Targets &t, u32 color_count, u32 color_mask,
+                                                            u32 depth_control, u32 stencil_ref_mask) {
+  if (EsOn())
+    EdramStencilNoteDrawSlow(t, color_count, color_mask, depth_control, stencil_ref_mask);
+}
+void EdramStencilNoteClearLocked(const Targets &t, u32 flags);
+void EdramStencilFromColourLocked(const Targets &t);
 
 namespace {
 
@@ -12088,9 +17792,11 @@ bool FastExportReads(const GuestDevice &device, const DrawCall &call, const Shad
 // sample written). deko3d's mask is a command, not pipeline state (plume Deko3DSetSampleMask, recorded when it
 // changes): the pipeline key and its lists stay as they are. Only on a multisampled target; host sample j takes guest
 // sample j's bit (the base only ever lowers a target's count).
-void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &device, const Targets &t) {
+// pgr4-nx (2026-12-09, the inlining pass): always inline (two callers; out of line in e95, 0.51 %).
+[[gnu::always_inline]] inline void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &device,
+                                                       const Targets &t) {
 #if defined(PLUME_DEKO3D)
-  static const bool on = REXCVAR_GET(banjo_deko3d_sample_mask);
+  const bool on = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsSampleMask, REXCVAR_GET(banjo_deko3d_sample_mask));  // pgr4-nx (A/B 547)
   if (!on || !cmd)
     return;
   const HostSurface *first = t.color_count ? t.colors[0] : t.depth;
@@ -12103,6 +17809,11 @@ void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &devic
     if (mask == all)
       mask = 0xFFFFu;
   }
+  // pgr4-nx (2026-12-08, A/B 502): recorded only when it changes on the list (plume's Deko3DSetSampleMask leaves the
+  // same mask out per list; the render thread recorded it at every draw for the stage to drop).
+  if (mask == g_bound.sample_mask && DrawSmallKeepsOn() && banjo::renut_gpu::g_ab_off_plain != 502)
+    return;
+  g_bound.sample_mask = mask;
   banjo::renut_gpu::record::SetSampleMask(cmd, mask);
 #else
   (void)cmd;
@@ -12111,27 +17822,326 @@ void SetSampleMaskLocked(plume::RenderCommandList *cmd, const GuestDevice &devic
 #endif
 }
 
+// pgr4-nx (2026-12-07, the user's part 2; renut_texture_slot_chunks, A/B 483): the texture fields (the fetch constants
+// and the texture words) for the slots the draw samples only. The chain marks a field changed when any 64-byte chunk of
+// it changed, and texture slots 24-25's chunk (device 0x6C0-0x6FF) also holds the first vertex fetch constants
+// (0x6F0-): PGR4's rewritten buffer moves its fetch constant at every draw, so every such draw (55-63 % of a driven
+// race) filled its textures again (FillTextures, 5.5-5.9 % of the render thread) though no slot it samples changed. With
+// none of the sampled slots' chunks changed, the draw takes the kept path, which proves each sampled slot's guest
+// header as it does for a draw whose texture fields did not change at all. Exact: FillTextures reads, of the device,
+// only the sampled slots' fetch constants and texture words (SlotTextureVa), and the rest of its inputs keep their own
+// tests (the texture mask, the targets, the epochs and the frame, the headers).
+REXCVAR_DEFINE_BOOL(renut_texture_slot_chunks, true, "Renut",
+                    "Renut's renderer: a draw's textures are filled again only when a chunk of a slot it samples "
+                    "changed, not any texture fetch constant or texture word (PGR4's vertex fetch constant shares a "
+                    "chunk with texture slots 24-25 and changed at most draws). Exact. false: any change, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct TexSlotChunkTable {
+  ChainMask m[d3d::kTextureFetchSlots];
+};
+constexpr u32 kTextureFetchDeviceOffset = 1152;  // 0x480: m_Constants.TextureFetch, 24 bytes a slot
+static_assert(FieldsOfRange(kTextureFetchDeviceOffset, 24 * d3d::kTextureFetchSlots) == kFieldFetch);
+constexpr TexSlotChunkTable MakeTexSlotChunkTable() {
+  TexSlotChunkTable t{};
+  for (u32 r = 0; r < d3d::kTextureFetchSlots; ++r) {
+    const ChainMask a = ChainMaskOf(kTextureFetchDeviceOffset + 24 * r, kTextureFetchDeviceOffset + 24 * r + 23);
+    const ChainMask b = ChainMaskOf(d3d::kDeviceOffsetTextures + 4 * r, d3d::kDeviceOffsetTextures + 4 * r + 3);
+    t.m[r].m[0] = a.m[0] | b.m[0];
+    t.m[r].m[1] = a.m[1] | b.m[1];
+  }
+  return t;
+}
+inline constexpr TexSlotChunkTable kTexSlotChunks = MakeTexSlotChunkTable();
+uint64_t g_tex_fields_narrowed = 0;  // the 10 s line's: draws whose texture fields changed in no slot they sample
+RENUT_SWITCH_HOT(TexSlotChunksOn, ::banjo::renut_gpu::kDsTexSlotChunksOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TexSlotChunksOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_slot_chunks);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTexSlotChunksOn, on && banjo::renut_gpu::g_ab_off_plain != 483);  // A/B 483
+}
+uint64_t g_tex_fields_by_bytes = 0;  // the 10 s line's: of those, found by the slots' bytes (their chunks changed)
+// pgr4-nx (2026-12-07, A/B 492): see FastDrawLocked's fill (the slots whose inputs are the last fill's kept).
+REXCVAR_DEFINE_BOOL(renut_texture_slots_kept, true, "Renut",
+                    "Renut's renderer: at a fast draw's texture fill, the slots whose device bytes, header and texture "
+                    "epochs are the last fill's keep their words (as the slot's last answer would give them) and only "
+                    "the others are filled. Exact. false: every sampled slot filled")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TexSlotsKeptOn, ::banjo::renut_gpu::kDsTexSlotsKept)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TexSlotsKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_texture_slots_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTexSlotsKept, on);
+}
+uint64_t g_tex_slots_kept = 0, g_tex_slots_kept_draws = 0, g_tex_slots_kept_differ = 0;  // the 10 s line's
+// After a fill of the fast path: the sampled slots' device bytes, for the next draws' compare (A/B 483). Slots 24-25's
+// fetch chunk holds the vertex fetch constants and slots 0-1's texture words share theirs with the stream words, so a
+// changed chunk is then asked byte by byte.
+inline void KeepTextureBytes(FastState &f, const u8 *device_state, u32 texture_mask) {
+  const u32 mask = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    std::memcpy(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r, 24);
+    std::memcpy(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4);
+  }
+  f.tex_bytes_mask = mask;
+  f.tex_bytes_valid = true;
+}
+// Whether the slots of 'mask' hold the bytes kept at the last fill.
+inline bool TextureBytesSame(const FastState &f, const u8 *device_state, u32 mask) {
+  if (!f.tex_bytes_valid || (mask & ~f.tex_bytes_mask) != 0)
+    return false;
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    if (!SameBytes<24>(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r) ||  // (inline)
+        std::memcmp(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4) != 0)
+      return false;
+  }
+  return true;
+}
+// pgr4-nx (2026-12-07, the user's part 2; renut_fast_target_words, A/B 484): see FastDrawLocked's targets_changed.
+REXCVAR_DEFINE_BOOL(renut_fast_target_words, true, "Renut",
+                    "Renut's renderer: the fast draw takes its render targets again only when the five target words "
+                    "changed, not their 64-byte chunk (which also holds the index buffer and stream words, new at "
+                    "nearly every draw), as the full path's targets reuse already did. Exact. false: the chunk")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_target_words_same = 0;  // the 10 s line's: draws whose target chunk changed and words did not
+RENUT_SWITCH_HOT(FastTargetWordsOn, ::banjo::renut_gpu::kDsFastTargetWordsOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool FastTargetWordsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fast_target_words);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFastTargetWordsOn, on && banjo::renut_gpu::g_ab_off_plain != 484);  // A/B 484
+}
+
+// pgr4-nx (2026-12-07, renut_immediate_packet_keys): under banjo_renut_fast_draw_verify, a host packet's shaders and
+// targets against the lookups they stand for (the bools, alpha test and viewport are made again under the verify, and
+// the render-state words are checked by the pipeline key's compare at the end; the shaders and targets were trusted).
+uint64_t g_packet_verify_checked = 0, g_packet_verify_differ = 0;  // the 10 s line's (with the verify)
+[[gnu::noinline, gnu::cold]] void VerifyPacketShaders(const GuestDevice &device, const ShaderRecord *vs,
+                                                      const ShaderRecord *ps, const plume::RenderShader *host_vs,
+                                                      const plume::RenderShader *host_ps) {
+  ++g_packet_verify_checked;
+  const ShaderRecord *lvs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  const ShaderRecord *lps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  const bool same = lvs == vs && lps == ps && (!lvs || HostShaderOf(const_cast<ShaderRecord *>(lvs)) == host_vs) &&
+                    (!lps || HostShaderOf(const_cast<ShaderRecord *>(lps)) == host_ps);
+  if (!same) {
+    ++g_packet_verify_differ;
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("banjo_renut_fast_draw_verify: a host packet's shaders differ from the device's (VS {:016X})",
+                vs ? vs->hash : 0);
+  }
+}
+[[gnu::noinline, gnu::cold]] void VerifyPacketTargets(const GuestDevice &device, const Targets &kept,
+                                                      const ShaderRecord *vs, const ShaderRecord *ps,
+                                                      const char *whose = "a host packet's") {
+  ++g_packet_verify_checked;
+  Targets fresh;
+  bool same = GatherTargets(device, fresh);
+  if (same) {
+    if (fresh.depth && fresh.color_count && fresh.depth->scale != fresh.scale)
+      DropSmallerDepth(device, fresh, vs ? vs->hash : 0, ps ? ps->hash : 0);
+    if (DropUnusedDepthOn() && fresh.depth && fresh.color_count &&
+        (u32(device.dev().m_ControlPacket.DepthControl) & 3u) == 0u) {
+      fresh.depth = nullptr;
+      fresh.depth_dropped = true;
+    }
+    same = fresh.color_count == kept.color_count && fresh.depth == kept.depth &&
+           fresh.depth_dropped == kept.depth_dropped && fresh.width == kept.width && fresh.height == kept.height;
+    for (u32 i = 0; i < d3d::kMaxRenderTargets && same; ++i)
+      same = fresh.colors[i] == kept.colors[i];
+  }
+  if (!same) {
+    ++g_packet_verify_differ;
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("banjo_renut_fast_draw_verify: {} targets differ from the device's ({} colour targets "
+                "kept, {} now; depth {} / {})",
+                whose, kept.color_count, fresh.color_count, static_cast<const void *>(kept.depth),
+                static_cast<const void *>(fresh.depth));
+  }
+}
+
+// pgr4-nx (2026-12-07, renut_steady_census, off; the user's 20 ms goal): of the fast path's draws, the ones that needed
+// nothing made again but their geometry and constants (fields of the vertex fetch, stream and index words only; no
+// target, texture, header, viewport, render-state, spec or key input moved; the same pipeline and framebuffer bound),
+// and for the others which inputs moved (a draw counts under each of its inputs). Sizes a steady draw's own path.
+REXCVAR_DEFINE_BOOL(renut_steady_census, false, "Renut/Diagnostics",
+                    "Renut's renderer: a 10 s census of the fast path's draws that changed only their geometry and "
+                    "constants, and which inputs moved at the others. Diagnostics")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#if !defined(RENUT_DIAG_CENSUS_OFF)  // (pgr4-nx 2026-12-09: see SteadyCensusOn's declaration)
+RENUT_SWITCH_HOT(SteadyCensusOn, ::banjo::renut_gpu::kDsSteadyCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool SteadyCensusOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_steady_census);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsSteadyCensusOn, on);
+}
+#endif
+// pgr4-nx (2026-12-07, A/B 489): see key_inputs in FastDrawLocked.
+REXCVAR_DEFINE_BOOL(renut_key_spec_kept, true, "Renut",
+                    "Renut's renderer: the fast path compares the kept pipeline key with the spec answers (spec words, "
+                    "plain fetches, clip bit, fetch spec) only when the answers were made again since the key was last "
+                    "found to agree with them. The same answers and key compare the same. false: at every draw")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(KeySpecKeptOn, ::banjo::renut_gpu::kDsKeySpecKeptOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool KeySpecKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_key_spec_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeySpecKeptOn, on);
+}
+enum SteadyWhy : u32 {
+  kSwFields, kSwTargets, kSwTextures, kSwHeaders, kSwViewport, kSwExports, kSwRs, kSwSpec, kSwKey, kSwPipeline,
+  kSwBindTargets, kSwShaders, kSwCount
+};
+struct SteadyCensus {
+  uint64_t draws = 0, geometry_fields = 0, steady = 0, steady_after_geometry_fields = 0;
+  uint64_t why[kSwCount] = {};
+  uint64_t fields_bits[18] = {};  // the chain's fields at the draws whose fields were not the geometry's alone
+  // The fast path's time (counter ticks) at steady draws and the others: in all, and in the geometry's part.
+  uint64_t ticks[2] = {}, geometry_ticks[2] = {};
+  // By section: before the geometry, the geometry, to the textures, the textures, bools to the constants, the
+  // constants, the key and pipeline, binds and the draw.
+  uint64_t section_ticks[2][8] = {};
+  uint64_t sub_ticks[2][16] = {};  // the sub-timers (FastDrawLocked's steady_sub)
+  // By case (whatever the draw's kind): FillTextures calls with a bind, with memo answers (no bind), with the slots' last
+  // answers only; the spec answers made, kept by their words, kept; the fetch data none, kept, uploaded; [9] calls with
+  // no slot left to fill (every sampled slot kept, A/B 492).
+  uint64_t case_ticks[10] = {}, case_count[10] = {}, case_slots[3] = {};
+  // pgr4-nx (2026-12-08): the fill cases' (with a bind, memo answers, last answers, nothing left) FillTextures parts
+  // (g_fill_t: to the first pass, the first pass, the main pass, of it the last answers, those slots, with a layout
+  // changed); the rest of the case's time is the call's tail. fill_paths: g_fill_t[6-17] summed (the memo's answers,
+  // the content check's by its kind: time and count).
+  uint64_t fill_parts[4][6] = {}, fill_paths[12] = {};
+  // pgr4-nx (with renut_material_classes): the others by material: not changed, changed and met, changed and new.
+  uint64_t mat_draws[3] = {}, mat_ticks[3] = {}, mat_sub[3][16] = {};
+};
+SteadyCensus g_steady_census;
+[[gnu::always_inline]] inline uint64_t SteadyTicks() {
+#if defined(__aarch64__)
+  uint64_t v;
+  asm volatile("mrs %0, cntpct_el0" : "=r"(v));  // (libnx armGetSystemTick: cntvct_el0 traps at EL0 on Horizon)
+  return v;
+#else
+  return uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+double SteadyTicksPerUs() {
+#if defined(__aarch64__)
+  uint64_t f;
+  asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+  return double(f) / 1e6;
+#else
+  return double(std::chrono::steady_clock::period::den) / double(std::chrono::steady_clock::period::num) / 1e6;
+#endif
+}
+// pgr4-nx (renut_steady_census): a case's time since 'since' (SteadyCensus::case_ticks).
+inline void SteadyCase(u32 k, uint64_t since, u32 slots = 0) {
+  SteadyCensus &c = g_steady_census;
+  c.case_ticks[k] += SteadyTicks() - since;
+  ++c.case_count[k];
+  if (k < 3)
+    c.case_slots[k] += slots;
+}
+
+REXCVAR_DEFINE_BOOL(renut_profile_mark_kept, true, "Renut",
+                    "Renut's renderer, with renut_gpu_profile on: a fast draw that keeps its targets marks their "
+                    "label for the GPU profile itself instead of binding the targets again at every draw of a timed "
+                    "frame. The same pixels. In-run A/B 571")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// pgr4-nx (2026-12-09): off by default: A/B 575 on the line read +0.57 % (se 0.05 %): the guest ranges' line pays.
+REXCVAR_DEFINE_BOOL(renut_mesh_prefetch_hit_lines, false, "Renut",
+                    "Renut's renderer: a mesh object's prefetch asks for the lines a hit reads, not the guest "
+                    "ranges' line. Prefetches only. In-run A/B 575")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool MeshPrefetchHitLinesOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_mesh_prefetch_hit_lines);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsMeshPrefetchHitLines,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 575);
+}
+REXCVAR_DEFINE_BOOL(renut_target_writes_prefetch_off, true, "Renut",
+                    "Renut's renderer: the fast path does not prefetch its targets' write counters. Prefetches "
+                    "only. In-run A/B 576")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(TargetWritesPrefetchOffOn, ::banjo::renut_gpu::kDsTargetWritesPrefetchOff)  // pgr4-nx (A/B 576)
+bool TargetWritesPrefetchOffOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_target_writes_prefetch_off);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTargetWritesPrefetchOff,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 576);
+}
+// pgr4-nx (2026-12-09): off by default: A/B 580 on the line read +1.68 % (se 0.04 %), the null target beside it
+// -0.65 %: the kept headers' prefetch costs, as 178's did.
+REXCVAR_DEFINE_BOOL(renut_kept_headers_prefetch, false, "Renut",
+                    "Renut's renderer, with renut_fast_prefetches_late: the kept texture slots' guest headers still "
+                    "asked for at the fast path's start (a steady draw compares them). Prefetches only. In-run A/B "
+                    "580")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(KeptHeadersPrefetchOn, ::banjo::renut_gpu::kDsKeptHeadersPrefetch)  // pgr4-nx (A/B 580)
+bool KeptHeadersPrefetchOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_kept_headers_prefetch);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsKeptHeadersPrefetch,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 580);
+}
+REXCVAR_DEFINE_BOOL(renut_fast_prefetches_late, true, "Renut",
+                    "Renut's renderer: the fast path asks for no texture slot, header or pipeline entry lines early; "
+                    "FillTextures asks for the slots' lines itself in its first pass. Prefetches only. In-run A/B "
+                    "574 (178's off half)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+RENUT_SWITCH_HOT(FastPrefetchesLateOn, ::banjo::renut_gpu::kDsFastPrefetchesLate)  // pgr4-nx (A/B 574)
+bool FastPrefetchesLateOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_fast_prefetches_late);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFastPrefetchesLate,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 574);
+}
+RENUT_SWITCH_HOT(ProfileMarkKeptOn, ::banjo::renut_gpu::kDsProfileMarkKept)  // pgr4-nx (A/B 571)
+bool ProfileMarkKeptOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_profile_mark_kept);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsProfileMarkKept,
+                                            on && banjo::renut_gpu::g_ab_off_plain != 571);
+}
 int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kFastDraw);  // blur-nx (2026-11-17)
+  // pgr4-nx (2026-12-08): the census switch read once (a call and a guard at ~40 places a draw before), and its arrays
+  // zeroed only with it on.
+  const bool steady_on = SteadyCensusOn();
+  // pgr4-nx (2026-12-08): the card proofs' census (PagesClean); (A/B 557) PagesClean asks the steady census' switch
+  // itself (the table), not a flag stored here at every draw.
+  if (banjo::renut_gpu::g_ab_off_plain == 557)
+    g_cards_census = steady_on;
+  const uint64_t steady_t0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (renut_steady_census)
+  uint64_t steady_st[9];  // the sections' boundaries (renut_steady_census)
+  uint64_t steady_sub[16];  // the sub-timers' sums
+  if (steady_on) [[unlikely]] {
+    std::memset(steady_st, 0, sizeof(steady_st));
+    std::memset(steady_sub, 0, sizeof(steady_sub));
+  }
   // It keeps what the persistent shared constants, the pushed constants and the chain's hints make possible.
   // banjo-nx (round 4, ARM): the switches read once, one guard a draw.
   struct Config {
     bool on, draw_log, census, verify;
   };
-  static const Config cfg = [] {
-    Config c;
-    c.on = REXCVAR_GET(banjo_renut_fast_draw) && REXCVAR_GET(banjo_renut_persistent_shared) &&
-           REXCVAR_GET(banjo_renut_fetch_data_unread) && REXCVAR_GET(banjo_renut_chain_reuse);
-    c.draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) || REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0;
-    c.census = REXCVAR_GET(banjo_renut_diag_fast_census) || UnleashedCensusOn();
-    c.verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
-    return c;
-  }();
-  FastState &f = g_fast;
-  g_skip_fx = f.fx;  // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip's array
+  // pgr4-nx (A/B 547): the four answers from one byte of the switch table (1 | on << 1 | draw_log << 2 | census << 3
+  // | verify << 4), the static only when this half has none yet.
+  Config cfg;
+  if (const uint8_t renut_cfg_ = ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsFdlConfig]) {
+    cfg = Config{(renut_cfg_ & 2) != 0, (renut_cfg_ & 4) != 0, (renut_cfg_ & 8) != 0, (renut_cfg_ & 16) != 0};
+  } else {
+    static const Config cfg_slow = [] {
+      Config c;
+      c.on = REXCVAR_GET(banjo_renut_fast_draw) && REXCVAR_GET(banjo_renut_persistent_shared) &&
+             REXCVAR_GET(banjo_renut_fetch_data_unread) && REXCVAR_GET(banjo_renut_chain_reuse);
+      c.draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) || REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 ||
+                   !REXCVAR_GET(renut_diag_ps_constants).empty();  // port 444: LogPsConstants is the full path's
+      c.census = REXCVAR_GET(banjo_renut_diag_fast_census) || UnleashedCensusOn();
+      c.verify = REXCVAR_GET(banjo_renut_fast_draw_verify);
+      return c;
+    }();
+    cfg = cfg_slow;
+    if (::banjo::renut_gpu::DrawSwitchAllowed(::banjo::renut_gpu::kDsFdlConfig))
+      ::banjo::renut_gpu::g_draw_switches.v[::banjo::renut_gpu::kDsFdlConfig] = u8(1u | u32(cfg.on) << 1 | u32(cfg.draw_log) << 2 | u32(cfg.census) << 3 |
+                                                       u32(cfg.verify) << 4);
+  }
+  FastState &f = Fast();
+  if (banjo::renut_gpu::g_ab_off_plain == 566)  // pgr4-nx (A/B 566): FillTextures tests FastSlotFx() instead
+    g_skip_fx = f.fx;  // banjo-nx (2026-10-28): banjo_renut_texture_slot_skip's array
   // banjo-nx (2026-10-27, render thread night): the A/B half read once (it changes between frames, on this thread).
   const int ab = banjo::renut_gpu::g_ab_off_plain;
-  if (!cfg.on || !IsDeko3D() || ab == 25)
+  if (!cfg.on || !IsDeko3DSw() || ab == 25)
     return 0;
   if (!f.valid)
     return FastMiss(kFastNoState);
@@ -12143,7 +18153,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool point = call.primitive == kPointList;
   if (call.tessellation || (point && !PointFastDrawOn()))
     return FastMiss(kFastCall);
-  const u32 fields = chain.fields | FastForceFields();  // culdcept-nx: banjo_renut_diag_fast_force
+  // (pgr4-nx: kept apart, so 483 and 484 narrow no forced field; A/B 553: asked only when a window was given)
+  const u32 forced_fields = FastForceAnySw() ? FastForceFields() : 0u;
+  const u32 fields = chain.fields | forced_fields;  // culdcept-nx: banjo_renut_diag_fast_force
   // banjo-nx (2026-10-28, per-draw night): the predication is one of the viewport's inputs below (the viewport is all
   // that reads it); A/B 61's off half sends the draw the full way as before.
   if ((fields & kFieldPredication) && ab == 61)
@@ -12151,13 +18163,37 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // The targets gathered again (stage 2) when their words changed, a target was built, retired or rebound since
   // (the surface epoch), or the draw before's depth target was left out (DropSmallerDepth, which reads the depth
   // control) and the depth control may have changed.
-  const bool targets_changed = (fields & kFieldTargets) || f.surface_epoch != SurfaceEpochLocked() ||
-                               (f.targets.depth_dropped && (fields & kFieldViewPackets)) ||
+  // Port 458 (2026-11-30; the cache-key audit, gaps 1 and 4): also when the destination packet changed (a surface
+  // header re-pointed and bound again at the same address: SetRenderTarget writes its ColorInfo and SurfaceInfo there
+  // and the target word stays; the surface epoch moves only once something looks the new header up: Angry Birds
+  // Trilogy's re-pointed heap header, Blur's stack headers, port 174's "wrong view"), and after a smaller depth target
+  // was kept when the depth control may have changed (as after a drop).
+  // pgr4-nx (2026-12-07, renut_fast_target_words, A/B 484): kFieldTargets only when the five target words differ from
+  // the ones the kept targets were taken with, as DrawStateLocked's targets reuse compares them (banjo-nx 2026-10-26):
+  // their chunk also holds the index buffer word and the first stream words, which change at nearly every draw, so the
+  // fast path gathered its targets again (and made its render-state, bools and viewport answers again, and asked
+  // BindTargets' test) at nearly every draw. The same words: the same as a draw whose chunk did not change at all; the
+  // targets' other inputs keep their own tests below (the surface epoch, the destination headers, the depth drop).
+  bool target_field = (fields & kFieldTargets) != 0;
+  bool targets_kept_by_words = false;
+  if (target_field && !(forced_fields & kFieldTargets) && f.target_words_valid && FastTargetWordsOn() &&
+      SameBytes<16>(device_state + d3d::kDeviceOffsetRenderTargets, f.target_words) &&  // pgr4-nx (2026-12-09): inline
+      std::memcmp(device_state + d3d::kDeviceOffsetRenderTargets + 16, reinterpret_cast<const u8 *>(f.target_words) + 16,
+                  4) == 0) {
+    target_field = false;
+    targets_kept_by_words = true;
+    ++g_target_words_same;
+  }
+  const bool targets_changed = target_field || f.surface_epoch != SurfaceEpochLocked() ||
+                               ((fields & kFieldDest) && TargetHeadersMovedLocked(device_state, f.targets)) ||
+                               ((f.targets.depth_dropped || f.targets.depth_kept_smaller) &&
+                                (fields & kFieldViewPackets)) ||
                                (DropUnusedDepthOn() && f.targets.depth && f.targets.color_count &&
                                 (fields & kFieldViewPackets) &&
                                 (u32(reinterpret_cast<const d3d::Device *>(device_state)->m_ControlPacket.DepthControl) &
                                  3u) == 0u);  // deadpool-nx (deadpool_drop_unused_depth): see GatherTargets' drop below
-  if (cfg.draw_log || cfg.census || banjo::renut_gpu::ResolveTraceOn() || g_dump_fetch)
+  // pgr4-nx (A/B 555): the traced frame's flag and the stream dump's only when one of them can be set at all.
+  if (cfg.draw_log || cfg.census || (FdlDiagAnySw() && (banjo::renut_gpu::ResolveTraceOn() || g_dump_fetch)))
     return FastMiss(kFastDiag);
   const bool verify = cfg.verify;
   auto &s = State();
@@ -12166,6 +18202,17 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const GuestDevice device(device_state);
   if (!device.valid())
     return FastMiss(kFastNoState);
+  // pgr4-nx (2026-12-07, A/B 484): under the verify, targets kept by their words against a gather.
+  if (verify && targets_kept_by_words && !targets_changed) [[unlikely]]
+    VerifyPacketTargets(device, f.targets, f.vs, f.ps, "the targets kept by their words (renut_fast_target_words):");
+  // pgr4-nx (2026-12-05, renut_ib_header_prefetch / A/B 248): the index buffer's header in guest memory, which
+  // WholeGeometryTry reads (its byte swaps 8 % of that function's console samples) after the shaders, the targets and the
+  // texture words: fetched now, while those run.
+  if (call.indexed && IbHeaderPrefetchOn()) {
+    if (const u32 ib_va = device.U32(d3d::kDeviceOffsetIndexBuffer))
+      if (const auto *ib = GuestPtr<const d3d::IndexBuffer>(ib_va))
+        __builtin_prefetch(ib);
+  }
 
   // banjo-nx (2026-10-28, host packets): this state's packet, when one holds (its first lines came an op ago). The slot
   // gets this draw's answers at the end when it has none for this state, or stale ones. A/B 65's off half neither takes
@@ -12195,6 +18242,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     device_ps = pk->ps;
     host_vs = pk->host_vs;
     host_ps = pk->host_ps;
+    if (verify) [[unlikely]]
+      VerifyPacketShaders(device, vs, device_ps, host_vs, host_ps);  // pgr4-nx (2026-12-07)
     for (const ShaderRecord *r : {vs, device_ps}) {
       if (const char *p = reinterpret_cast<const char *>(r)) {
         __builtin_prefetch(p);
@@ -12249,6 +18298,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       declaration = g_last_declaration_va == declaration_va ? g_last_declaration : nullptr;
       if (!declaration && declaration_va == Video::GuestDevice() + kDeviceDeclarationOffset)
         declaration = DeviceDeclarationLocked(device);  // katamari-nx
+      if (!declaration) [[unlikely]]
+        declaration = GuestDeclarationLocked(declaration_va);  // port 624 (renut_guest_declaration_read)
       if (S4ep2MergeShaderInputsOn()) [[unlikely]]  // S4ep2-XBLA-nx (s4ep2_merge_shader_inputs); as the whole way's
         declaration = DeclarationWithShaderInputsLocked(declaration, *vs);
     } else if (vs->bound_declaration) {
@@ -12320,10 +18371,21 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // (PrepareGeometry; Draw*UP's own vertices and indices among them). Nothing is recorded for either.
   Geometry geometry;
   CachedStream *whole_copies[kMaxVertexStreams] = {};
+  const uint64_t steady_g0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (renut_steady_census)
+  steady_st[1] = steady_g0;
+  g_mesh_binds_valid = false;  // pgr4-nx (A/B 538): set by a mesh object's hit below
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
                                          declaration->layout_hash, geometry, whole_copies);
+  const bool mesh_binds = whole && g_mesh_binds_valid;
   if (!whole && !PrepareGeometry(device, call, geometry))
     return FastMiss(kFastGeometry);
+  // pgr4-nx (2026-12-08): the whole-buffer verify for the fast path's whole draws too (the mesh objects' answers, A/B
+  // 534), as DrawStateLocked's.
+  const bool whole_verify = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFdlWholeVerify, REXCVAR_GET(banjo_renut_whole_buffers_verify));  // pgr4-nx (A/B 547)
+  if (whole && whole_verify) [[unlikely]]
+    VerifyWholeGeometry(device, call, *vs, shader_strides, declaration->layout, geometry, whole_copies);
+  const uint64_t steady_g1 = steady_on ? SteadyTicks() : 0;
+  steady_st[2] = steady_g1;
   // banjo-nx (2026-10-27, render thread night, A/B 30): a whole-buffer draw whose vertex shader never reads the vertex
   // index draws with its base vertex (the hardware adds it to each index) from copies bound at their start, rather than
   // from copies bound at the base and a vertex index offset in the shared constants: the same vertices, without a
@@ -12349,9 +18411,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   SyncBound(s);
   // The targets: the draw before's, or gathered again as DrawStateLocked gathers them (with the smaller depth target
   // left out for a draw that does not use it).
+  uint64_t steady_sub_t0 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: targets and hand-over
   Targets gathered;
   if (targets_changed && pk_targets) {
     gathered = pk->targets;  // banjo-nx (2026-10-28, host packets): the same state and surfaces, the same targets
+    if (verify) [[unlikely]]
+      VerifyPacketTargets(device, gathered, vs, device_ps);  // pgr4-nx (2026-12-07)
   } else if (targets_changed) {
     if (!GatherTargets(device, gathered))
       return FastMiss(kFastFields);
@@ -12367,19 +18432,52 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
   }
   const Targets &targets = targets_changed ? gathered : f.targets;
+  // pgr4-nx (2026-12-08, renut_kept_targets_unhanded, A/B 533): the draw before's targets, seen holding no hand-over at
+  // this generation: none of the tests below that read their 'handed' counts can find one.
+  const bool unhanded = !targets_changed && f.handed_none_gen == g_handed_gen && KeptTargetsUnhandedOn();
+  uint64_t handed_none_gen = f.handed_none_gen;
+  // ssasr-nx (2026-11-28, ssasr_handover_pingpong): a colour target holding a resolve left in its image goes the full way,
+  // whose HandOverBeforeDrawLocked may take the image at a covering draw (here BindTargets would draw the resolve).
+  if (!unhanded && targets.color_count && targets.colors[0] && targets.colors[0]->handed && SsasrPingPongOn())
+      [[unlikely]]
+    return FastMiss(kFastSpecial);
   // sasrt-nx (2026-10-29): the EDRAM depth restore (GatherTargets does it for gathered targets) for kept ones too, when another
   // writer (a clear, a resolve, a draw of DrawStateLocked) moved the write sequence since.
-  if (!targets_changed && targets.depth && g_surface_write_seq != f.sasrt_write_seq && banjo::renut_gpu::DepthRestoreOn()) {
+  // pgr4-nx (A/B 555): the switch first (off for PGR4), then the write sequence's global.
+  if (!targets_changed && targets.depth &&
+      (ab == 555 ? g_surface_write_seq != f.sasrt_write_seq && DepthRestoreSw()
+                 : DepthRestoreSw() && g_surface_write_seq != f.sasrt_write_seq)) {
     if (HostSurface *color = DepthRestoreSourceLocked(targets.depth))
       RestoreDepthFromColorLocked(targets.depth, color);
   }
-  DmcFullscreenTakeLocked(device, targets, device_ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
-  HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
-                           u32(device.dev().m_ValuesPacket.StencilRefMask),
-                           u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);  // dmc_devil-nx: MakeKey's mask
+  if (unhanded) {
+    // pgr4-nx (A/B 533): HandOverBeforeDrawLocked's depth-readonly answer (its loops find no target handed, and
+    // DmcFullscreenTakeLocked takes nothing without one).
+    const u32 depth_control = u32(device.dev().m_ControlPacket.DepthControl);
+    const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
+                        DmcStencilWrites(depth_control, u32(device.dev().m_ValuesPacket.StencilRefMask));
+    g_handover_depth_readonly = banjo::renut_gpu::DepthHandOverSampledOn() && !writes;
+    ++g_kept_unhanded;
+  } else {
+    DmcFullscreenTakeLocked(device, targets, device_ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
+    HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
+                             u32(device.dev().m_ValuesPacket.StencilRefMask),
+                             u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);  // dmc_devil-nx: MakeKey's mask
+    // pgr4-nx (A/B 533): whether the targets now hold no hand-over, at the generation after the tests (which may have
+    // drawn one out); kept with the targets at the draw's end.
+    bool none = true;
+    for (u32 i = 0; i < targets.color_count; ++i)
+      none &= !targets.colors[i] || !targets.colors[i]->handed;
+    if (targets.depth)
+      none &= !targets.depth->handed;
+    handed_none_gen = none ? g_handed_gen : 0;
+  }
+  if (steady_on) [[unlikely]]
+    steady_sub[0] += SteadyTicks() - steady_sub_t0;
   // banjo-nx (2026-10-28, cache-miss audit 2): the targets' write counters the draw bumps at its end (a miss there).
-  for (u32 i = 0; i < targets.color_count; ++i)
-    __builtin_prefetch(&targets.colors[i]->writes);
+  if (!TargetWritesPrefetchOffOn())  // pgr4-nx (2026-12-09, A/B 576)
+    for (u32 i = 0; i < targets.color_count; ++i)
+      __builtin_prefetch(&targets.colors[i]->writes);
   if (targets.depth)
     __builtin_prefetch(&targets.depth->writes);
 
@@ -12392,7 +18490,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   ShaderRecord *ps = depth_only ? nullptr : device_ps;
   plume::RenderShader *draw_host_ps = depth_only ? nullptr : host_ps;
   {
-    static const bool shadow_census = REXCVAR_GET(banjo_renut_diag_shadow_census);  // banjo-nx (2026-10-27)
+    const bool shadow_census = RENUT_DRAW_SWITCH_LOCAL(::banjo::renut_gpu::kDsFdlShadowCensus, REXCVAR_GET(banjo_renut_diag_shadow_census));  // pgr4-nx (A/B 547)  // banjo-nx (2026-10-27)
     if (shadow_census && (depth_only || !device_ps) && targets.depth) [[unlikely]]
       ShadowCensusNote(targets, call);
   }
@@ -12403,7 +18501,21 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       : pk && depth_only == pk->depth_only
           ? pk->texture_mask
           : (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
-  g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);  // kameo-nx (2026-11-03)
+  // pgr4-nx (2026-12-08, renut_fetch3d_mask_kept, A/B 529): the shaders' tfetch3D slots kept from the draw before when
+  // the shaders and the depth-only answer are its (the two records' lines were read for them at every draw); checked
+  // under the fast-draw verify.
+  if (shaders_changed || depth_only != f.depth_only || !Fetch3DKeptOn()) {
+    g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);  // kameo-nx (2026-11-03)
+  } else if (verify) [[unlikely]] {
+    if (g_fetch_3d_mask != Fetch3DMaskOf(vs, ps)) {
+      ++g_fetch3d_kept_differ;
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_WARN("[renut] renut_fetch3d_mask_kept: the kept mask {:08X}, the shaders' {:08X}", g_fetch_3d_mask,
+                  Fetch3DMaskOf(vs, ps));
+      g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);
+    }
+  }
 
   // The texture fetches the draw binds, converted when something they come from changed (storage only: the mask's
   // slots are written).
@@ -12414,7 +18526,28 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   FastFetches fetch_storage;
   TextureFetch *const fetches = fetch_storage.f;
   // (A texture slot from 26 on is read through the vertex fetch constants' words.)
-  const bool textures_inputs = (fields & (kFieldFetch | kFieldTexWords)) ||
+  // pgr4-nx (2026-12-07, A/B 483): the texture fields only when a chunk of a sampled slot changed (the chain's own
+  // marks: a forced field is left as it is).
+  const u32 tex_field_bits = fields & (kFieldFetch | kFieldTexWords);
+  bool tex_fields = tex_field_bits != 0;
+  if (tex_fields && (tex_field_bits & forced_fields) == 0 && TexSlotChunksOn()) {
+    const u32 sampled = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+    uint64_t m0 = 0, m1 = 0;
+    for (u32 bits = sampled; bits; bits &= bits - 1) {
+      const ChainMask &m = kTexSlotChunks.m[std::countr_zero(bits)];
+      m0 |= m.m[0];
+      m1 |= m.m[1];
+    }
+    if (((chain.changed[0] & m0) | (chain.changed[1] & m1)) == 0) {
+      tex_fields = false;  // no chunk of a sampled slot changed since the draw before
+      ++g_tex_fields_narrowed;
+    } else if (TextureBytesSame(f, device_state, sampled)) {
+      tex_fields = false;  // their chunks changed, their bytes are the last fill's
+      ++g_tex_fields_narrowed;
+      ++g_tex_fields_by_bytes;
+    }
+  }
+  const bool textures_inputs = tex_fields ||
                                ((fields & kFieldVertexFetch) && (texture_mask >> d3d::kTextureFetchSlots)) ||
                                entries_changed || depth_only != f.depth_only ||
                                targets_changed ||
@@ -12422,6 +18555,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                f.texture_frame != TextureFrameLocked() || f.texture_epoch != g_texture_epoch ||
                                f.depth_epoch != g_depth_epoch;
   const d3d::Device &dev = device.dev();
+  bool steady_headers_moved = false, steady_pipeline_moved = false, steady_bind_targets = false;  // renut_steady_census
   const bool exports_pending = AnyPendingExports();
   // Round 4: which kinds of read the export test looks at again (each kind's answer kept by the export generation
   // while its inputs are the same).
@@ -12434,6 +18568,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   const bool check_index = exports_pending && call.indexed && (!export_generation_same || !f.export_index_ok ||
                                                                (fields & kFieldIndex));
   const bool check_textures = exports_pending && (!export_generation_same || !f.export_textures_ok || textures_inputs);
+  uint64_t steady_sub_t1 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: texture prefetch
+  // pgr4-nx (2026-12-09, A/B 574): the early prefetches below only in 574's off half (A/B 178's off half: none).
+  const bool early_prefetch = ab != 178 && !FastPrefetchesLateOn();
   if (textures_inputs || check_textures || verify) {
     for (u32 bits = texture_mask; bits; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
@@ -12441,7 +18578,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       // banjo-nx (round 4, ARM): the header and the memo entry FillTextures reads for the slot, fetched now.
       // banjo-nx (2026-10-27, Phase A): the slot's object's answer lines instead, when the recording gave it.
       // banjo-nx (2026-11-21): A/B 178's off half, none of these, the headers' below nor the pipeline entry's.
-      if (ab == 178) {
+      if (!early_prefetch) {
       } else if (textures_inputs && r < d3d::kTextureFetchSlots && g_draw_resources &&
                  ((g_draw_resources->mask >> r) & 1)) {
         __builtin_prefetch(reinterpret_cast<const char *>(g_draw_resources->slot[r]) + 64);
@@ -12450,17 +18587,27 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         const u32 va = SlotTextureVa(device, r);
         if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
           __builtin_prefetch(&header->Format);
-        const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
-        __builtin_prefetch(&m);
-        __builtin_prefetch(reinterpret_cast<const char *>(&m) + 64);
+        // pgr4-nx (2026-12-08, A/B 501): not for a slot its last answer holds the address and fetch words of (FillTextures
+        // answers it there, without the memo: four lines asked for in vain, ~1.7 % of FastDrawLocked's samples in e17).
+        const SlotLast &last = g_slot_last[r];
+        if (ab != 501 && last.valid && last.va == va && DrawSmallKeepsOn() && SameBytes<24>(last.device, fetches[r].dword)) {
+        } else if (TextureMemo4WayOn()) {
+          PrefetchTextureMemoSet4(va, fetches[r]);  // pgr4-nx (A/B 496): the set's compared lines, no lookup
+        } else {
+          const TextureSlotMemo &m = TextureMemoSlot(va, fetches[r]);
+          __builtin_prefetch(&m);
+          __builtin_prefetch(reinterpret_cast<const char *>(&m) + 64);
+        }
       }
     }
   }
+  if (steady_on) [[unlikely]]
+    steady_sub[1] += SteadyTicks() - steady_sub_t1;
   // banjo-nx (2026-10-27, Phase A): the slots' objects as the recording gave them, every slot of the mask (else the
   // headers, below).
   const u32 tex_slots_mask = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
   const bool tex_objects = memo_on_objects(g_draw_resources) && (g_draw_resources->mask & tex_slots_mask) == tex_slots_mask;
-  if (!textures_inputs && !tex_objects && ab != 178) {
+  if (!textures_inputs && !tex_objects && (early_prefetch || (ab != 178 && KeptHeadersPrefetchOn()))) {  // (A/B 580)
     for (u32 bits = tex_slots_mask; bits; bits &= bits - 1) {
       const u32 va = f.texture_va[std::countr_zero(bits)];
       if (const auto *header = va ? GuestPtr<const d3d::BaseTexture>(va) : nullptr)
@@ -12470,7 +18617,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // banjo-nx (round 4, ARM): the pipeline cache's entry this draw most likely reads (its tag with the draw before's
   // alpha test and render-state epoch), fetched now.
   if ((entries_changed || (fields & (kFieldBools | kFieldDest | kFieldViewPackets | kFieldDecl)) || targets_changed) &&
-      ab != 178) {
+      early_prefetch) {
     const ShaderCacheEntry *const guess_ps = depth_only ? nullptr : (device_ps ? device_ps->entry : nullptr);
     const u32 guess_misc = call.primitive | u32(geometry.per_instance) << 8 | f.alpha_test_func << 9 |
                            u32(ab) << 16;
@@ -12524,7 +18671,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt4ExportReadsFast);
   }
   // From here the draw is the fast path's: the state below is this draw's.
-  ++g_trace_draws;
+  if (FdlDiagAnySw())  // pgr4-nx (A/B 555): read only by the resolve trace's lines
+    ++g_trace_draws;
   if (::renut::gpu::host_batch::CensusOn()) {  // blur-nx (2026-11-18, the census's #19): the draws with no field changed
     ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kFastDraws);
     if (!fields)
@@ -12548,7 +18696,24 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     SetShared(sc, sc.point_state, kZero4);
     g_draw_sc_track.point = false;
   }
-  SetUserClipPlane(sc, device.dev(), vs->hash);  // rr6-nx / vivapinata-nx: plane 0 or zeros, every draw
+  // rr6-nx / vivapinata-nx: plane 0 or zeros, every draw; pgr4-nx (A/B 514): kept while its words are.
+  if (ClipPlaneKeptOn() && g_clip_kept_seq && g_clip_kept_seq + 1 == chain.seq &&
+      !(fields & (kFieldViewPackets | kFieldBools))) {
+    ++g_clip_kept;
+    if (cfg.verify) [[unlikely]] {
+      float plane[4];
+      ClipPlaneOf(device.dev(), plane);
+      if (std::memcmp(plane, sc.user_clip_planes[0], sizeof(plane)) != 0) {
+        ++g_clip_kept_differ;
+        static uint32_t logged = 0;
+        if (LogLimited(logged, 16))
+          RGPU_WARN("renut_clip_plane_kept: the kept clip plane differs from the device's (VS {:016X})", vs->hash);
+      }
+    }
+  } else {
+    SetUserClipPlane(sc, device.dev(), vs->hash);
+  }
+  g_clip_kept_seq = chain.seq;
   if (g_draw_sc_track.memexport) {
     std::memset(sc.memexport_streams, 0, sizeof(sc.memexport_streams));
     MarkShared(sc, sc.memexport_streams, sizeof(sc.memexport_streams));
@@ -12556,6 +18721,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   }
 
   // Textures.
+  if (steady_on) [[unlikely]]
+    steady_st[3] = SteadyTicks();  // pgr4-nx (renut_steady_census)
   // banjo-nx (2026-10-27, render thread night, A/B 31): a draw that samples nothing (the shadow maps' depth-only draws)
   // leaves the texture words in the block as the draw before set them: its shaders read none of them, and the next
   // draw that samples finds its slots' last answers still in the block (FillTextures put the defaults back in every
@@ -12565,17 +18732,108 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   if (skip_textures) {
     f.textures_valid = true;
     f.texture_mask = 0;
+    KeepTextureBytes(f, device_state, 0);  // pgr4-nx (A/B 483)
     f.texture_frame = TextureFrameLocked();
     f.texture_epoch = g_texture_epoch;
     f.depth_epoch = g_depth_epoch;
     f.fx_float_sampled = f.fx_words_viewed = 0;
     f.layout_epoch = g_layout_epoch;
   } else if (textures_inputs) {
+  uint64_t steady_sub_t2 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: FillTextures
+    // pgr4-nx (2026-12-07, renut_texture_slots_kept, A/B 492): the slots whose inputs are the last fill's kept as that
+    // fill left them (FillTextures would answer them by the slot's last answer, words already in the block): sampled
+    // then and now, filled through the memo then (textures_valid), the same device bytes (fetch constant and texture
+    // word, KeepTextureBytes), the same header, no texture binding, frame, epoch or depth epoch moved since, no depth
+    // source, hand-over or stacked 3D sampling. The console's Tokyo race changed texture inputs at 28 % of its draws, a
+    // fill of every sampled slot at ~1 us a slot; three quarters of the slots were their last answer.
+    u32 keep_mask = 0;
+    if (f.textures_valid && f.tex_bytes_valid && !tex_objects && TexSlotsKeptOn() && ab != 492 &&
+        f.texture_frame == TextureFrameLocked() && f.texture_epoch == g_texture_epoch &&
+        f.depth_epoch == g_depth_epoch && f.texture_bind_gen == g_texture_bind_gen) {
+      const u32 candidates = texture_mask & f.tex_bytes_mask & ~g_fetch_3d_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+      for (u32 bits = candidates; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits));
+        const BindEffects &fx = f.fx[r];
+        if (fx.depth_source || fx.handover_surface || fx.handover_image)
+          continue;
+        if (!SameBytes<24>(f.tex_fetch_bytes[r], device_state + kTextureFetchDeviceOffset + 24 * r) ||  // (inline)
+            std::memcmp(&f.tex_word_bytes[r], device_state + d3d::kDeviceOffsetTextures + 4 * r, 4) != 0)
+          continue;
+        const auto *header = SlotHeader(f.texture_va[r]);
+        if (!header || !SameBytes<24>(f.texture_header[r], &header->Format))
+          continue;
+        keep_mask |= 1u << r;
+      }
+      if (keep_mask) {
+        // Their transitions when a layout changed since they last held (as the slot's last answer does), and counts.
+        for (u32 bits = keep_mask; bits; bits &= bits - 1) {
+          const BindEffects &fx = f.fx[std::countr_zero(bits)];
+          if (f.layout_epoch != g_layout_epoch)
+            for (HostTexture *tex : fx.transition)
+              if (tex && tex->layout != plume::RenderTextureLayout::SHADER_READ)
+                TransitionTextureLocked(tex, plume::RenderTextureLayout::SHADER_READ);
+          if (fx.float_sampled)
+            banjo::renut_gpu::CountDepthFloatSampled();
+          if (fx.words_viewed)
+            banjo::renut_gpu::CountDepthWords(true);
+        }
+        g_tex_slots_kept += uint64_t(std::popcount(keep_mask));
+        ++g_tex_slots_kept_draws;
+      }
+    }
     bool all_memo = false;
+    const uint64_t bind_gen_before = g_texture_bind_gen;
     g_handover_targets = &targets;
-    FillTextures(device, texture_mask, sc, f.fx, &all_memo, fetches, nullptr);
+    const bool fill_census = steady_on;  // pgr4-nx (renut_steady_census): the call's case and time
+    if (fill_census) [[unlikely]] {
+      std::memset(g_fill_t, 0, sizeof(g_fill_t));  // (2026-12-08: and its parts)
+      g_fill_timing = true;
+    }
+    const uint64_t fill_t0 = fill_census ? SteadyTicks() : 0;
+    const uint64_t fill_last0 = g_tex_last, fill_memo0 = g_tex_memo, fill_bind0 = g_tex_bind;
+    g_fill_prefetched = early_prefetch;  // pgr4-nx (A/B 516): the texture section above asked for every slot's lines
+    FillTextures(device, texture_mask & ~keep_mask, sc, f.fx, &all_memo, fetches, nullptr, nullptr, keep_mask);
+    g_fill_prefetched = false;
+    if (fill_census) [[unlikely]] {
+      g_fill_timing = false;
+      const u32 binds = u32(g_tex_bind - fill_bind0), memos = u32(g_tex_memo - fill_memo0);
+      const u32 left = texture_mask & ~keep_mask & ((1u << d3d::kTextureFetchSlots) - 1u);
+      const u32 k = binds ? 0 : memos ? 1 : left ? 2 : 9;
+      SteadyCase(k, fill_t0, binds + memos + u32(g_tex_last - fill_last0));
+      for (u32 i = 0; i < 6; ++i)
+        g_steady_census.fill_parts[k == 9 ? 3 : k][i] += g_fill_t[i];
+      for (u32 i = 0; i < 12; ++i)
+        g_steady_census.fill_paths[i] += g_fill_t[6 + i];
+    }
     g_handover_targets = nullptr;
     f.textures_valid = all_memo;
+    if (keep_mask && verify) [[unlikely]] {
+      // pgr4-nx (A/B 492): the kept slots' words against a fill of them.
+      SharedConstants made{};
+      g_handover_targets = &targets;
+      FillTextures(device, keep_mask, made, nullptr, nullptr, fetches, nullptr);
+      g_handover_targets = nullptr;
+      for (u32 bits = keep_mask; bits; bits &= bits - 1) {
+        const u32 r = u32(std::countr_zero(bits));
+        if (made.texture_indices[0][r] != sc.texture_indices[0][r] ||
+            made.texture_indices[1][r] != sc.texture_indices[1][r] ||
+            made.texture_indices[2][r] != sc.texture_indices[2][r] || made.sampler_indices[r] != sc.sampler_indices[r]) {
+          ++g_tex_slots_kept_differ;
+          static uint32_t logged = 0;
+          if (logged++ < 8)
+            RGPU_WARN("renut_texture_slots_kept: slot {}'s kept words differ from a fill (VS {:016X})", r, vs->hash);
+          for (u32 d = 0; d < 3; ++d)
+            SetShared(sc, sc.texture_indices[d][r], made.texture_indices[d][r]);
+          SetShared(sc, sc.sampler_indices[r], made.sampler_indices[r]);
+        }
+      }
+    }
+    // pgr4-nx (A/B 492): the generation this fill's answers hold at; none when its own binds moved it (they may have
+    // moved a bucket an earlier answer of the mask reads: the next fill asks every slot again).
+    f.texture_bind_gen = g_texture_bind_gen == bind_gen_before ? g_texture_bind_gen : 0;
+  if (steady_on) [[unlikely]]
+    steady_sub[2] += SteadyTicks() - steady_sub_t2;
+  uint64_t steady_sub_t3 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: after the fill
     for (u32 bits = texture_mask & ((1u << d3d::kTextureFetchSlots) - 1u); bits && all_memo; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
       const u32 va = SlotTextureVa(device, r);
@@ -12590,6 +18848,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         f.textures_valid = false;
     }
     f.texture_mask = texture_mask;
+    KeepTextureBytes(f, device_state, texture_mask);  // pgr4-nx (A/B 483): the bytes this fill read
     f.texture_frame = TextureFrameLocked();
     f.texture_epoch = g_texture_epoch;
     f.depth_epoch = g_depth_epoch;
@@ -12600,6 +18859,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       f.fx_words_viewed += fx.words_viewed;
     }
     f.layout_epoch = g_layout_epoch;
+  if (steady_on) [[unlikely]]
+    steady_sub[3] += SteadyTicks() - steady_sub_t3;
   } else {
     // The headers (guest memory, which no device field covers) the same, or the slots filled again.
     // banjo-nx (2026-10-27, Phase A): with the recording's objects, the same objects (a header the game rewrites takes a
@@ -12615,6 +18876,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       same = header && SameBytes<24>(f.texture_header[r], &header->Format);
     }
     if (!same) {
+      steady_headers_moved = true;  // pgr4-nx (renut_steady_census)
       for (u32 bits = texture_mask; bits; bits &= bits - 1) {
         const u32 r = u32(std::countr_zero(bits));
         fetches[r] = DeviceTextureFetch(dev, r);
@@ -12682,6 +18944,9 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   }
 
   // The bools and the alpha test (the alpha-to-mask test depends on the pixel shader drawn and the first target).
+  if (steady_on) [[unlikely]]
+    steady_st[4] = SteadyTicks();  // pgr4-nx (renut_steady_census)
+  uint64_t steady_sub_t4 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: bools
   u32 alpha_test_func = f.alpha_test_func;
   if (((fields & (kFieldBools | kFieldViewPackets)) || entries_changed || depth_only != f.depth_only ||
        targets_changed) &&
@@ -12723,8 +18988,11 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     SetShared(sc, sc.alpha_threshold, threshold);
     alpha_test_func = func;
   }
+  if (steady_on) [[unlikely]]
+    steady_sub[4] += SteadyTicks() - steady_sub_t4;
 
   // The viewport.
+  uint64_t steady_sub_t5 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: viewport
   const bool viewport_inputs = (fields & (kFieldViewPackets | kField29C0 | kFieldPredication)) ||
                                f.viewport_tiles != g_tiles.size() ||
                                f.viewport_predication != g_replay_predication || targets_changed;
@@ -12752,6 +19020,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       SetShared(sc, sc.pad_1352[1], std::bit_cast<float>(InternalHeightsWord()));
     }
   }
+  if (steady_on) [[unlikely]]
+    steady_sub[5] += SteadyTicks() - steady_sub_t5;
 
   // What depends on the call: the geometry's vertex index offset, the bound fetches and the fetch data.
   if (whole)
@@ -12765,6 +19035,77 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // their lines to the GPU again at every draw): the last draw's entries kept, zeroed, described again, compared.
   constexpr u32 kBoundEntries = sizeof(SharedConstants::bound_fetch) / sizeof(SharedConstants::bound_fetch[0]);
   static_assert(kBoundEntries <= 32);
+  uint64_t steady_sub_t6 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: fetch data
+  // pgr4-nx (2026-12-08, A/B 498): the fetch slots 64-95 and screen_space before this section, and the lines then
+  // written, to tell a write of the copies' offsets and byte count alone (below). Taken where the section starts: not
+  // when it is skipped (A/B 500, ~60 % of the race's draws), which writes nothing.
+  const bool lines_narrow = SpecLinesNarrowOn();
+  u32 spec_slots_before[32];
+  bool spec_slots_kept = false;
+  // pgr4-nx (2026-12-09, A/B 561): taken where the section below starts, and only when it runs (it is skipped at ~88 %
+  // of the line bench's draws: none, or kept whole); a skipped section writes nothing, so the narrowing after it has
+  // no line to exempt. A/B 561's off half takes them here at every draw and runs the narrowing, as before.
+  const bool lines_at_section = banjo::renut_gpu::g_ab_off_plain != 561 && ::banjo::renut_gpu::DrawRound3KeepsOn();  // (port 659)
+  u32 spec_dirty_before = 0, spec_screen_space_before = 0;
+  if (!lines_at_section) {
+    spec_dirty_before = g_sc_dirty;
+    spec_screen_space_before = sc.screen_space;
+  }
+  // pgr4-nx (2026-12-08, renut_fetch_none_kept, A/B 500): a vertex shader that fetches nothing by address after a draw
+  // that left no fetch words in the block (no bound entry, no fetch slot, no fetch data): the section below would find
+  // nothing to describe, upload, put back or mark (the console's Tokyo race: ~450k such draws a 10 s, "fetch data none").
+  const bool fetch_none = FetchNoneKeptOn() && !(vs->entry && vs->entry->vertexFetchMemoryMask) &&
+                          !DrawSummaryOf(*vs).bound_fetches && g_draw_sc_track.bound_entries == 0 &&
+                          g_draw_sc_track.fetch_slots == 0 && sc.vertex_fetch_data == 0 && sc.vertex_fetch_bytes == 0;
+  if (fetch_none) {
+    f.fetch_kept = false;
+    g_fetch_record.count = 0;
+    g_fetch_record.unusable = call.up_vertices != nullptr;
+    ++g_fetch_none_kept;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  bool keep_fetch = false;
+  u32 fetch_mask = 0;
+  // pgr4-nx (2026-12-08, renut_fetch_same_kept, A/B 523): the whole section is the draw before's (see the switch).
+  const bool fetch_same =
+      !fetch_none && f.fetch_kept && f.fetch_kept_mask && !entries_changed && declaration == f.declaration &&
+      shader_strides == f.shader_strides && !(fields & (kFieldFetch | kFieldVertexFetch | kFieldStreams | kFieldDecl)) &&
+      !call.up_vertices && !call.tessellation &&
+      (f.fetch_kept_pool || f.fetch_kept_chunk == Video::UploadsLocked().CurrentBuffer()) &&
+      f.fetch_kept_flush == g_flush_serial && f.fetch_kept_resets == UploadRing::Resets() &&
+      f.fetch_kept_list == s.list_generation && f.fetch_kept_export == g_export_generation && ab != 36 &&
+      FetchSameKeptOn();
+  struct FetchWords {
+    u32 bound[sizeof(SharedConstants::bound_fetch) / 4];
+    u32 slots[32];
+    uint64_t data;
+    u32 bytes, entries, fetch_slots;
+  };
+  FetchWords same_before;
+  if (fetch_same && verify) [[unlikely]] {
+    std::memcpy(same_before.bound, sc.bound_fetch, sizeof(same_before.bound));
+    std::memcpy(same_before.slots, &sc.vertex_fetch_slots[64], sizeof(same_before.slots));
+    same_before.data = sc.vertex_fetch_data;
+    same_before.bytes = sc.vertex_fetch_bytes;
+    same_before.entries = g_draw_sc_track.bound_entries;
+    same_before.fetch_slots = g_draw_sc_track.fetch_slots;
+  }
+  if (fetch_same && !verify) {
+    keep_fetch = true;
+    fetch_mask = f.fetch_kept_mask;
+    ++g_fetch_kept_draws;
+    ++g_fetch_same_kept;
+  }
+  const bool fetch_section_runs = !fetch_none && !(fetch_same && !verify);
+  if (fetch_section_runs) {
+  if (lines_at_section) {  // pgr4-nx (A/B 561)
+    spec_dirty_before = g_sc_dirty;
+    spec_screen_space_before = sc.screen_space;
+  }
+  if (lines_narrow) {
+    std::memcpy(spec_slots_before, &sc.vertex_fetch_slots[64], sizeof(spec_slots_before));
+    spec_slots_kept = true;
+  }
   const u32 old_entries = g_draw_sc_track.bound_entries;
   u32 old_bound[kBoundEntries][sizeof(sc.bound_fetch[0]) / 4];
   for (u32 bits = old_entries; bits; bits &= bits - 1) {
@@ -12773,8 +19114,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     std::memset(sc.bound_fetch[i], 0, sizeof(sc.bound_fetch[0]));
   }
   u32 bound_entries = 0;
-  const u32 fetch_mask = (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
-                         DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc, &bound_entries);
+  fetch_mask = (vs->entry ? vs->entry->vertexFetchMemoryMask : 0) |
+               DescribeBoundFetches(device, call, *vs, *declaration, shader_strides, sc, &bound_entries);
   g_draw_sc_track.bound_entries = bound_entries;
   for (u32 bits = old_entries | bound_entries; bits; bits &= bits - 1) {
     const u32 i = u32(std::countr_zero(bits));
@@ -12786,8 +19127,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   for (u32 bits = g_draw_sc_track.fetch_slots & ~fetch_mask; bits; bits &= bits - 1)
     SetShared(sc, sc.vertex_fetch_slots[64 + std::countr_zero(bits)], 0u);
   g_draw_sc_track.fetch_slots = fetch_mask;
-  plume::RenderCommandList *cmd = s.command_list;
-  const bool keep_fetch = f.fetch_kept && fetch_mask && fetch_mask == f.fetch_kept_mask && !entries_changed &&
+  keep_fetch = f.fetch_kept && fetch_mask && fetch_mask == f.fetch_kept_mask && !entries_changed &&
                           !(fields & (kFieldFetch | kFieldVertexFetch | kFieldStreams | kFieldDecl)) &&
                           !call.up_vertices &&
                           (f.fetch_kept_pool || f.fetch_kept_chunk == Video::UploadsLocked().CurrentBuffer()) &&
@@ -12811,7 +19151,15 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     const uint64_t old_data = sc.vertex_fetch_data;
     const u32 old_bytes = sc.vertex_fetch_bytes;
-    const UploadAllocation fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
+    if (FetchCensusOn()) [[unlikely]]
+      g_fetch_census_vs = vs->hash;  // pgr4-nx (renut_fetch_copy_census)
+    if (ReuseCensusOn()) [[unlikely]]
+      ReuseCensusFetch(device, call, fetch_mask);  // pgr4-nx (renut_reuse_census)
+    // pgr4-nx (renut_fetch_upload_memo, A/B 536): or an earlier upload of this kick interval with the same words.
+    const UploadAllocation fetch_alloc = FetchUploadMemoOn()
+                                             ? UploadVertexFetchDataMemo(device, call, fetch_mask, sc, s.list_generation,
+                                                                         g_export_generation)
+                                             : UploadVertexFetchData(device, call, fetch_mask, sc);
     if (!fetch_alloc)
       return -1;
     f.fetch_kept = !g_fetch_record.unusable;  // not through an export window or with Draw*UP data
@@ -12844,14 +19192,61 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       MarkShared(sc, &sc.vertex_fetch_data, sizeof(sc.vertex_fetch_data));
 #endif
   }
+  CheckBoundFetchEndians(sc, bound_entries);  // pgr3-nx (2026-12-02)
+  if (fetch_same && verify) [[unlikely]] {
+    // pgr4-nx (A/B 523): the section's words against the kept ones the skip would have left.
+    const bool same = keep_fetch && fetch_mask == f.fetch_kept_mask &&
+                      std::memcmp(same_before.bound, sc.bound_fetch, sizeof(same_before.bound)) == 0 &&
+                      std::memcmp(same_before.slots, &sc.vertex_fetch_slots[64], sizeof(same_before.slots)) == 0 &&
+                      same_before.data == sc.vertex_fetch_data && same_before.bytes == sc.vertex_fetch_bytes &&
+                      same_before.entries == g_draw_sc_track.bound_entries &&
+                      same_before.fetch_slots == g_draw_sc_track.fetch_slots;
+    ++g_fetch_same_kept;
+    if (!same) {
+      ++g_fetch_same_differ;
+      static uint32_t logged = 0;
+      if (logged++ < 16)
+        RGPU_WARN("[renut] renut_fetch_same_kept: the fetch section made other words than the kept ones (keep {}, "
+                  "mask {:08X} against {:08X}, entries {:08X} against {:08X}; VS {:016X})",
+                  keep_fetch, fetch_mask, f.fetch_kept_mask, g_draw_sc_track.bound_entries, same_before.entries,
+                  vs->hash);
+    }
+  }
+  }  // (pgr4-nx, A/B 500: the section)
+  // pgr4-nx (2026-12-08, renut_spec_lines_narrow, A/B 498): the lines this section wrote that hold nothing the spec answers
+  // read that changed: the slots 64-95 when no slot's byte order (bits 0-1) moved, the byte count's line when
+  // screen_space did not (and neither was written before in this draw). Left out of the spec answers' lines at the
+  // push (g_sc_spec_exempt; a later write to them takes them back).
+  if (lines_narrow && (fetch_section_runs || !lines_at_section)) {  // (A/B 561: only after a section that ran)
+    const u32 new_lines = g_sc_dirty & ~spec_dirty_before;
+    u32 exempt = 0;
+    if ((new_lines & kSpecSlotLines) && spec_slots_kept) {
+      u32 order = 0;
+      for (u32 i = 0; i < 32; ++i)
+        order |= (spec_slots_before[i] ^ sc.vertex_fetch_slots[64 + i]) & 3u;
+      if (!order && (new_lines & kSpecSlotLines) == (g_sc_dirty & kSpecSlotLines))
+        exempt |= new_lines & kSpecSlotLines;
+    }
+    if ((new_lines & kFetchBytesLine) && sc.screen_space == spec_screen_space_before)
+      exempt |= kFetchBytesLine;
+    g_sc_spec_exempt |= exempt;
+    g_spec_lines_exempted += exempt != 0;
+  }
+  if (steady_on) [[unlikely]] {
+    steady_sub[6] += SteadyTicks() - steady_sub_t6;
+    SteadyCase(keep_fetch ? 7 : fetch_mask == 0 ? 6 : 8, steady_sub_t6);  // none, kept, uploaded
+  }
 
   // The float constants (the groups the recording says changed), then the shared constants' marked lines.
+  if (steady_on) [[unlikely]]
+    steady_st[5] = SteadyTicks();  // pgr4-nx (renut_steady_census)
   static constexpr u32 kNoRegisters[8] = {};
   static constexpr u32 kAllRegisters[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
   const u32 *vs_used = vs->entry ? vs->entry->floatConstants : kAllRegisters;
   const u32 *ps_used = !ps ? kNoRegisters : ps->entry ? ps->entry->floatConstants : kAllRegisters;
   // banjo-nx (2026-10-27, constants): the literal runs' arrays (the runs object came with the shader change's prefetch).
-  if (shaders_changed) {
+  // pgr4-nx (2026-12-09, A/B 579): only in 579's off half.
+  if (shaders_changed && ab == 579) {
     for (const ShaderRecord *r : {vs, ps}) {
       if (const auto *lr = r ? static_cast<const LiteralRuns *>(DrawSummaryOf(*r).literal_runs) : nullptr) {
         // banjo-nx (2026-10-28): one block now: its first lines, with no load of the object first.
@@ -12862,6 +19257,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       }
     }
   }
+  uint64_t steady_sub_t7 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: float constants
   const FloatConstants vs_constants = DrawFloatConstants(device_state, replay, false);
 #if defined(PLUME_DEKO3D)
   g_diag_draw_no_ps = !ps;  // banjo-nx (2026-10-28, diagnostic)
@@ -12875,8 +19271,15 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     PushFloatConstants(cmd, ps_constants, ps_used, g_bound.pushed_ps, ps ? ps->entry : nullptr,
                        g_pushed_buffers.address + kPushedFloatStride, ps ? DrawSummaryOf(*ps) : SummaryOf(kNoRegisters));
   }
-  g_bound.vs_constants.replay = 0;
-  g_bound.ps_constants.replay = 0;
+  // pgr4-nx (2026-12-09, A/B 589): only after the upload model ran (two lines of g_bound written at every draw before).
+  if (g_bound.upload_replay_set || ab == 589) {
+    g_bound.vs_constants.replay = 0;
+    g_bound.ps_constants.replay = 0;
+    g_bound.upload_replay_set = false;
+  }
+  if (steady_on) [[unlikely]]
+    steady_sub[7] += SteadyTicks() - steady_sub_t7;
+  uint64_t steady_sub_t8 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: shared constants
   banjo::renut_gpu::CountPushedConstants(1, 2);
   plume::RenderBuffer *memexport = MemExportBufferLocked(s);
   if (!memexport)
@@ -12889,13 +19292,29 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     memexport_address = memexport->getDeviceAddress();
   }
   SetShared(sc, sc.memexport_address, memexport_address);
-  banjo::renut_gpu::record::BindMemExport(cmd, memexport);
+  // pgr4-nx (2026-12-08, A/B 504): recorded only when it is another buffer (or address) on the list: the stage's plume
+  // left the same binding out (Deko3DBindMemExport compares slot 14's extents), but the render thread recorded it, and
+  // the stage decoded and prefetched it, at every draw.
+  if (memexport != g_bound.memexport || memexport_address != g_bound.memexport_address || ab == 504 ||
+      !DrawSmallKeepsOn()) {
+    banjo::renut_gpu::record::BindMemExport(cmd, memexport);
+    g_bound.memexport = memexport;
+    g_bound.memexport_address = memexport_address;
+  }
   PushSharedConstants(cmd, sc);
+  if (steady_on) [[unlikely]]
+    steady_sub[8] += SteadyTicks() - steady_sub_t8;
+  // Port 458 (the cache-key audit, gap 2): the buffer's fetch slot lines are this draw's now, not the zeros
+  // DrawStateLocked's fetch_slots_skip takes them for (it would leave them unpushed and drop their dirty marks).
+  g_held_fetch_slots_zero = false;
   banjo::renut_gpu::CountSharedConstants(false);
 #endif
 
+  if (steady_on) [[unlikely]]
+    steady_st[6] = SteadyTicks();  // pgr4-nx (renut_steady_census)
   // The pipeline key and the pipeline: the draw before's when nothing MakeKey reads changed; else from the pipeline
   // cache (FastPipeline) by the render state's epoch and the rest of the key's inputs; else made and looked up.
+  uint64_t steady_sub_t9 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: render state
   const int ab_off = ab;
   bool rs_new = targets_changed;  // the key reads the targets' formats and samples
   const bool rs_key_words = RsKeyWordsOn();  // deadpool-nx (deadpool_rs_key_words)
@@ -12961,31 +19380,156 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                                                     : RenderStateIdLocked(key_rs, targets);
     }
   }
+  if (steady_on) [[unlikely]]
+    steady_sub[9] += SteadyTicks() - steady_sub_t9;
   const uint64_t prebuild_epoch = PrebuildEpochLocked();
-  const u32 misc = call.primitive | u32(geometry.per_instance) << 8 | alpha_test_func << 9 | u32(ab_off) << 16;
+  // Port 751 (renut_early_depth_shaders): the draw's answer in misc (bit 30), so every place that keeps a key by misc
+  // asks for another when it changes, and in the spec words below.
+  const bool early_depth = g_early_depth_listed >= 0 && EarlyDepthOf(ps, DrawFloatConstants(device_state, replay, true));
+  const u32 misc = call.primitive | u32(geometry.per_instance) << 8 | alpha_test_func << 9 | u32(ab_off) << 16 |
+                   u32(early_depth) << 30;
   const ShaderCacheEntry *const ps_entry = ps ? ps->entry : nullptr;
   // banjo-nx (2026-11-21, A/B 172): the spec answers kept (SpecKeep) or made.
-  SpecKeep &sk = g_spec_keep;
+  uint64_t steady_sub_t10 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: spec
+  SpecKeep *sk_ptr = g_spec_cur;  // pgr4-nx (A/B 491): the current keep, or another of the pool below
   const u32 sk_mask = AsuraSpecWrittenTargetsOn() ? (u32(dev.m_ValuesPacket.ColorMask) & 0xFFFFu) : 0xFFFFu;  // asura-nx
   const u32 sk_colors = std::min<u32>(targets.color_count, 4u);
   const bool sk_cacheable = !(vs->entry && vs->entry->memExportConstants[0]) && ab_off != 172;
   const bool sk_bound = DrawSummaryOf(*vs).bound_fetches;
-  bool sk_hit = sk_cacheable && sk.valid && sk.bound_fetches == sk_bound &&
-                sk.vs_entry == vs->entry && sk.ps_entry == ps_entry && sk.per_instance == geometry.per_instance &&
-                sk.ab == ab_off && sk.color_count == targets.color_count &&
-                sk.color_mask == sk_mask;  // asura-nx
-  for (u32 i = 0; i < sk_colors && sk_hit; ++i)
-    sk_hit = sk.color_info[i] == (targets.colors[i] ? targets.colors[i]->color_info_word : 0u);
+  const uint64_t sk_dims = Video::TextureSlotDimsEpochLocked();  // ssasr-nx (2026-12-01): the slots' sizes
+  // Kept answers made for this state's inputs but the words they read (pgr4-nx: a function of the keep, for 491's).
+  const auto sk_holds = [&](const SpecKeep &k) {
+    if (!(k.valid && k.bound_fetches == sk_bound && k.vs_entry == vs->entry && k.ps_entry == ps_entry &&
+          k.per_instance == geometry.per_instance && k.ab == ab_off && k.color_count == targets.color_count &&
+          k.color_mask == sk_mask &&  // asura-nx
+          k.dims_epoch == sk_dims))
+      return false;
+    for (u32 i = 0; i < sk_colors; ++i)
+      if (k.color_info[i] != (targets.colors[i] ? targets.colors[i]->color_info_word : 0u))
+        return false;
+    return true;
+  };
+  const uint64_t spec_case_t0 = steady_on ? SteadyTicks() : 0;  // pgr4-nx (renut_steady_census)
+  // pgr4-nx (2026-12-09, renut_spec_held, A/B 549): the keep the draw before found holding, none of its test's inputs
+  // changed since (see SpecHeldOn). f.seq is the draw before's (this draw's is kept at its end).
+  const bool sk_held = sk_cacheable && f.spec_held_keep == sk_ptr && f.spec_held_seq == f.seq &&
+                       f.spec_held_gen == g_spec_gen && !entries_changed && depth_only == f.depth_only &&
+                       !targets_changed && f.spec_held_per_instance == geometry.per_instance &&
+                       f.spec_held_bound == sk_bound && f.spec_held_ab == ab_off && f.spec_held_mask == sk_mask &&
+                       f.spec_held_dims == sk_dims && SpecHeldOn();
+  bool sk_hit = sk_held || (sk_cacheable && sk_holds(*sk_ptr));
+  if (sk_held) {
+    ++g_spec_held;
+    if (verify && !sk_holds(*sk_ptr)) [[unlikely]] {
+      ++g_spec_held_differ;  // (an EDRAM base alone counts here too; the answers' own check is below)
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_WARN("renut_spec_held: the keep taken as holding fails its own test (VS {:016X})", vs->hash);
+    }
+  }
   bool sk_by_words = false;
   if (sk_hit && (g_spec_lines_seen & kSpecLines) != 0) {
-    sk_hit = sk_by_words = SpecInputsSame(sk, sc);  // a line they read was written: the words they read
+    // A line they read was written: the words they read. pgr4-nx (2026-12-07, A/B 495): when only the bound fetch
+    // words moved, the fetch answers made again in the keep and the others kept (no other answer reads those words);
+    // g_spec_gen moves (A/B 489: other answers). The verify below compares every answer with ones made whole.
+    const u32 cmp = SpecBoundOnlyOn() ? SpecInputsCompare(*sk_ptr, sc, SpecLinesNarrowOn() ? g_spec_lines_seen : ~0u)
+                    : SpecInputsSame(*sk_ptr, sc)                    ? kSpecSame
+                                                                    : kSpecDiffer;
+    if (cmp == kSpecBoundOnly) {
+      sk_ptr->fetch = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);
+      sk_ptr->answers_gen = ++g_spec_answers_seq;  // pgr4-nx (A/B 559)
+      ++g_spec_gen;
+      ++g_spec_bound_only;
+    }
+    sk_hit = sk_by_words = cmp != kSpecDiffer;
     if (sk_hit)
       g_spec_lines_seen = 0;  // the words kept are the block's again
   }
+  // pgr4-nx (2026-12-07, renut_spec_keeps, A/B 491): the answers of the last states before, each in a keep of its own
+  // (a pool of nine, the current one a pointer into it): one made for this state's inputs whose words read are the
+  // block's (SpecInputsSame, as a kept answer's own test after a line it reads was written) becomes the current; else
+  // the answers are made in the pool's next keep (round robin, never the current), the current ones staying where they
+  // are. No keep is copied (the first form copied the 1 KB keep at every miss: slower on the console). The console's
+  // Tokyo race made the answers again at 15-21 % of its draws (~3 us each).
+  const SpecKeep *const sk_before = sk_ptr;  // pgr4-nx (renut_spec_census)
+  if (!sk_hit && sk_cacheable && SpecTableOn()) {
+    // pgr4-nx (2026-12-09, renut_spec_table, A/B 558): this state's slot, taken when it holds, else made below in it.
+    SpecKeep &o = SpecTableSlot(vs->entry, ps_entry, sk_bound, geometry.per_instance);
+    if (&o != sk_ptr && sk_holds(o) && SpecInputsSame(o, sc)) {
+      sk_hit = sk_by_words = true;
+      g_spec_lines_seen = 0;
+      ++g_spec_gen;  // (A/B 489: other answers)
+      ++g_spec_from_table;
+    } else {
+      ++g_spec_table_made;
+    }
+    sk_ptr = &o;
+    g_spec_cur = sk_ptr;
+  } else if (!sk_hit && sk_cacheable && SpecKeepsOn() && ab_off != 491) {
+    SpecKeep *found = nullptr;
+    for (SpecKeep &o : g_spec_pool) {
+      if (&o != sk_ptr && sk_holds(o) && SpecInputsSame(o, sc)) {
+        found = &o;
+        break;
+      }
+    }
+    if (found) {
+      sk_ptr = found;
+      sk_hit = sk_by_words = true;
+      g_spec_lines_seen = 0;
+      ++g_spec_gen;  // (A/B 489: other answers)
+      ++g_spec_from_keeps;
+    } else if (sk_ptr->valid) {
+      g_spec_pool_next = (g_spec_pool_next + 1) % kSpecPool;
+      if (&g_spec_pool[g_spec_pool_next] == sk_ptr)
+        g_spec_pool_next = (g_spec_pool_next + 1) % kSpecPool;
+      sk_ptr = &g_spec_pool[g_spec_pool_next];  // made below, over the oldest
+    }
+    g_spec_cur = sk_ptr;
+  }
+  if (SpecCensusOn()) [[unlikely]] {
+    // pgr4-nx (2026-12-07, renut_spec_census): why the answers are made again (the keep current before the pool's
+    // search), and the pool's keeps that held but for the dims epoch.
+    if (sk_dims != g_spec_dims_last) {
+      ++g_spec_dims_moves;
+      g_spec_dims_last = sk_dims;
+    }
+    if (sk_cacheable && !sk_hit) {
+      const SpecKeep &k = *sk_before;
+      bool colors_same = k.color_count == targets.color_count && k.color_mask == sk_mask;
+      for (u32 i = 0; i < sk_colors && colors_same; ++i)
+        colors_same = k.color_info[i] == (targets.colors[i] ? targets.colors[i]->color_info_word : 0u);
+      const u32 why = !k.valid ? 0u
+                      : (k.vs_entry != vs->entry || k.ps_entry != ps_entry || k.bound_fetches != sk_bound) ? 1u
+                      : (k.per_instance != geometry.per_instance || k.ab != ab_off) ? 2u
+                      : !colors_same ? 3u
+                      : k.dims_epoch != sk_dims ? 4u
+                                                : 5u;
+      ++g_spec_why[why];
+      if (why == 5) {
+        const u32 words_why = SpecWordsWhy(k, sc);
+        for (u32 bits = words_why; bits; bits &= bits - 1)
+          ++g_spec_word_why[std::countr_zero(bits)];
+      }
+      for (const SpecKeep &o : g_spec_pool) {
+        if (o.valid && o.dims_epoch != sk_dims) {
+          SpecKeep probe = o;  // (diagnostics only: a copy with this epoch, asked as the search asks)
+          probe.dims_epoch = sk_dims;
+          if (sk_holds(probe) && SpecInputsSame(probe, sc)) {
+            ++g_spec_pool_dims_only;
+            break;
+          }
+        }
+      }
+    }
+  }
+  SpecKeep &sk = *sk_ptr;
   if (sk_hit && verify) [[unlikely]] {
     const FetchSpec vf = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);
     const SasrtSpecWords vw = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);
     if (vf.kind != sk.fetch.kind || std::memcmp(vf.types, sk.fetch.types, sizeof(vf.types)) != 0 ||
+        std::memcmp(vf.bound, sk.fetch.bound, sizeof(vf.bound)) != 0 ||  // ssasr-nx (2026-11-30)
+        std::memcmp(vf.types_hi, sk.fetch.types_hi, sizeof(vf.types_hi)) != 0 ||
         SasrtPlainFetchMask(sc, ps_entry, vs->entry) != sk.plain || SasrtClipBit(sc) != sk.clip ||
         std::memcmp(vw.w, sk.words.w, sizeof(vw.w)) != 0) {
       ++g_spec_verify_differ;
@@ -12999,11 +19543,14 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     ++(sk_by_words ? g_spec_by_words : g_spec_kept);
   } else {
     ++g_spec_made;
+    ++g_spec_gen;  // pgr4-nx (A/B 489): answers made again
     sk.fetch = FetchSpecWords(sc, *vs, geometry.per_instance, ab_off);  // banjo-nx (banjo_gpu_fetch_spec)
+    sk.answers_gen = ++g_spec_answers_seq;  // pgr4-nx (A/B 559)
     sk.plain = SasrtPlainFetchMask(sc, ps_entry, vs->entry);  // sasrt-nx (2026-11-08); vivapinata-nx: vs
     sk.clip = SasrtClipBit(sc);  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
     sk.words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets, sk_mask);  // sasrt-nx (third round)
     sk.color_mask = sk_mask;  // asura-nx
+    sk.dims_epoch = Video::TextureSlotDimsEpochLocked();  // ssasr-nx (2026-12-01)
     sk.valid = sk_cacheable;
     sk.bound_fetches = sk_bound;
     sk.vs_entry = vs->entry;
@@ -13020,22 +19567,66 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     g_spec_lines_seen = 0;
   }
+  if (steady_on) [[unlikely]] {
+    steady_sub[10] += SteadyTicks() - steady_sub_t10;
+    SteadyCase(!sk_hit ? 3 : sk_by_words ? 4 : 5, spec_case_t0);  // made, kept by their words, kept
+  }
+  // pgr4-nx (A/B 549): this draw's keep, holding for this draw's inputs (found so, or made from them), for the next.
+  if (sk.valid) {
+    f.spec_held_keep = &sk;
+    f.spec_held_seq = chain.seq;
+    f.spec_held_gen = g_spec_gen;
+    f.spec_held_per_instance = geometry.per_instance;
+    f.spec_held_bound = sk_bound;
+    f.spec_held_ab = ab_off;
+    f.spec_held_mask = sk_mask;
+    f.spec_held_dims = sk_dims;
+  } else {
+    f.spec_held_keep = nullptr;
+  }
   const FetchSpec &fetch_spec = sk.fetch;
   // banjo-nx (2026-10-27, shadow sort): the key reads the shaders through their cache entries and the declaration
   // through its layout hash (MakeKey, BoolSpecMask), so another shader object of the same contents (N&B makes one per
   // mesh: a new address at 69 % of the shadow draws) keeps the key and the pipeline; compared with the key's own.
   const u32 plain_fetches = sk.plain;  // sasrt-nx (2026-11-08); vivapinata-nx: vs (kept or made above)
   const u32 clip_bit = sk.clip;  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
-  const SasrtSpecWords &spec_words = sk.words;  // sasrt-nx (third round)
+  SasrtSpecWords early_words;  // port 751: the kept words with the early depth bit, for the draws that have it
+  if (early_depth) [[unlikely]] {
+    early_words = sk.words;
+    early_words.w[kEarlyDepthWord] |= kEarlyDepthWordBit;
+  }
+  const SasrtSpecWords &spec_words = early_depth ? early_words : sk.words;  // sasrt-nx (third round)
+  // pgr4-nx (2026-12-07, renut_key_spec_kept, A/B 489): the key's spec compares (its spec words, plain fetches, clip bit
+  // and fetch spec against the spec answers: FetchSpecDiffers alone 0.7 % of the render thread in the console's Tokyo
+  // race) only when the answers were made again since the kept key was last found to agree with them, or the key is
+  // another: the same answers and the same key compare the same. 82-85 % of the race's draws keep their answers.
+  uint64_t steady_sub_t11 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: key and pipeline
+  // pgr4-nx (A/B 560): by the keep and its answers' number (lines this draw holds) rather than g_spec_gen's line.
+  const bool spec_key_kept = f.kp && f.key_spec_kp == f.kp &&
+                             (KeySpecByKeepOn() ? f.key_spec_keep == &sk && f.key_spec_answers == sk.answers_gen &&
+                                                      sk.answers_gen != 0
+                                                : f.key_spec_gen == g_spec_gen) &&
+                             KeySpecKeptOn() &&
+                             ab_off != 489;
+  g_key_spec_kept += spec_key_kept;
+  const bool spec_differs =
+      f.kp && (!spec_key_kept || verify) &&
+      (!SameBytes<sizeof(spec_words.w)>(f.kp->sasrt_words, spec_words.w) ||  // sasrt-nx; inline
+       f.kp->fetch_pad != (f.kp->pixel_shader ? plain_fetches : 0u) ||
+       (f.kp->reserved & 8u) != clip_bit ||  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
+       FetchSpecDiffers(*f.kp, fetch_spec));  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
+  if (verify && spec_key_kept && spec_differs) [[unlikely]] {
+    ++g_key_spec_verify_differ;
+    static uint32_t logged = 0;
+    if (logged++ < 8)
+      RGPU_WARN("renut_key_spec_kept: the kept key's spec differs from the answers (VS {:016X})", vs->hash);
+  }
   const bool key_inputs = f.key_rs_epoch != f.rs_epoch || !f.pipeline || !f.kp || depth_only != f.depth_only ||
-                          !SameBytes<sizeof(spec_words.w)>(f.kp->sasrt_words, spec_words.w) ||  // sasrt-nx; inline
                           misc != f.key_misc || f.prebuild_epoch != prebuild_epoch ||
-                          f.kp->fetch_pad != (f.kp->pixel_shader ? plain_fetches : 0u) ||
-                          (f.kp->reserved & 8u) != clip_bit ||  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
                           ((shaders_changed || (fields & kFieldDecl)) &&
                            (vs->entry != f.kp->vertex_shader || ps_entry != f.kp->pixel_shader ||
                             declaration->layout_hash != f.kp->layout_hash || ab_off == 41)) ||  // A/B 41: as before
-                          FetchSpecDiffers(*f.kp, fetch_spec);  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
+                          spec_differs;
   if (key_inputs) {
     // blur-nx (2026-11-18, the Renut host batch's #16, blur_renut_fast_pipeline_two_way / A/B 235): the entry and its
     // neighbour. An entry answers when it was made from this draw's inputs (same_inputs: all that MakeKey reads and the
@@ -13043,22 +19634,32 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     // draw's inputs from an earlier epoch, else an empty one, else the one used longer ago. The race had 7,652
     // conflicts a 10 s (27 a frame), each a MakeKey and GetPipelineLocked.
     const u32 fp_index = FastPipelineIndex(f.rs_epoch, vs->entry, ps_entry, declaration->layout_hash, misc);
-    const auto same_inputs = [&](const FastPipeline &e) {
+    // pgr4-nx (A/B 559): the key's spec part by the entry's stamp when it is this keep's answers' (see FastPipeline).
+    const bool spec_stamps = SpecStampOn();
+    // pgr4-nx (2026-12-09, the inlining pass): always inline (GCC called it out of line: 0.84 % in e102).
+    const auto same_inputs = [&](const FastPipeline &e) __attribute__((always_inline)) {
       return e.pipeline && e.rs_epoch == f.rs_epoch && e.vs == vs->entry && e.ps == ps_entry &&
              e.layout_hash == declaration->layout_hash && e.misc == misc &&
-             e.key.fetch_pad == (e.key.pixel_shader ? plain_fetches : 0u) &&  // sasrt-nx
-             (e.key.reserved & 8u) == clip_bit &&  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
-             SameBytes<sizeof(spec_words.w)>(e.key.sasrt_words, spec_words.w) &&  // sasrt-nx (the third round); inline
-             !FetchSpecDiffers(e.key, fetch_spec);  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
+             ((spec_stamps && e.spec_keep == &sk && e.spec_gen == sk.answers_gen && sk.answers_gen && !verify) ||
+              (e.key.fetch_pad == (e.key.pixel_shader ? plain_fetches : 0u) &&  // sasrt-nx
+               (e.key.reserved & 8u) == clip_bit &&  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
+               SameBytes<sizeof(spec_words.w)>(e.key.sasrt_words, spec_words.w) &&  // sasrt-nx (the third round); inline
+               !FetchSpecDiffers(e.key, fetch_spec)));  // banjo_gpu_fetch_spec; vivapinata-nx (2026-11-12): every draw
     };
     // banjo-nx (2026-10-28, per-draw night, A/B 63): the prebuild epoch only for a provisional answer.
-    const auto answers = [&](const FastPipeline &e) {
-      return same_inputs(e) && (e.prebuild_epoch == prebuild_epoch || (!e.provisional && ab_off != 63)) &&
+    const auto answers = [&](const FastPipeline &e) __attribute__((always_inline)) {  // pgr4-nx (2026-12-09)
+      // Port 743: a provisional one also while it is younger than renut_provisional_keep_ms (not in the verify mode,
+      // which makes each pipeline again and compares).
+      return same_inputs(e) &&
+             (e.prebuild_epoch == prebuild_epoch || (!e.provisional && ab_off != 63) ||
+              (e.provisional && ab_off != 63 && !verify && ProvisionalTicks() - e.made_ticks < ProvisionalKeepTicks())) &&
              e.generation == g_fast_pipeline_generation;
     };
     FastPipeline *cp = &g_fast_pipelines[fp_index];
     bool hit = answers(*cp);
-    if (!hit && ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kPipelineTwoWay)) {
+    if (!hit && ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsHbPipelineTwoWay, [] {  // pgr4-nx (A/B 548)
+          return ::renut::gpu::host_batch::On(::renut::gpu::host_batch::kPipelineTwoWay);
+        })) {
       FastPipeline &other = g_fast_pipelines[fp_index ^ 1u];
       if (answers(other)) {
         cp = &other;
@@ -13071,6 +19672,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     FastPipeline &c = *cp;
     c.stamp = ++g_fast_pipeline_stamp;
+    if (spec_stamps && (hit || same_inputs(c))) {  // pgr4-nx (A/B 559): the spec part agrees with this keep's answers
+      c.spec_keep = &sk;
+      c.spec_gen = sk.answers_gen;
+    }
     if (hit) {
       ++g_fast_pipeline_hits;
       f.kp = &c.key;
@@ -13096,6 +19701,10 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
         c.key.fetch_pad = c.key.pixel_shader ? plain_fetches : 0u;  // sasrt-nx (2026-11-08, sasrt_gpu_plain_fetches)
         c.key.reserved = (c.key.reserved & ~8u) | clip_bit;  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
         std::memcpy(c.key.sasrt_words, spec_words.w, sizeof(spec_words.w));  // sasrt-nx (the third round)
+        if (spec_stamps) {  // pgr4-nx (A/B 559): made from this keep's answers
+          c.spec_keep = &sk;
+          c.spec_gen = sk.answers_gen;
+        }
         c.blend_used = BlendConstantUsed(c.key);
         c.hot = KeyHot::Of(c.key);
       }
@@ -13104,6 +19713,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       f.blend_used = c.blend_used;
       f.pipeline = GetPipelineLocked(c.key, {host_vs, draw_host_ps, &declaration->layout});
       c.provisional = LastPipelineProvisionalLocked();  // banjo-nx (2026-10-28)
+      if (c.provisional)
+        c.made_ticks = ProvisionalTicks();  // port 743
       c.rs_epoch = f.rs_epoch;
       c.vs = vs->entry;
       c.ps = ps_entry;
@@ -13126,9 +19737,18 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     plume::RenderPipeline *made = GetPipelineLocked(key, {host_vs, draw_host_ps, &declaration->layout});
     if (std::memcmp(&key, f.kp, sizeof(key)) != 0 || made != f.pipeline) {
       static uint32_t logged = 0;
-      if (logged++ < 8)
-        RGPU_WARN("banjo_renut_fast_draw_verify: the kept or cached pipeline {} differs from the one made (VS {:016X})",
-                  std::memcmp(&key, f.kp, sizeof(key)) != 0 ? "key" : "", vs->hash);
+      if (logged++ < 32) {
+        // Port 434 (2026-11-30; Theft4-NX's U18 MAX): where the keys differ (the first byte; the reserved word: the
+        // targets' gamma and bias bits, the clip bit), 32 lines instead of 8.
+        const auto *a = reinterpret_cast<const uint8_t *>(&key), *b = reinterpret_cast<const uint8_t *>(f.kp);
+        size_t at = 0;
+        while (at < sizeof(key) && a[at] == b[at])
+          ++at;
+        RGPU_WARN("banjo_renut_fast_draw_verify: the kept or cached pipeline {} differs from the one made (VS {:016X}, "
+                  "PS {:016X}; first byte {} of {}; reserved made {:08X} kept {:08X}; #{})",
+                  at < sizeof(key) ? "key" : "", vs->hash, ps ? ps->hash : 0ull, at, sizeof(key), key.reserved,
+                  f.kp->reserved, logged);
+      }
       f.key = key;
       f.kp = &f.key;
       f.kp_hot = KeyHot::Of(key);
@@ -13136,9 +19756,18 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       f.pipeline = made;
     }
   }
+  if (steady_on) [[unlikely]]
+    steady_sub[11] += SteadyTicks() - steady_sub_t11;
   plume::RenderPipeline *pipeline = f.pipeline;
   if (!pipeline)
     return -1;
+  if (steady_on) [[unlikely]]
+    steady_st[7] = SteadyTicks();  // pgr4-nx (renut_steady_census)
+  // pgr4-nx (A/B 489): the key at kp agrees with these spec answers now (kept, found or made from them above).
+  f.key_spec_gen = g_spec_gen;
+  f.key_spec_kp = f.kp;
+  f.key_spec_keep = &sk;  // pgr4-nx (A/B 560)
+  f.key_spec_answers = sk.answers_gen;
 #if defined(PLUME_DEKO3D)
   // banjo-nx (2026-10-27, deko3d recording): a pipeline to bind: its draw-time lines, while the targets, the refresh
   // and the viewport go first (setPipeline, bindGraphicsBuffers and bindTextures read them).
@@ -13150,6 +19779,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // framebuffer retired, a depth target handed over, or the GPU profile's per-target marks.
   // banjo-nx (2026-10-28, banjo_deko3d_depth_handover_readonly): a handed-over depth target bound again only for a draw
   // that writes its depth or stencil (BindTargets then draws the resolve first).
+  uint64_t steady_sub_t12 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: bind targets
   const u32 fast_dc = f.kp_hot.depth_control;
   const bool fast_depth_writes = ((fast_dc & 2) && (fast_dc & 4)) ||
                                  DmcStencilWrites(fast_dc, f.kp_hot.stencil_ref_mask);  // dmc_devil-nx
@@ -13159,14 +19789,18 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     CarryEdramBeforeDrawLocked(targets);
   if (AsuraViewSync32bppOn()) [[unlikely]]  // asura-nx
     SyncColorViewBeforeDrawLocked(targets, f.kp_hot.color_mask);
+  if (g_uip.active && targets.depth == g_uip.ui) [[unlikely]]  // ssasr-nx (2026-12-01, ssasr_ui_depth_partial)
+    UiDepthBeforeDrawLocked(fast_dc, f.viewport.viewport, f.viewport.scissor);
   if (targets_changed || !g_bound.framebuffer || g_bound.framebuffer != f.bound_framebuffer ||
       f.bind_layout_epoch != g_layout_epoch || f.framebuffer_epoch != FramebufferEpochLocked() ||
       (targets.depth && targets.depth->handed && (fast_depth_writes || !banjo::renut_gpu::DepthHandOverReadOnlyOn())) ||
       // kameo-nx (2026-11-03, banjo_deko3d_depth_read_layout): a draw that writes a depth target left in the read layout.
       (fast_depth_writes && targets.depth && targets.depth->layout != plume::RenderTextureLayout::DEPTH_WRITE) ||
-      (gpu_profile::Timed() && !banjo::renut_gpu::DiagGpuShadersOn())) {
+      (gpu_profile::Timed() && !banjo::renut_gpu::DiagGpuShadersOn() &&
+       (!ProfileMarkKeptOn() || gpu_profile::FrameDiagActive()))) {  // pgr4-nx (A/B 571): the mark below instead
     // blur-nx (2026-11-11, port 76; its key 220: blur_renut_edram_inherit): what other views wrote over a target this
     // draw keeps in part.
+    steady_bind_targets = true;  // pgr4-nx (renut_steady_census)
     InheritEdramBeforeDrawLocked(targets, f.kp_hot.color_mask, f.kp ? f.kp->blend_control : nullptr);
     if (!BindTargets(targets, fast_depth_writes, f.kp_hot.color_mask))  // dmc_devil-nx: the key's colour mask
       return -1;
@@ -13174,12 +19808,16 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     f.bind_layout_epoch = g_layout_epoch;
     f.framebuffer_epoch = FramebufferEpochLocked();
   }
+  g_uip.draw_ok = false;
+  if (steady_on) [[unlikely]]
+    steady_sub[12] += SteadyTicks() - steady_sub_t12;
 #if defined(PLUME_DEKO3D)
   if (plume::Deko3DRefreshPipeline(pipeline))
     g_bound.pipeline = nullptr;
   if (g_bound.pipeline != pipeline)
     plume::Deko3DPrefetchPipelineShaders(pipeline);  // banjo-nx (2026-10-27): while the viewport and layout go first
 #endif
+  uint64_t steady_sub_t13 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: viewport, pipeline and push binds
   SetViewport(cmd, f.viewport.viewport, f.viewport.scissor, targets.color_count);
   if (!g_bound.layout) {
     cmd->setGraphicsPipelineLayout(s.draw_layout.get());
@@ -13195,20 +19833,35 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     std::fill(std::begin(g_bound.constant_sets), std::end(g_bound.constant_sets), nullptr);
   }
   if (g_bound.pipeline != pipeline) {
+    steady_pipeline_moved = true;  // pgr4-nx (renut_steady_census)
     if (!g_bound.pipeline)
       g_bound.depth_bias_set = false;  // rr6-nx: after an internal pass, whose pipeline set its own bias
     {
       ::renut::gpu::census::Scope pipeline_scope(::renut::gpu::census::kSetPipeline);  // blur-nx (2026-11-17)
-      cmd->setPipeline(pipeline);
+#if defined(PLUME_DEKO3D)
+      if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+        banjo::renut_gpu::record::detail::SetPipeline(pipeline);
+      else
+#endif
+        cmd->setPipeline(pipeline);
     }
     g_bound.pipeline = pipeline;
   }
+#if defined(PLUME_DEKO3D)
+  // ssasr-nx (2026-12-01, ssasr_gpu_preshader): constant 1406's registers, before the draw (pushed in command order).
+  // (The base keeps this draw's pixel constants in the scope of their push above: made again here, a view of the state.)
+  if (ps && (spec_words.w[35] & 80u))
+    PushPreshaderLocked(cmd, *ps, DrawFloatConstants(device_state, replay, true), sc,
+                        g_pushed_buffers.address + kPushedFloatStride, spec_words.w[35] & 16u, spec_words.w[35] & 64u);
+#endif
   // rr6-nx (2026-11-03, rr6_depth_bias). sasrt-nx (2026-11-20, sasrt_rt3_depth_bias_fields; the third render-thread
   // round's #31): not called when the bias set is still bound and none of the packets it reads changed since the draw
   // before in the chain (its mode control in the view packets, its words in the point packet, kFieldMisc, the depth
   // info in the destination packet): it would read three cold lines of the snapshot to set what is set.
   if (!(g_bound.depth_bias_set && !(fields & (kFieldDest | kFieldViewPackets | kFieldMisc)) &&
-        sasrt::gpu_round::On(sasrt::gpu_round::kRt3DepthBiasFields)))
+        ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsRt3DepthBiasFields, [] {  // pgr4-nx (A/B 548)
+          return sasrt::gpu_round::On(sasrt::gpu_round::kRt3DepthBiasFields);
+        })))
     SetDrawDepthBias(cmd, dev);
   else
     sasrt::gpu_round::Count(sasrt::gpu_round::kRt3DepthBiasFields);
@@ -13239,16 +19892,24 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     g_bound.shared_words_set = true;
   }
 #endif
+  if (steady_on) [[unlikely]]
+    steady_sub[13] += SteadyTicks() - steady_sub_t13;
   // banjo-nx (2026-11-21, its lean batch): sasrt_rt4_export_reads_fast's call apart, so the common call keeps the
   // constant empty streams (one call with the runtime value left LTO no specialised copy of BindStreams for the fast
   // path: one 14 KB copy at every draw).
+  uint64_t steady_sub_t14 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: streams
+  int32_t whole_place = 0;  // pgr4-nx (A/B 527): the copies' place in vertices, added to the base vertex
   if (whole ? !BindWholeStreams(declaration->layout, whole_copies, base_draw ? 0u : geometry.whole_base,
-                                geometry.zero_stride_mask)
+                                geometry.zero_stride_mask, base_draw ? &whole_place : nullptr,
+                                mesh_binds ? g_mesh_binds : nullptr)  // pgr4-nx (A/B 538)
             : export_streams ? !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, export_gpu_streams, nullptr)
                              : !BindStreams(device, call, *vs, shader_strides, declaration->layout,
                                             declaration->layout_hash, geometry, GpuStreams{}, nullptr))
     return -1;
+  if (steady_on) [[unlikely]]
+    steady_sub[14] += SteadyTicks() - steady_sub_t14;
+  uint64_t steady_sub_t15 = steady_on ? SteadyTicks() : 0;  // renut_steady_census: bookkeeping and draw
   if (targets_changed || (key_inputs && banjo::renut_gpu::DiagGpuShadersOn()) || SasrtProfileVsOn())
     f.profile_label = UINT32_MAX;  // the label reads the targets (and with the shaders' breakdown the shader and key)
   if (gpu_profile::Timed()) {
@@ -13257,11 +19918,16 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       f.profile_label = by_shader ? ShaderProfileLabel(targets, ps, *f.kp, vs) : TargetsProfileLabel(targets);
     if (by_shader)
       gpu_profile::Mark(s, f.profile_label);
+    else if (ProfileMarkKeptOn() && !gpu_profile::FrameDiagActive())
+      gpu_profile::Mark(s, f.profile_label);  // pgr4-nx (A/B 571): BindTargets' mark (its label), without the bind
     gpu_profile::CountDraw(s, f.profile_label);
   }
+  EdramStencilNoteDrawLocked(targets, f.kp_hot.color_count, f.kp_hot.color_mask, f.kp_hot.depth_control,
+                             f.kp_hot.stencil_ref_mask);  // port 550 (renut_edram_stencil); pgr4-nx: the hot fields
   for (u32 i = 0; i < targets.color_count && i < f.kp_hot.color_count; ++i)
     if ((f.kp_hot.color_mask >> (4 * i)) & 0xF) {
-      ++targets.colors[i]->writes;
+      ++targets.colors[i]->writes;  // (a fast draw is never a ping-pong cover: its write ends the target's strip token)
+      RrNoteDraw(targets.colors[i]);  // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect); pgr4-nx (A/B 509)
       targets.colors[i]->write_seq = ++g_surface_write_seq;  // sasrt-nx: the EDRAM depth restore
       targets.colors[i]->blur_draw_seq = g_surface_write_seq;  // blur-nx (2026-11-10, port 76; its key 216)
       g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
@@ -13270,12 +19936,19 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
   if (targets.depth) {
     const u32 dc = f.kp_hot.depth_control;
+    if (targets.depth == g_ui_depth_diag && (dc & 3u)) [[unlikely]]
+      UiDepthDiagNoteDraw(targets.depth);  // ssasr-nx (2026-12-01, diagnostic: ssasr_diag_ui_depth_rect)
+    if (targets.depth == g_cdiag.src) [[unlikely]]
+      CascadeDiagDraw(dc, f.kp_hot.stencil_ref_mask);  // ssasr-nx (2026-12-01, diagnostic: ssasr_diag_cascade_layers)
     if (((dc & 2) && (dc & 4)) || DmcStencilWrites(dc, f.kp_hot.stencil_ref_mask)) {  // dmc_devil-nx
       ++targets.depth->writes;
       targets.depth->write_seq = ++g_surface_write_seq;  // sasrt-nx: the EDRAM depth restore
       if (AsuraShadowDirtyRectOn() && (dc & 2) && (dc & 4))
         NoteDepthDirtyRect(targets.depth, f.viewport.scissor);  // asura-nx
-      SsasrAliasedColorWinsLocked(targets, f.kp_hot.color_count, f.kp_hot.color_mask);  // ssasr-nx (2026-11-25)
+      // pgr4-nx (2026-12-09, A/B 550): called only with the depth restore on (its own first test): with it off (PGR4)
+      // the call returned at once at every depth-writing fast draw (0.47 % of the line bench's render thread, e84).
+      if (DepthRestoreSw() || banjo::renut_gpu::g_ab_off_plain == 550 || !::banjo::renut_gpu::DrawRound3KeepsOn())  // (port 659)
+        SsasrAliasedColorWinsLocked(targets, f.kp_hot.color_count, f.kp_hot.color_mask);  // ssasr-nx (2026-11-25)
     }
     if (dc & 1) {  // sasrt-nx's SasrtWarnStencilOnD32f inside it (rr6-nx, 2026-11-09)
       const bool first_stencil = !targets.depth->stencil_used;  // sasrt-nx (2026-11-11, port 75; renut_diag_formats)
@@ -13285,7 +19958,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   }
   ++s.list_draws;  // Video::NoteDrawLocked
   banjo::renut_gpu::NoteWorkloadDraw();  // deadpool-nx (deadpool_switch_profiler_counters)
-  if (vs->entry && vs->entry->textureFetchMask)
+  // pgr4-nx (2026-12-09, A/B 567): the vertex shader's texture sampling as the state keeps it (the entry is the same
+  // while the entries are: a record's entry changes only with the record, whose change drops the fast state).
+  const bool vs_texture_fetch =
+      entries_changed || banjo::renut_gpu::g_ab_off_plain == 567 || !::banjo::renut_gpu::DrawRound3KeepsOn() ? (vs->entry && vs->entry->textureFetchMask) : f.vs_texture_fetch;
+  f.vs_texture_fetch = vs_texture_fetch;
+  if (vs_texture_fetch)
     VertexTextureBarrierLocked();  // port 161 (banjo_deko3d_vertex_texture_barrier)
   SetSampleMaskLocked(cmd, device, targets);  // port 166 (banjo_deko3d_sample_mask)
   if (geometry.indexed) {
@@ -13306,16 +19984,34 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     SetIndexBuffer(cmd, index_view);
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
-    cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
-                              base_draw ? int32_t(geometry.whole_base) : 0, 0);
+#if defined(PLUME_DEKO3D)
+    if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+      banjo::renut_gpu::record::detail::DrawIndexed(geometry.index_count, geometry.instance_count, first_index,
+                                                    base_draw ? int32_t(geometry.whole_base) + whole_place : 0, 0);
+    else
+#endif
+      cmd->drawIndexedInstanced(geometry.index_count, geometry.instance_count, first_index,
+                                base_draw ? int32_t(geometry.whole_base) + whole_place : 0, 0);
   } else {
     ::renut::gpu::census::Scope draw_scope(::renut::gpu::census::kHostDraw);  // blur-nx (2026-11-17)
-    cmd->drawInstanced(geometry.vertex_count, geometry.instance_count, base_draw ? geometry.whole_base : 0u, 0);
+#if defined(PLUME_DEKO3D)
+    if (OpsInline(cmd))  // pgr4-nx (A/B 588)
+      banjo::renut_gpu::record::detail::Draw(geometry.vertex_count, geometry.instance_count,
+                                             base_draw ? geometry.whole_base + u32(whole_place) : 0u, 0);
+    else
+#endif
+      cmd->drawInstanced(geometry.vertex_count, geometry.instance_count,
+                         base_draw ? geometry.whole_base + u32(whole_place) : 0u, 0);
   }
+  if (steady_on) [[unlikely]]
+    steady_sub[15] += SteadyTicks() - steady_sub_t15;
   f.seq = chain.seq;
+  f.handed_none_gen = handed_none_gen;  // pgr4-nx (A/B 533): with the targets kept below
   if (targets_changed) {
     f.targets = targets;
     f.surface_epoch = SurfaceEpochLocked();
+    std::memcpy(f.target_words, device_state + d3d::kDeviceOffsetRenderTargets, sizeof(f.target_words));  // A/B 484
+    f.target_words_valid = true;
   }
   f.vs = vs;
   f.ps = device_ps;
@@ -13379,7 +20075,193 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   g_last_draw_kind = DrawKindOf(targets, ps);  // banjo-nx (2026-10-27): the census's
   g_last_draw_fields = fields;
   g_last_draw_fast = true;
+  if (steady_on) [[unlikely]] {
+    // pgr4-nx (2026-12-07, renut_steady_census): this draw's moved inputs.
+    constexpr u32 kGeometryFields = kFieldVertexFetch | kFieldStreams | kFieldIndex | kFieldUnread;
+    const bool moved[kSwCount] = {(fields & ~kGeometryFields) != 0, targets_changed, textures_inputs,
+                                  steady_headers_moved, viewport_inputs, exports_pending, rs_new, !sk_hit, key_inputs,
+                                  steady_pipeline_moved, steady_bind_targets, shaders_changed};
+    SteadyCensus &c = g_steady_census;
+    ++c.draws;
+    bool any = false;
+    for (u32 i = 0; i < kSwCount; ++i) {
+      c.why[i] += moved[i];
+      any |= moved[i];
+    }
+    if (!moved[kSwFields]) {
+      ++c.geometry_fields;
+      c.steady_after_geometry_fields += !any;
+    } else {
+      for (u32 bits = fields & ~kGeometryFields; bits; bits &= bits - 1)
+        ++c.fields_bits[std::countr_zero(bits)];
+    }
+    c.steady += !any;
+    steady_st[8] = SteadyTicks();
+    steady_st[0] = steady_t0;
+    c.ticks[any] += steady_st[8] - steady_t0;
+    c.geometry_ticks[any] += steady_g1 - steady_g0;
+    for (u32 k = 0; k < 8; ++k)
+      c.section_ticks[any][k] += steady_st[k + 1] - steady_st[k];
+    for (u32 k = 0; k < 16; ++k)
+      c.sub_ticks[any][k] += steady_sub[k];
+    // pgr4-nx (2026-12-07, with renut_material_classes): the others by whether the material key without the clip planes
+    // and targets changed (and was met in the last four frames: a per-material pool's hit), and their time.
+    if (any) {
+      const u32 m = !chain.census_material_changed ? 0u : chain.census_material_met ? 1u : 2u;
+      ++c.mat_draws[m];
+      c.mat_ticks[m] += steady_st[8] - steady_t0;
+      for (u32 k = 0; k < 16; ++k)
+        c.mat_sub[m][k] += steady_sub[k];
+    }
+  }
   return 1;
+}
+
+// pgr4-nx (2026-12-07, renut_steady_census): the cases, count and us each.
+std::string SteadyCaseReport(const SteadyCensus &c, double per_us) {
+  static constexpr const char *kNames[10] = {"fills with a bind", "fills with memo answers", "fills of last answers only",
+                                             "spec made", "spec kept by words", "spec kept", "fetch data none",
+                                             "fetch data kept", "fetch data uploaded", "fills with no slot left"};
+  std::string out = "; cases (count, us each):";
+  for (u32 k = 0; k < 10; ++k) {
+    out += fmt::format("{} {} {} {:.2f}", k ? "," : "", kNames[k], c.case_count[k],
+                       c.case_count[k] ? double(c.case_ticks[k]) / per_us / double(c.case_count[k]) : 0.0);
+    if (k < 3 && c.case_count[k])
+      out += fmt::format(" ({:.1f} slots)", double(c.case_slots[k]) / double(c.case_count[k]));
+  }
+  // pgr4-nx (2026-12-08): the fills' parts, us a call: to the first pass, the first pass, the main pass (of it the slots
+  // answered by their last answer), and those slots a call (with a layout changed since they last held).
+  out += "; fill parts (us a call: setup, first pass, main pass (last answers); last-answer slots a call (layout moved)):";
+  static constexpr u32 kFillCase[4] = {0, 1, 2, 9};
+  for (u32 i = 0; i < 4; ++i) {
+    const double n = double(c.case_count[kFillCase[i]]);
+    if (!n)
+      continue;
+    const uint64_t *p = c.fill_parts[i];
+    out += fmt::format(" {} {:.2f} {:.2f} {:.2f} ({:.2f}) {:.2f} ({:.2f}){}", kNames[kFillCase[i]],
+                       double(p[0]) / per_us / n, double(p[1]) / per_us / n, double(p[2]) / per_us / n,
+                       double(p[3]) / per_us / n, double(p[4]) / n, double(p[5]) / n, i < 3 ? ";" : "");
+  }
+  // The slots by path (count, us each): the memo's answers, the content check's by how it answered.
+  static constexpr const char *kPaths[6] = {"memo", "checked at once", "linear", "tiled, clean cards", "tiled, hashed",
+                                            "tiled, uploaded"};
+  out += "; fill slots by path (count, us each):";
+  for (u32 i = 0; i < 6; ++i) {
+    const uint64_t n = c.fill_paths[i == 0 ? 1 : 6 + i], t = c.fill_paths[i == 0 ? 0 : 1 + i];
+    out += fmt::format("{} {} {} {:.2f}", i ? "," : "", kPaths[i], n, n ? double(t) / per_us / double(n) : 0.0);
+  }
+  // pgr4-nx (2026-12-08): the card proofs (every PagesClean while the census is on) and the mesh objects' reproofs.
+  {
+    const uint64_t calls = std::exchange(g_cards_census_calls, 0), pages = std::exchange(g_cards_census_pages, 0),
+                   ticks = std::exchange(g_cards_census_ticks, 0);
+    const uint64_t rn = std::exchange(g_mesh_reprove_census_n, 0), rt = std::exchange(g_mesh_reprove_census_ticks, 0);
+    out += fmt::format("; card proofs {} ({:.1f} pages, {:.2f} us each, {:.1f} ms in all); mesh reproofs {} ({:.2f} us "
+                       "each, {:.1f} ms in all)",
+                       calls, calls ? double(pages) / double(calls) : 0.0,
+                       calls ? double(ticks) / per_us / double(calls) : 0.0, double(ticks) / per_us / 1000.0, rn,
+                       rn ? double(rt) / per_us / double(rn) : 0.0, double(rt) / per_us / 1000.0);
+  }
+  {
+    // pgr4-nx (2026-12-08): UploadVertexFetchData's parts (g_fetch_census_part_ticks) and its copies' answers.
+    uint64_t pt[6], cp[8];
+    for (u32 k = 0; k < 6; ++k)
+      pt[k] = std::exchange(g_fetch_census_part_ticks[k], 0);
+    for (u32 k = 0; k < 8; ++k)
+      cp[k] = std::exchange(g_fetch_census_copies[k], 0);
+    const double n = double(cp[7]);
+    const auto us = [&](u32 k) { return n ? double(pt[k]) / per_us / n : 0.0; };
+    {
+      uint64_t kw[4];
+      for (u32 k = 0; k < 4; ++k)
+        kw[k] = std::exchange(g_kick_written_census[k], 0);
+      uint64_t kc[5];
+      for (u32 k = 0; k < 5; ++k)
+        kc[k] = std::exchange(g_kick_convert_census[k], 0);
+      out += fmt::format("; the kicks' range conversions {} ({:.1f} MB guest, {:.1f} MB host; {:.1f} ms converting, "
+                         "{:.1f} ms tracking)",
+                         kc[0], double(kc[1]) / 1048576.0, double(kc[2]) / 1048576.0, double(kc[3]) / per_us / 1000.0,
+                         double(kc[4]) / per_us / 1000.0);
+      out += fmt::format("; the kicks' big fetch copies {} ({:.1f} MB, {} pages, {} of them written since last read: "
+                         "{:.1f} %)",
+                         kw[0], double(kw[3]) / 1048576.0, kw[1], kw[2], kw[1] ? 100.0 * double(kw[2]) / double(kw[1]) : 0.0);
+    }
+    out += fmt::format("; fetch data uploads {} (us a call: gathered {:.2f}, contained lookups {:.2f}, fetch cache "
+                       "{:.2f}, copies' table {:.2f}, allocation {:.2f}, placed {:.2f}); copies {}: contained first {}, "
+                       "fetch cache {}, held {}, contained after the table {}, queued {} ({:.1f} MB)",
+                       cp[7], us(0), us(1), us(2), us(3), us(4), us(5), cp[0], cp[1], cp[2], cp[3], cp[4], cp[5],
+                       double(cp[6]) / 1048576.0);
+  }
+  // pgr4-nx (2026-12-07, with renut_material_classes): the others by material, and their sub-timers.
+  if (c.mat_draws[0] + c.mat_draws[1] + c.mat_draws[2]) {
+    static constexpr const char *kMat[3] = {"material kept", "material changed and met", "material changed and new"};
+    out += "; the others by material (draws, us each; sub-timers us each):";
+    for (u32 m = 0; m < 3; ++m) {
+      const double n = double(c.mat_draws[m]);
+      out += fmt::format(" {} {} {:.2f} (", kMat[m], c.mat_draws[m], n ? double(c.mat_ticks[m]) / per_us / n : 0.0);
+      for (u32 k = 0; k < 16; ++k)
+        out += fmt::format("{}{:.2f}", k ? " " : "", n ? double(c.mat_sub[m][k]) / per_us / n : 0.0);
+      out += ");";
+    }
+  }
+  return out;
+}
+// pgr4-nx (2026-12-07, renut_steady_census): the sub-timers, us a draw (steady / others).
+std::string SteadySubReport(const SteadyCensus &c, double per_us) {
+  static constexpr const char *kNames[16] = {"targets and hand-over", "texture prefetch", "FillTextures", "after the fill",
+                                             "bools", "viewport", "fetch data", "float constants", "shared constants",
+                                             "render state", "spec", "key and pipeline", "bind targets",
+                                             "viewport, pipeline and push binds", "streams", "bookkeeping and draw"};
+  const uint64_t others = c.draws - c.steady;
+  std::string out = "; sub-timers (steady / others, us a draw):";
+  for (u32 k = 0; k < 16; ++k)
+    out += fmt::format("{} {} {:.2f}/{:.2f}", k ? "," : "", kNames[k],
+                       c.steady ? double(c.sub_ticks[0][k]) / per_us / double(c.steady) : 0.0,
+                       others ? double(c.sub_ticks[1][k]) / per_us / double(others) : 0.0);
+  return out;
+}
+
+// pgr4-nx (2026-12-07, renut_steady_census): the 10 s line (empty when off).
+std::string SteadyCensusReport() {
+  if (!SteadyCensusOn())
+    return {};
+  const SteadyCensus c = std::exchange(g_steady_census, SteadyCensus{});
+  if (!c.draws)
+    return {};
+  static constexpr const char *kWhy[kSwCount] = {"other fields", "targets", "texture inputs", "texture headers",
+                                                 "viewport", "exports pending", "render state", "spec made", "key inputs",
+                                                 "pipeline bound", "targets bound", "shaders"};
+  std::string why;
+  for (u32 i = 0; i < kSwCount; ++i)
+    why += fmt::format("{}{} {:.1f} %", i ? ", " : "", kWhy[i], 100.0 * double(c.why[i]) / double(c.draws));
+  std::string bits;
+  for (u32 b = 0; b < 18; ++b)
+    if (c.fields_bits[b])
+      bits += fmt::format("{}bit {} {:.1f} %", bits.empty() ? "" : ", ", b,
+                          100.0 * double(c.fields_bits[b]) / double(c.draws));
+  static const double per_us = SteadyTicksPerUs();
+  const uint64_t others = c.draws - c.steady;
+  const auto us = [&](uint64_t ticks, uint64_t n) { return n ? double(ticks) / per_us / double(n) : 0.0; };
+  return fmt::format("\nsteady census (renut_steady_census): {} fast draws, {:.1f} % with only geometry fields, {:.1f} % "
+                     "steady (nothing but geometry and constants made again; {:.1f} % of the geometry-only ones); moved: "
+                     "{}; other fields: {}; the fast path's time a draw: steady {:.2f} us ({:.2f} us its geometry), others "
+                     "{:.2f} us ({:.2f} us)",
+                     c.draws, 100.0 * double(c.geometry_fields) / double(c.draws),
+                     100.0 * double(c.steady) / double(c.draws),
+                     c.geometry_fields ? 100.0 * double(c.steady_after_geometry_fields) / double(c.geometry_fields) : 0.0,
+                     why, bits, us(c.ticks[0], c.steady), us(c.geometry_ticks[0], c.steady), us(c.ticks[1], others),
+                     us(c.geometry_ticks[1], others)) +
+         fmt::format("; by section (before the geometry, geometry, to the textures, textures, bools to the constants, "
+                     "constants, key and pipeline, binds and draw): steady {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} "
+                     "{:.2f} {:.2f} us, others {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} {:.2f} us",
+                     us(c.section_ticks[0][0], c.steady), us(c.section_ticks[0][1], c.steady),
+                     us(c.section_ticks[0][2], c.steady), us(c.section_ticks[0][3], c.steady),
+                     us(c.section_ticks[0][4], c.steady), us(c.section_ticks[0][5], c.steady),
+                     us(c.section_ticks[0][6], c.steady), us(c.section_ticks[0][7], c.steady),
+                     us(c.section_ticks[1][0], others), us(c.section_ticks[1][1], others),
+                     us(c.section_ticks[1][2], others), us(c.section_ticks[1][3], others),
+                     us(c.section_ticks[1][4], others), us(c.section_ticks[1][5], others),
+                     us(c.section_ticks[1][6], others), us(c.section_ticks[1][7], others)) +
+         SteadySubReport(c, per_us) + SteadyCaseReport(c, per_us);
 }
 
 // After a draw of DrawStateLocked's own: what the next draw's FastDrawLocked starts from, when it can.
@@ -13389,7 +20271,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
                           bool declaration_from_va, const Targets &targets, const ViewportState &viewport,
                           const PipelineKey &key, plume::RenderPipeline *pipeline, u32 texture_mask,
                           const TextureFetch *fetches, u32 alpha_test_func, bool per_instance, bool usable) {
-  FastState &f = g_fast;
+  FastState &f = Fast();
   ++g_full_draws;
   ++g_sasrt_order_draws;  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
   f.fetch_kept = false;  // banjo-nx (2026-10-27): DrawStateLocked bound its own
@@ -13404,12 +20286,15 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   f.ps = device_ps;
   f.host_vs = GetHostShader(vs);
   f.host_ps = device_ps ? GetHostShader(device_ps) : nullptr;
+  f.vs_texture_fetch = vs && vs->entry && vs->entry->textureFetchMask;  // pgr4-nx (A/B 567)
   f.declaration = declaration;
   f.shader_strides = shader_strides;
   f.declaration_from_va = declaration_from_va;
   {
     bool fast = !DrawSummaryOf(*vs).exports && !(device_ps && DrawSummaryOf(*device_ps).exports) &&
-                !(device_ps && DrawSummaryOf(*device_ps).composite) && !IsSkinOnceVs(vs->hash);
+                !(device_ps && DrawSummaryOf(*device_ps).composite) && !IsSkinOnceVs(vs->hash) &&
+                // Port 458 (the cache-key audit, gap 3): as FastDrawLocked's test at a shader change (port 145).
+                !(FetchFiltersOn() && (!vs->fetch_filters.Empty() || (device_ps && !device_ps->fetch_filters.Empty())));
     if (fast && device_ps) {
       const uint64_t h = device_ps->hash;
       fast = !(h == 0x2F36770769087F99ull || h == 0xC92BA80672FB9774ull || h == 0xB3C10F3D80EF61E2ull ||
@@ -13419,6 +20304,8 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
     f.draw_texture_mask = texture_mask;  // the draw's own (after its depth-only answer)
   }
   f.targets = targets;
+  f.handed_none_gen = 0;  // pgr4-nx (A/B 533): seen again at the next fast draw
+  f.target_words_valid = false;  // pgr4-nx (A/B 484): taken again at the next fast draw's gather
   f.surface_epoch = SurfaceEpochLocked();
   f.sasrt_write_seq = g_surface_write_seq;  // sasrt-nx (2026-10-29): the EDRAM depth restore (FastDrawLocked)
   f.viewport = viewport;
@@ -13427,16 +20314,19 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   f.depth_only = depth_only;
   f.alpha_test_func = alpha_test_func;
   f.textures_valid = false;  // the next draw fills its slots (the words and transitions are DrawStateLocked's)
+  f.tex_bytes_valid = false;  // pgr4-nx (A/B 483): kept again at that fill
   f.texture_mask = texture_mask;
   (void)fetches;
   f.key = key;
   f.kp = &f.key;  // banjo-nx (2026-10-27)
+  f.key_spec_kp = nullptr;  // pgr4-nx (A/B 489): the full path's key, not known to agree with the spec answers
   f.kp_hot = KeyHot::Of(key);  // banjo-nx (2026-10-28)
   f.blend_used = true;
   f.rs_valid = false;  // taken again at the next fast draw (a new epoch, unless the words are the same)
   f.key_rs_epoch = 0;  // the next fast draw takes its key from the cache or makes it
   f.key_misc = call.primitive | u32(per_instance) << 8 | alpha_test_func << 9 |
-               u32(banjo::renut_gpu::g_ab_off_plain) << 16;
+               u32(banjo::renut_gpu::g_ab_off_plain) << 16 |
+               u32((key.sasrt_words[kEarlyDepthWord] & kEarlyDepthWordBit) != 0) << 30;  // port 751
   f.pipeline = pipeline;
   f.pipeline_lookups = PipelineLookupsLocked();
   f.prebuild_epoch = PrebuildEpochLocked();
@@ -13450,9 +20340,9 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
 }  // namespace
 
 // banjo-nx (2026-10-27, banjo_renut_diag_draw_kinds).
-bool DrawKindsCensusOn() {
+bool DrawKindsCensusOn_slow_() {  // pgr4-nx (2026-12-09, the inlining pass): the hot part in draw.h
   static const bool on = REXCVAR_GET(banjo_renut_diag_draw_kinds);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDrawKindsCensusOn, on);
 }
 void NoteDrawKind(uint64_t ticks) {
   DrawKindStats &k = g_kind_stats[g_last_draw_kind];
@@ -13619,9 +20509,10 @@ struct TerrainDiag {
   uint32_t reg_differ[256] = {};
 };
 TerrainDiag g_terrain_diag;
-bool TerrainDiagOn() {
+RENUT_SWITCH_HOT(TerrainDiagOn, ::banjo::renut_gpu::kDsTerrainDiagOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TerrainDiagOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_terrain);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTerrainDiagOn, on);
 }
 inline bool IsTerrainVs(uint64_t hash) { return hash == 0xF09B139EE9188255ull || hash == 0x8EDDB32357201CD0ull; }
 [[gnu::cold, gnu::noinline]] void NoteTerrainDraw(const ShaderRecord &vs, const DrawCall &call, const Geometry &g,
@@ -13785,14 +20676,34 @@ std::string FastDrawReport() {
 #if defined(PLUME_DEKO3D)
   if (g_const_compared) {  // banjo-nx (2026-10-28)
     const uint64_t compared = std::exchange(g_const_compared, 0), same = std::exchange(g_const_same, 0);
-    out += fmt::format(" written constant groups compared with the pushed {}, the same {:.1f} %,", compared,
-                       100.0 * double(same) / double(compared));
+    out += fmt::format(" written constant groups compared with the pushed {}, the same {:.1f} %, pushed without the "
+                       "compare {} (renut_push_constants_skip_compare),",
+                       compared, 100.0 * double(same) / double(compared), std::exchange(g_const_skipped, 0));
   }
+  if (g_const_group_draws)  // pgr4-nx (2026-12-07, A/B 486)
+    out += fmt::format(" constants by group (renut_constants_by_group): {} pushes, {} groups pushed, {} literal pushes, "
+                       "{} with nothing to push returned at once (A/B 535),",
+                       std::exchange(g_const_group_draws, 0), std::exchange(g_const_group_pushes, 0),
+                       std::exchange(g_const_group_literal_pushes, 0), std::exchange(g_const_empty_exits, 0));
 #endif
   if (HostPacketsOn())  // banjo-nx (2026-10-28, host packets)
-    out += fmt::format(" host packets (banjo_renut_host_packets): {} found, {} not, {} stale, {} made,",
+    out += fmt::format(" host packets (banjo_renut_host_packets): {} found, {} not, {} stale, {} made{},",
                        std::exchange(g_packet_hits, 0), std::exchange(g_packet_misses, 0),
-                       std::exchange(g_packet_stale, 0), std::exchange(g_packet_made, 0));
+                       std::exchange(g_packet_stale, 0), std::exchange(g_packet_made, 0),
+                       // pgr4-nx (2026-12-07): the verify's checks of their shaders and targets
+                       g_packet_verify_checked
+                           ? fmt::format(" (verify: {} answers checked, {} differ)",
+                                         std::exchange(g_packet_verify_checked, 0),
+                                         std::exchange(g_packet_verify_differ, 0))
+                           : std::string());
+  // pgr4-nx (2026-12-07, A/B 483)
+  out += fmt::format(" textures kept with their texture fields changed in no slot sampled {} ({} by the slots' bytes; "
+                     "renut_texture_slot_chunks), targets kept with their chunk changed and their words not {} "
+                     "(renut_fast_target_words),",
+                     std::exchange(g_tex_fields_narrowed, 0), std::exchange(g_tex_fields_by_bytes, 0),
+                     std::exchange(g_target_words_same, 0));
+  out += fmt::format(" clip planes kept {} (renut_clip_plane_kept, A/B 514; verify: {} differ),",
+                     std::exchange(g_clip_kept, 0), std::exchange(g_clip_kept_differ, 0));
   // banjo-nx (2026-11-21): the spec answers kept (A/B 172)
   out += fmt::format(" spec answers kept {} of {} ({} by their words){},", g_spec_kept + g_spec_by_words,
                      g_spec_kept + g_spec_by_words + g_spec_made, g_spec_by_words,
@@ -13855,11 +20766,24 @@ void FastCensusDraw(const DrawCall &call, const ShaderRecord &vs, const ShaderRe
 // (SubmitAndAdvance): the wait for the next slot holds this thread back while the GPU catches up, and that slot's ring is
 // free. Commands still run in order, on the same targets. What the fast path kept from the draw before can name the ring, so
 // it starts again; the bound state goes with the list's generation.
+// Port 619 (FNV-NX f3b177e1 by way of f3-nx v1.0.2, YottaImoto/F3NX 5c276b60; deko3d only; 0, as F3NX ships it: "no
+// extra GPU kicks and fence waits"): a command list with this many draws is split as a long frame is (the same pixels),
+// so the GPU starts on a heavy frame's first part while the CPU records the rest. For a port whose render thread and GPU
+// take turns in a heavy frame; each split costs a submission and the next slot's wait. The count is the list's since its
+// last kick: with banjo_deko3d_kick_submit on (every 200 draws; 100 with the eager kicks) a limit above that is never
+// reached (F3NX turns both kicks off). 0: no draw limit, as before.
+REXCVAR_DEFINE_INT32(fnv_deko3d_split_draws, 0, "FNV/Diagnostics",
+                     "deko3d: a command list with this many draws is split mid-frame as a long frame is (0 = no "
+                     "limit, 64 to 4096)")
+    .range(0, 4096)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 uint64_t g_frame_splits = 0;
-[[gnu::cold, gnu::noinline]] void SplitLongFrameLocked() {
+[[gnu::cold, gnu::noinline]] void SplitLongFrameLocked(bool draw_limit = false) {
   auto &s = State();
   if (!s.list_open)
     return;
+  const uint32_t draws = s.list_draws;
   detail::SubmitAndAdvance(s, nullptr, nullptr);
   if (!Video::EnsureCommandListLocked())
     return;
@@ -13867,7 +20791,8 @@ uint64_t g_frame_splits = 0;
   InvalidateFastDrawLocked();
   ++g_frame_splits;
   if (g_frame_splits <= 4 || g_frame_splits % 256 == 0)
-    RGPU_INFO("[renut] long frame split (banjo_renut_split_frame_mb): {} so far", g_frame_splits);
+    RGPU_INFO("[renut] long frame split ({}): {} draws in the list submitted, {} splits so far",
+              draw_limit ? "fnv_deko3d_split_draws" : "banjo_renut_split_frame_mb", draws, g_frame_splits);
 }
 
 // sasrt-nx (2026-11-08, sasrt_gpu_skip_inert_draws; the GPU round, sasrt_gpu_round.h): whether a draw can write nothing
@@ -13876,6 +20801,9 @@ uint64_t g_frame_splits = 0;
 // A shader the renderer does not know yet answers "not inert" (the draw path handles it as before).
 // sasrt-nx (2026-11-08, sasrt_gpu_export_raster_discard): allow_vs_exports: a vertex shader's memory exports allowed (the
 // draw's render state writes nothing; its exports still happen).
+namespace native {
+extern bool g_occlusion_query_open;  // port 395 (Gears-NX): d3d/hooks/state.cpp, renut_occlusion_real
+}
 [[gnu::noinline]] bool SasrtInertDrawLocked(const u8 *device_state, bool allow_vs_exports = false) {
   const GuestDevice device(device_state);
   if (!device.valid())
@@ -14173,9 +21101,10 @@ bool SasrtCarryResolveContentLocked(HostTexture *from, HostTexture *to) {
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_tile_twins, false, "Banjo/Diagnostics",
                     "Diagnostic (2026-11-23): tessellated draws repeated for the next predicated tile (N&B's sea): "
                     "what their shaders read that differs, counted in the 10 s report and the first 16 logged");
-bool TileTwinsDiagOn() {
+RENUT_SWITCH_HOT(TileTwinsDiagOn, ::banjo::renut_gpu::kDsTileTwins)  // pgr4-nx (2026-12-09, the inlining pass)
+bool TileTwinsDiagOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_tile_twins);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsTileTwins, on);
 }
 struct TileTwinRecord {
   uint64_t vs = 0, ps = 0;
@@ -14569,6 +21498,7 @@ bool TileTwinPrepareLocked(const GuestDevice &device, const DrawCall &call, cons
   // The lower tile's values in the tail.
   float tail[10] = {};
   tail[0] = float(sb.top);
+  tail[1] = -std::numeric_limits<float>::max();  // ssasr-nx (2026-12-01): kNegFltMax, not the twins'
   const bool nan_flush = banjo::renut_gpu::ConstNanFlushOn();
   const u8 *alt = psb.Register(reg);
   for (u32 k = 0; k < 4; ++k) {
@@ -14592,9 +21522,10 @@ bool TileTwinPrepareLocked(const GuestDevice &device, const DrawCall &call, cons
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_rtt_static, false, "Banjo/Diagnostics",
                     "Diagnostic (2026-11-23): whether the draws into small targets (256x256 or less) read the same as the "
                     "frame before's (the 10 s line and the first frames logged); with banjo_renut_fast_draw = false");
-bool RttStaticDiagOn() {
+RENUT_SWITCH_HOT(RttStaticDiagOn, ::banjo::renut_gpu::kDsRttStaticDiagOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool RttStaticDiagOn_slow_() {
   static const bool on = REXCVAR_GET(banjo_renut_diag_rtt_static);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsRttStaticDiagOn, on);
 }
 struct RttDrawHash {
   const void *target = nullptr;
@@ -14934,7 +21865,7 @@ uint32_t S4DumpTextureLocked(plume::RenderTexture *tex, HostSurface *surface, Ho
     return 0;
   }
 #if defined(PLUME_DEKO3D)
-  if (!IsDeko3D()) {
+  if (!IsDeko3DSw()) {
     g_index += "  (not deko3d: images are not read back)\n";
     return 0;
   }
@@ -15189,7 +22120,7 @@ void S4CaptureDrawLocked(const GuestDevice &device, const DrawCall &call, const 
                      vp.scissor.right, vp.scissor.bottom);
   }
 #if defined(PLUME_DEKO3D)
-  if (IsDeko3D() && pipeline) {
+  if (IsDeko3DSw() && pipeline) {
     const auto *gp = static_cast<const plume::Deko3DGraphicsPipeline *>(pipeline);
     x += fmt::format("  pipeline {:p}: {}\n", static_cast<const void *>(pipeline),
                      gp->provisional.load(std::memory_order_relaxed)
@@ -15501,21 +22432,574 @@ bool S4CaptureFrameBoundaryLocked() {
   RGPU_INFO("[capture] capture {} ({}) starts at {:.1f} s: {}", g_number, why, seconds, g_dir.string());
   return true;
 }
+REXCVAR_DEFINE_BOOL(ssasr_diag_pingpong_cover, false, "SSASR/Diagnostics",
+                    "Diagnostic: ssasr_handover_pingpong's cover proof run for every draw of the full-screen vertex "
+                    "shader on any back end, counted and the first successes logged, without acting on it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// ssasr-nx (2026-11-28, diagnostic): why PingPongCoverLocked said no (0 shader / primitive / targets, 1 a kill, 2 the
+// alpha test or A2C, 3 depth or stencil, 4 blend or mask, 5 user clip, 6 the position element, 7 the stream, 8 the corners,
+// 9 the viewport).
+uint64_t g_pp_why[10] = {};
+inline bool PingPongWhy(int n) {
+  ++g_pp_why[n];
+  return false;
+}
+
+// ssasr-nx (2026-11-28, ssasr_handover_pingpong): the rect (guest pixels) of its one colour target this draw writes
+// every pixel of, when that is provable, and nothing outside it: the game's full-screen pass, a rectangle list of three
+// corners at exactly -1 and 1 in clip space through vertex shader A2FA447B39FB3C75 (its position is the stream's x, y with
+// z 0 and w 1, the screen-space epilogue off); each covered pixel written with what the pixel shader computes and nothing
+// else (no kill, no alpha test, no alpha to coverage, the blend ONE / ZERO, all four channels written, no depth or stencil
+// test that can fail, no user clip plane). The rect: the viewport's pixels by their centres, the top and left edges
+// inclusive (the rasterizer's top-left rule; 1x only), cut to the scissor and the target. False: anything else.
+bool PingPongCoverLocked(const GuestDevice &device, const DrawCall &call, const ShaderRecord &vs, const ShaderRecord *ps,
+                         const VertexDeclarationRecord *declaration, const u32 *shader_strides, const Targets &t,
+                         plume::RenderRect &cover) {
+  constexpr uint64_t kFullScreenVs = 0xA2FA447B39FB3C75ull;
+  // (The game draws its rectangle from memory it passes with the call, DrawPrimitiveUP: GetStreamSource gives the copy taken
+  // at the call, which is what the GPU reads.)
+  if (vs.hash != kFullScreenVs || call.primitive != kRectangleList || call.indexed || call.count != 3 ||
+      call.tessellation || t.color_count != 1 || !t.colors[0] || t.colors[0]->depth ||
+      t.colors[0]->samples != plume::RenderSampleCount::COUNT_1 || t.colors[0]->scale.Factor() != 1.0f || !declaration) {
+    static u32 logged = 0;  // diagnostic: the first refusals of the full-screen shader, with what the test compared
+    if (vs.hash == kFullScreenVs && LogLimited(logged, 12))
+      RGPU_INFO("[renut] post ping-pong: cover refused: vs {:016X} prim {} indexed {} count {} tess {} colours {} depth {} "
+                "samples {} scale {} declaration {}", vs.hash, call.primitive, call.indexed, call.count,
+                call.tessellation, t.color_count, t.color_count && t.colors[0] ? t.colors[0]->depth : false,
+                t.color_count && t.colors[0] ? int(t.colors[0]->samples) : -1,
+                t.color_count && t.colors[0] ? t.colors[0]->scale.Factor() : 0.0f, declaration != nullptr);
+    return PingPongWhy(0);
+  }
+  if (!ps || !ps->entry || (ps->entry->shaderFlags & kShaderFlagPixelKill))
+    return PingPongWhy(1);
+  const d3d::Device &dev = device.dev();
+  const d3d::ControlPacket &cp = dev.m_ControlPacket;
+  const u32 color_control = u32(cp.ColorControl);
+  if (((color_control & 8u) && (color_control & 7u) != 7u) || ((color_control >> 4) & 1u))
+    return PingPongWhy(2);  // an alpha test that can fail, or alpha to coverage
+  const u32 dc = u32(cp.DepthControl);
+  if (t.depth && ((dc & 1u) || ((dc & 2u) && ((dc >> 4) & 7u) != 7u)))
+    return PingPongWhy(3);  // a stencil test, or a depth test that can fail
+  if ((u32(cp.BlendControl0) & 0x1FFF1FFFu) != 0x00010001u || (u32(dev.m_ValuesPacket.ColorMask) & 0xFu) != 0xFu)
+    return PingPongWhy(4);
+  if (u32(cp.ClipControl) & 0x3Fu)
+    return PingPongWhy(5);  // user clip planes
+  // POSITION0: stream 0's first element, two floats or more read as x, y.
+  const HostVertexStream &hs = declaration->layout.streams[0];
+  const HostVertexElement *pos = nullptr;
+  for (const HostVertexElement &e : hs.elements)
+    if (e.usage == 0 && e.usage_index == 0)
+      pos = &e;
+  if (!pos || pos->guest_offset != 0 || !(pos->type.format == 37 || pos->type.format == 57 || pos->type.format == 38) ||
+      pos->type.swizzle[0] != 0 || pos->type.swizzle[1] != 1)
+    return PingPongWhy(6);
+  const StreamSource src = GetStreamSource(device, call, vs, shader_strides, 0);
+  if (!src.data || src.held || src.endian != 2 || src.stride < 8 || call.start_vertex + 3 > src.vertex_count)
+    return PingPongWhy(7);
+  bool corner[2][2] = {};
+  for (u32 i = 0; i < 3; ++i) {
+    const u8 *v = src.data + size_t(call.start_vertex + i) * src.stride;
+    const u32 xw = (u32(v[0]) << 24) | (u32(v[1]) << 16) | (u32(v[2]) << 8) | v[3];
+    const u32 yw = (u32(v[4]) << 24) | (u32(v[5]) << 16) | (u32(v[6]) << 8) | v[7];
+    const float x = std::bit_cast<float>(xw), y = std::bit_cast<float>(yw);
+    if ((x != -1.0f && x != 1.0f) || (y != -1.0f && y != 1.0f)) {
+      // ssasr-nx (2026-11-28, diagnostic): the corners the game drew instead (the post passes' refusals: item 3).
+      static u32 corner_logged = 0;
+      if (LogLimited(corner_logged, 16)) {
+        float c[6] = {};
+        for (u32 k = 0; k < 3; ++k) {
+          const u8 *w = src.data + size_t(call.start_vertex + k) * src.stride;
+          c[k * 2] = std::bit_cast<float>((u32(w[0]) << 24) | (u32(w[1]) << 16) | (u32(w[2]) << 8) | w[3]);
+          c[k * 2 + 1] = std::bit_cast<float>((u32(w[4]) << 24) | (u32(w[5]) << 16) | (u32(w[6]) << 8) | w[7]);
+        }
+        RGPU_INFO("[renut] post ping-pong: corners refused: ps {:016X} into {}x{} ({:08X}), stride {}: ({:.6f}, {:.6f}) "
+                  "({:.6f}, {:.6f}) ({:.6f}, {:.6f})", ps ? ps->hash : 0, t.colors[0]->width, t.colors[0]->height,
+                  t.colors[0]->guest_va, src.stride, c[0], c[1], c[2], c[3], c[4], c[5]);
+      }
+      return PingPongWhy(8);
+    }
+    if (corner[x > 0.0f][y > 0.0f])
+      return PingPongWhy(8);  // three distinct corners of the square
+    corner[x > 0.0f][y > 0.0f] = true;
+  }
+  const ViewportState vp = ComputeViewport(device, t);
+  if (vp.screen_space || vp.pixel_origin[0] != 0.0f || vp.pixel_origin[1] != 0.0f || !(vp.viewport.width > 0.0f) ||
+      !(vp.viewport.height > 0.0f))
+    return PingPongWhy(9);
+  const float x0 = vp.viewport.x, y0 = vp.viewport.y;
+  const float x1 = x0 + vp.viewport.width, y1 = y0 + vp.viewport.height;
+  int32_t l = int32_t(std::ceil(x0 - 0.5f)), r = int32_t(std::ceil(x1 - 0.5f));
+  int32_t tp = int32_t(std::ceil(y0 - 0.5f)), b = int32_t(std::ceil(y1 - 0.5f));
+  l = std::max(l, vp.scissor.left);
+  tp = std::max(tp, vp.scissor.top);
+  r = std::min(r, vp.scissor.right);
+  b = std::min(b, vp.scissor.bottom);
+  l = std::max(l, 0);
+  tp = std::max(tp, 0);
+  r = std::min(r, int32_t(t.colors[0]->width));
+  b = std::min(b, int32_t(t.colors[0]->height));
+  if (r <= l || b <= tp)
+    return PingPongWhy(9);
+  cover = plume::RenderRect(l, tp, r, b);
+  return true;
+}
+
+bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay);
+
+// ssasr-nx (2026-11-28, ssasr_oob_triangles; the wedges, the user: "frames ahead 0 has costs lets try and fix it
+// without"). The particle batch (vs 96727A5250534911) draws a fixed list of 41040 indices (6840 quads) over a vertex
+// buffer whose fetch constant covers only the live particles (943 vertices in Icicle Valley's countdown). The 360's
+// vertex fetch returns zeros past the fetch constant's size, so the quads past it collapse to nothing; Renut converts
+// only the vertices the fetch constant covers, and the GPU read the rest from whatever followed them in the upload ring
+// (another draw's data, or not yet cleaned memory: hence timing, frames ahead, RenderDoc): big flat coloured triangles,
+// and on the console GPU stalls of up to half a second at Thunder Deck's and Whale Lagoon's intros. Here an indexed
+// triangle list whose indices run past its stream 0's fetch range is drawn up to its first triangle that does (its
+// triangles after that are the 360's collapsed ones: the batch's live quads come first). A list's last triangle is
+// read first (three indices a draw); only when it runs past the range are the rest read, for the first that does.
+// Port 394 (renut-ultimate, hardened on the way in): cut only when every triangle after that one reads past the range
+// too (the batch's dead quads, a suffix of the list). A list with a triangle wholly in range after one that is not (no
+// such list in ssasr-nx) is drawn whole, as before, and counted ("kept whole"): the 360 would draw that triangle.
+// Port 600 (2026-12-08, the user: "turn this off in the base"): OFF by default. Theft4-NX's console profile of GTA IV:
+// the test's two guest-memory loads (the index buffer's header and the list's last triangle, a cache miss each on every
+// indexed draw) were the two hottest instructions of DrawStateLocked, ~3.3 % of the render thread, and it cut no draw
+// in a whole session; Beautiful Katamari never cuts one either. A game that needs it (ssasr-nx's particle batch: its
+// toml relied on this default) sets ssasr_oob_triangles = true in its own toml.
+REXCVAR_DEFINE_BOOL(ssasr_oob_triangles, false, "SSASR/GPU",
+                    "An indexed triangle list whose indices run past its vertex buffer's fetch range (ssasr-nx's "
+                    "particle batch: 41040 indices over the live particles' vertices) drawn up to its first triangle "
+                    "that does, as the 360's zero fetches leave it. Off by default (port 600): two guest-memory reads "
+                    "an indexed draw, ~3.3 % of GTA IV's render thread with no cut; a game whose draw log or picture "
+                    "shows such lists (big coloured triangles) turns it on in its toml")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+uint64_t g_oob_draws = 0, g_oob_dropped = 0, g_oob_empty = 0, g_oob_kept = 0;  // port 394: g_oob_kept
+uint64_t g_oob_memo_hits = 0;  // port 448: verdicts taken from the memo (the 10 s line)
+// Port 448 (2026-11-30): see OobTriangleCount.
+REXCVAR_DEFINE_BOOL(renut_oob_memo, true, "Renut",
+                    "ssasr_oob_triangles: a list's verdict kept while the store cards prove its indices unwritten, "
+                    "instead of reading the whole list at every draw whose last triangle runs past the range. false: "
+                    "read every time")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+void OobReport() {  // (when a cut is made: the 10 s line)
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next)
+    return;
+  next = now + std::chrono::seconds(10);
+  RGPU_INFO("[renut] ssasr_oob_triangles: {} draws cut, {} triangles past their fetch range not drawn, {} draws with "
+            "none left, {} kept whole (a triangle in range after the first past it), {} verdicts from the memo "
+            "(renut_oob_memo)",
+            g_oob_draws, g_oob_dropped, g_oob_empty, g_oob_kept, g_oob_memo_hits);
+  g_oob_draws = g_oob_dropped = g_oob_empty = g_oob_kept = g_oob_memo_hits = 0;
+}
+// The count of an indexed triangle list's indices up to its first triangle reading past stream 0's fetch range; the
+// call's own count when none does or when that cannot be told.
+u32 OobTriangleCount(const u8 *device_state, const DrawCall &call) {
+  if (!call.indexed || call.up_indices || call.up_vertices || call.tessellation || call.primitive != kTriangleList ||
+      call.count < 6)
+    return call.count;
+  const GuestDevice device(device_state);
+  const u32 at = u32(offsetof(d3d::Device, m_Constants)) + (d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(0)) * 8;
+  const u32 w1 = device.U32(at + 4);
+  const u32 stride = u32(device.U8(d3d::kDeviceOffsetStreamStrides)) * 4;
+  const u32 size = w1 & 0x3FFFFFCu;
+  if (!stride || !size)
+    return call.count;
+  const u32 limit = size / stride;  // stream 0's vertices
+  const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
+  if (!ib)
+    return call.count;
+  const u32 common = ib->resource.Common;
+  const bool is32 = (common & d3d::kIndexBufferCommon32Bit) != 0;
+  const u32 endian = d3d::IndexBufferEndian(common);
+  const u32 isz = is32 ? 4u : 2u;
+  if (call.start_index > u32(ib->Size) / isz || call.count > u32(ib->Size) / isz - call.start_index)
+    return call.count;
+  const u8 *src = AddressPtr(ib->Address);
+  if (!src || (is32 ? endian != 2u : endian != 1u))  // (big-endian lists only: the batch's)
+    return call.count;
+  src += size_t(call.start_index) * isz;
+  const int64_t base = call.base_vertex;
+  const u32 triangles = call.count / 3;
+  auto index = [src, is32](u32 i) {
+    if (is32) {
+      u32 v;
+      std::memcpy(&v, src + size_t(i) * 4, 4);
+      return __builtin_bswap32(v);
+    }
+    uint16_t h;
+    std::memcpy(&h, src + size_t(i) * 2, 2);
+    return u32(__builtin_bswap16(h));
+  };
+  // Port 448 (2026-11-30; the user: "optimise 1-5 ... a little more"): a list whose last triangle reads past the range
+  // was read whole at every draw (ssasr-nx's particle batch: 41,040 indices a draw). Its verdict is kept for the same
+  // list (address, count, base vertex, range, index size) while the store cards prove its indices unwritten since they
+  // were read; the cheap test of the last triangle (oob::CutTriangles' first step) still runs at every draw. Without
+  // the store cards (or with renut_oob_memo off): read every time, as before.
+  struct OobMemo {
+    const u8 *src = nullptr;
+    u32 count = 0, limit = 0, keep = 0;
+    int64_t base = 0;
+    bool is32 = false;
+    oob::Verdict verdict = oob::Verdict::kWhole;
+    uint64_t proven = UINT64_MAX;
+  };
+  static OobMemo memo[8];
+  static u32 memo_next = 0;
+  static const bool memo_on = REXCVAR_GET(renut_oob_memo);
+  const size_t list_bytes = size_t(call.count) * isz;
+  auto last_past = [&] {
+    for (u32 k = 0; k < 3; ++k) {
+      const int64_t vertex = base + int64_t(index((triangles - 1) * 3 + k));
+      if (vertex < 0 || vertex >= int64_t(limit))
+        return true;
+    }
+    return false;
+  };
+  if (memo_on && last_past()) {
+    for (const OobMemo &m : memo) {
+      if (m.src == src && m.count == call.count && m.base == base && m.limit == limit && m.is32 == is32 &&
+          m.proven != UINT64_MAX && PagesClean(src, list_bytes, m.proven)) {
+        ++g_oob_memo_hits;
+        if (m.verdict == oob::Verdict::kKept) [[unlikely]] {
+          ++g_oob_kept;
+          OobReport();
+        }
+        return m.verdict == oob::Verdict::kCut ? m.keep * 3 : call.count;
+      }
+    }
+  }
+  // (before the read: a store during it is seen). pgr4-nx (2026-12-09): CardsInterval()'s value, read here.
+  const uint64_t proven = memo_on ? g_flush_serial : UINT64_MAX;
+  oob::Verdict verdict;
+  const u32 keep = oob::CutTriangles(triangles, base, limit, index, &verdict);  // render/oob_triangles.h (port 394)
+  if (memo_on && verdict != oob::Verdict::kWhole) {  // (whole: its last triangle in range, nothing read past it)
+    OobMemo &m = memo[memo_next++ & 7u];
+    m = OobMemo{src, call.count, limit, keep, base, is32, verdict, proven};
+  }
+  if (verdict == oob::Verdict::kKept) [[unlikely]] {
+    ++g_oob_kept;
+    OobReport();
+  }
+  return verdict == oob::Verdict::kCut ? keep * 3 : call.count;  // (whole: the call's own count, any remainder too)
+}
+}  // namespace
 
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
+  static const bool oob_on = REXCVAR_GET(ssasr_oob_triangles);
+  if (oob_on && call.indexed && call.count >= 6 && !call.up_indices) [[unlikely]] {
+    const u32 count = OobTriangleCount(device_state, call);
+    if (count != call.count) {
+      ++g_oob_draws;
+      g_oob_dropped += (call.count - count) / 3;
+      OobReport();
+      if (!count) {
+        ++g_oob_empty;
+        return true;  // (every triangle past the range: nothing the 360 would draw)
+      }
+      DrawCall clamped = call;
+      clamped.count = count;
+      return DrawStateLockedInner(device_state, clamped, replay);
+    }
+  }
+  return DrawStateLockedInner(device_state, call, replay);
+}
+
+// Port 550 (fnxf_xiii-2, 2026-11-26, renut_edram_stencil; render/edram_stencil_rule.h): the screen washing out white
+// over a few seconds in FF XIII-2. The game measures its picture with an occlusion-query histogram
+// (gpu/occlusion_queries.h): it draws its luminance into a colour target, sets the same D3DSurface again as a D24S8
+// depth-stencil over that EDRAM, and counts with 16 stencil-tested quads (stencil GEQUAL, refs 0x0F..0xFF) the pixels at
+// or under each step: on the 360 the stencil is the low byte of the EDRAM word, the colour's red. On the host the depth
+// target is an image of its own whose stencil nothing wrote (0): every quad passed every pixel, the game saw a black
+// picture and raised its exposure every frame without end. Here: before a draw with the stencil test on a depth target
+// and no colour targets, when a colour target over the same EDRAM base was drawn into or cleared after the depth
+// target's stencil was last written, the stencil is cleared and set bit by bit (8 passes of stencil_from_colour_ps:
+// discard where the red lacks the bit, REPLACE 0xFF through that bit's write mask) from that colour's red. Only the case
+// seen (render/edram_stencil_rule.h StencilFromColourFits); the others are counted as skipped. The passes are kept out of
+// the game's open occlusion queries.
+namespace {
+uint64_t g_es_order = 0;  // EDRAM writes in order (draws and clears)
+struct EsColour {
+  uint64_t generation = 0, order = 0;
+  u32 guest_va = 0;
+};
+// Port 638 (the audit of 2026-12-09): by EDRAM base (RB_COLOR_INFO's 12 bits: EsBase), an array, not a hash map. Every
+// draw that writes a colour target after a stencil write (EsNoteStencil moves the order) stored here, a hash and a
+// probe each (PGR4: port 550's notes about 1.4 % of its render thread while it never took a stencil); now a store at
+// the base's index. order 0: none written there (the orders start at 1). The same answers.
+EsColour g_es_colour[0x1000];  // EDRAM base -> the colour target written there last
+const HostSurface *g_es_last_colour = nullptr;  // the last colour noted, at g_es_last_order (a repeat skipped)
+uint64_t g_es_last_generation = 0, g_es_last_order = 0;
+uint64_t g_es_done = 0, g_es_skipped = 0;
+// Port 611 (renut_acted_census): the totals since the start, for the game thread's 10 s line. One writer (the render
+// thread): a load and a store, no locked add.
+std::atomic<uint64_t> g_es_done_total{0}, g_es_skipped_total{0}, g_es_asked_total{0};
+void EsCount(std::atomic<uint64_t> &total) {
+  total.store(total.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+bool g_es_failed = false;
+std::unordered_map<uint64_t, std::unique_ptr<plume::RenderPipeline>> g_es_pipelines;  // format | samples | bit
+
+RENUT_SWITCH_HOT(EsOn, ::banjo::renut_gpu::kDsEdramStencilOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool EsOn_slow_() {
+  static const bool on = REXCVAR_GET(renut_edram_stencil);
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsEdramStencilOn, on && IsDeko3DSw());
+}
+
+u32 EsBase(const HostSurface *s) { return u32(s->color_info_word) & 0xFFFu; }  // RB_COLOR_INFO / RB_DEPTH_INFO's base
+
+// pgr4-nx (2026-12-08, the 16.5 ms goal; A/B 524): the last colour's map entry, for a repeat after another EDRAM write
+// (PGR4's race draws stencil-writing draws between draws into the same colour target, so each draw's note was a hash
+// lookup: EdramStencilNoteDrawLocked ~0.7 % of the render thread in run cmp_e50_b). The map is never erased, so the
+// entry's address holds; the same element gets the same values the lookup's assignment gave it.
+// Off by default: console e54 (36 cycles) +2.8 % a draw, within the noise, and only ~2k notes a 10 s took the kept
+// entry: the lookup was not where the function's time went.
+REXCVAR_DEFINE_BOOL(renut_es_last_entry, false, "Renut",
+                    "Renut's renderer: renut_edram_stencil's note of a colour target drawn into again after another "
+                    "EDRAM write updates its kept map entry, not a hash lookup. Exact. In-run A/B 524")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+EsColour *g_es_last_entry = nullptr;
+u32 g_es_last_base = 0;
+uint64_t g_es_last_entry_hits = 0;  // the 10 s line's
+void EsNoteColour(const HostSurface *c) {
+  if (!c || c->depth)
+    return;
+  if (c == g_es_last_colour && c->generation == g_es_last_generation && g_es_order == g_es_last_order)
+    return;  // the same colour again, nothing else written since: its order stands
+  static const bool last_entry = REXCVAR_GET(renut_es_last_entry);
+  const u32 base = EsBase(c);
+  if (last_entry && banjo::renut_gpu::g_ab_off_plain != 524 && g_es_last_entry && c == g_es_last_colour &&
+      c->generation == g_es_last_generation && base == g_es_last_base) {
+    *g_es_last_entry = {c->generation, ++g_es_order, c->guest_va};
+    g_es_last_order = g_es_order;
+    ++g_es_last_entry_hits;
+    return;
+  }
+  EsColour &e = g_es_colour[base];
+  e = {c->generation, ++g_es_order, c->guest_va};
+  g_es_last_entry = &e;
+  g_es_last_base = base;
+  g_es_last_colour = c;
+  g_es_last_generation = c->generation;
+  g_es_last_order = g_es_order;
+}
+
+void EsNoteStencil(HostSurface *d) {
+  d->es_stencil_generation = d->generation;
+  d->es_stencil_order = ++g_es_order;
+}
+
+void EsReport() {
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(10) || (!g_es_done && !g_es_skipped))
+    return;
+  last = now;
+  RGPU_INFO("[estencil] 10 s: {} stencils taken from the colour over their EDRAM, {} skipped (renut_edram_stencil)",
+            g_es_done, g_es_skipped);
+  g_es_done = g_es_skipped = 0;
+}
+}  // namespace
+
+// Port 611 (pgr4-nx, 2026-12-08: in ~140 of its console logs, menus, loads, races and the DLC, neither acted, and off
+// they gave back ~1.4 % and ~0.4 % of its render thread): the features that cost every draw and act on few games, with
+// their totals since the start, 0 included, every 10 s (the game thread's stats report). "KEY N (details)" when live
+// in this run, "KEY off (why)" when not: tools/acted_census.py reads them from every log of a game, and the porting
+// and rebasing prompts turn off in the game's toml a key that never acted in any. The EDRAM stencil is the deko3d
+// back end's only: a PC (Vulkan) log says "off (not deko3d)". sasrt_gpu_skip_cull_both off changes no pixel (the
+// draw culls every face either way); renut_edram_stencil off does when the game reaches it (FF XIII-2's picture
+// washing out white), so its census has to cover every scene.
+std::string ActedCensusReport() {
+  static const bool on = REXCVAR_GET(renut_acted_census);
+  if (!on)
+    return {};
+  const auto load = [](const std::atomic<uint64_t> &a) { return a.load(std::memory_order_relaxed); };
+  const std::string es =
+      EsOn() ? fmt::format("renut_edram_stencil {} ({} skipped, {} depth-only stencil draws)", load(g_es_done_total),
+                           load(g_es_skipped_total), load(g_es_asked_total))
+             : fmt::format("renut_edram_stencil off ({})", REXCVAR_GET(renut_edram_stencil) ? "not deko3d" : "key off");
+  const std::string cb =
+      sasrt::gpu_round::SkipCullBothOn()
+          ? fmt::format("sasrt_gpu_skip_cull_both {} ({} cull-both pipelines)",
+                        load(sasrt::gpu_round::g_census_cull_both_skipped), load(sasrt::gpu_round::g_census_cull_both))
+          : fmt::format("sasrt_gpu_skip_cull_both off ({})",
+                        banjo::renut_gpu::CullBothOn() ? "key off" : "banjo_renut_cull_both off");
+  return fmt::format("[census] acted since the start (tools/acted_census.py): {}; {}", es, cb);
+}
+
+// pgr4-nx (2026-12-08, the 16.5 ms goal): by the four fields it reads, which the fast path keeps on a hot line
+// (KeyHot): the key's third and fourth lines were read for them at every fast draw (~0.8 % of the render thread in e28).
+void EdramStencilNoteDrawSlow(const Targets &t, u32 color_count, u32 color_mask, u32 depth_control,
+                              u32 stencil_ref_mask) {  // (EdramStencilNoteDrawLocked tested EsOn)
+  for (u32 i = 0; i < t.color_count && i < color_count; ++i)
+    if ((color_mask >> (4 * i)) & 0xF)
+      EsNoteColour(t.colors[i]);
+  if (t.depth && DrawWritesStencil(depth_control, stencil_ref_mask))
+    EsNoteStencil(t.depth);
+}
+void EdramStencilNoteDrawLocked(const Targets &t, const PipelineKey &key) {
+  EdramStencilNoteDrawLocked(t, key.color_count, key.color_mask, key.depth_control, key.stencil_ref_mask);
+}
+
+void EdramStencilNoteClearLocked(const Targets &t, u32 flags) {
+  if (!EsOn())
+    return;
+  for (u32 i = 0; i < t.color_count && i < 4; ++i)
+    if (flags & (1u << i))
+      EsNoteColour(t.colors[i]);
+  if (t.depth && (flags & 0x20))
+    EsNoteStencil(t.depth);
+}
+
+void EdramStencilFromColourLocked(const Targets &t) {
+#if defined(PLUME_DEKO3D)
+  if (!EsOn() || g_es_failed)
+    return;
+  EsCount(g_es_asked_total);  // port 611: a stencil-tested draw on a depth target alone
+  EsReport();
+  HostSurface *d = t.depth;
+  if (!d || !d->texture)
+    return;
+  const EsColour *const it = &g_es_colour[EsBase(d)];  // port 638: the array (order 0: none written there)
+  if (it->order == 0)
+    return;
+  const uint64_t depth_order = d->es_stencil_generation == d->generation ? d->es_stencil_order : 0;
+  if (!StencilFromColourDue(it->order, depth_order))
+    return;
+  EsNoteStencil(d);  // taken now (or skipped: not again until the colour is written again)
+  HostSurface *c = SurfaceByGenerationLocked(it->generation);
+  const bool fits =
+      c && c->texture &&
+      StencilFromColourFits({c != d, c->width == d->width, c->scale == d->scale,
+                             c->scale.Size(c->width) == d->scale.Size(d->width) &&
+                                 c->scale.Size(c->height) == d->scale.Size(d->height),
+                             c->samples == plume::RenderSampleCount::COUNT_1,
+                             c->format == plume::RenderFormat::R8G8B8A8_UNORM ||
+                                 c->format == plume::RenderFormat::B8G8R8A8_UNORM,
+                             d->format == plume::RenderFormat::D24_UNORM_S8_UINT ||
+                                 d->format == plume::RenderFormat::D32_FLOAT_S8_UINT});
+  static uint32_t logged = 0;
+  if (!fits) {
+    ++g_es_skipped;
+    EsCount(g_es_skipped_total);
+    if (logged++ < 8)
+      RGPU_INFO("[estencil] depth {:08X} ({}x{}) at EDRAM {:03X}: the colour there ({:08X}) does not fit: stencil left",
+                d->guest_va, d->width, d->height, EsBase(d), c ? c->guest_va : 0u);
+    return;
+  }
+  auto &s = State();
+  if (!s.stencil_from_colour_ps || !s.present_vs || !s.utility_layout) {
+    g_es_failed = true;
+    RGPU_ERROR("[estencil] no stencil_from_colour_ps: the stencil is not taken from the colour (renut_edram_stencil)");
+    return;
+  }
+  const uint32_t source_slot = SurfaceSampleSlotLocked(c);
+  if (source_slot == kInvalidDescriptor) {
+    ++g_es_skipped;
+    EsCount(g_es_skipped_total);
+    return;
+  }
+  plume::RenderPipeline *pipes[8] = {};
+  for (uint32_t bit = 0; bit < 8; ++bit) {
+    auto &pipe = g_es_pipelines[uint64_t(d->format) | uint64_t(u32(d->samples)) << 16 | uint64_t(bit) << 32];
+    if (!pipe) {
+      plume::RenderGraphicsPipelineDesc desc;
+      desc.pipelineLayout = s.utility_layout.get();
+      desc.vertexShader = s.present_vs.get();
+      desc.pixelShader = s.stencil_from_colour_ps.get();
+      desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+      desc.cullMode = plume::RenderCullMode::NONE;
+      desc.renderTargetCount = 0;
+      desc.depthTargetFormat = d->format;
+      desc.depthEnabled = false;
+      desc.depthWriteEnabled = false;
+      desc.depthFunction = plume::RenderComparisonFunction::ALWAYS;
+      desc.stencilEnabled = true;
+      desc.stencilReadMask = 0xFF;
+      desc.stencilWriteMask = uint8_t(1u << bit);
+      desc.stencilReference = 0xFF;
+      desc.stencilFrontFace.compareFunction = plume::RenderComparisonFunction::ALWAYS;
+      desc.stencilFrontFace.passOp = plume::RenderStencilOp::REPLACE;
+      desc.stencilFrontFace.failOp = plume::RenderStencilOp::KEEP;
+      desc.stencilFrontFace.depthFailOp = plume::RenderStencilOp::REPLACE;
+      desc.stencilBackFace = desc.stencilFrontFace;
+      desc.multisampling = plume::RenderMultisampling(d->samples);
+      pipe = s.device->createGraphicsPipeline(desc);
+      if (!pipe) {
+        g_es_failed = true;
+        RGPU_ERROR("[estencil] no pipeline for the stencil passes (renut_edram_stencil)");
+        return;
+      }
+      pipe->setName("renut edram stencil");
+    }
+    pipes[bit] = pipe.get();
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(c, plume::RenderTextureLayout::SHADER_READ);
+  const uint32_t w = d->scale.Size(d->width), h = d->scale.Size(d->height);
+  const plume::RenderRect all(0, 0, int32_t(w), int32_t(h));
+  cmd->clearDepthStencil(false, true, 1.0f, 0u, &all, 1);
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(w), float(h)));
+  cmd->setScissors(all);
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  native::OcclusionExcludeBeginLocked();  // the passes' samples are not the game's (its histogram query is open here)
+  for (uint32_t bit = 0; bit < 8; ++bit) {
+    cmd->setPipeline(pipes[bit]);
+    UtilityPush push{};
+    push.scale[0] = push.scale[1] = 1.0f;
+    push.texture_index = source_slot;
+    push.sampler_index = kLinearClampSamplerSlot;
+    push.param0 = float(bit);
+    cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    cmd->drawInstanced(3, 1, 0, 0);
+  }
+  native::OcclusionExcludeEndLocked();
+  // The Zcull data of the bound depth target dropped: it last saw the clear, not the passes' one-bit writes.
+  // Port 638 (the audit of 2026-12-09; tools/tests/stage_routing_test.py): through the recorder, as port 426 made every
+  // such call. With the command stage on (the record worker, the default) 'cmd' is its proxy, and plume's deko3d call
+  // took it for a deko3d command list (Theft4-NX's U31 crash, the reason port 426 exists).
+  banjo::renut_gpu::record::InvalidateZcull(cmd);
+  ++d->writes;
+  d->stencil_used = true;
+  ++g_es_done;
+  EsCount(g_es_done_total);
+  if (logged++ < 8)
+    RGPU_INFO("[estencil] depth {:08X} ({}x{}) at EDRAM {:03X}: stencil taken from colour {:08X}'s red",
+              d->guest_va, d->width, d->height, EsBase(d), c->guest_va);
+  // The draw binds its own layout, pipeline and viewport again (its targets stay bound).
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+#else
+  (void)t;
+#endif
+}
+
+bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kDrawState);  // blur-nx (2026-11-17)
   if (TileTwinsDiagOn()) [[unlikely]]  // banjo-nx (2026-11-23): before the fast path, every draw
     NoteAnyTwin(device_state, call, replay);
-  if (!g_ds_keys_ready) [[unlikely]]  // blur-nx (2026-11-17, audit #24)
-    ReadDrawStateKeys();
+  // pgr4-nx (2026-12-09): the keys' read and the cull-both key from one byte of the switch table (its slow path reads
+  // the keys first; a filled byte means they were read). Their own lines missed L1 at most draws.
+  const bool cull_both = ::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsCullBoth, [] {
+    if (!g_ds_keys_ready)  // blur-nx (2026-11-17, audit #24)
+      ReadDrawStateKeys();
+    return g_ds_keys.cull_both;
+  });
   {  // sasrt-nx (2026-11-11, port 82; its GPU list's row 4; UNTESTED), sasrt_gpu_skip_cull_both: before everything else
-    const bool cull_both = g_ds_keys.cull_both;
     if (cull_both && SasrtCullBothLocked(device_state, call)) [[unlikely]]
       return true;
   }
   // sasrt-nx (2026-11-08, sasrt_gpu_skip_inert_draws): before the fast path and the targets (SasrtInertDrawLocked). The
   // chain's next draw then finds no kept state of this one (its sequence number is not the last kept + 1): the full path.
-  if (sasrt::gpu_round::On(sasrt::gpu_round::kInertDraws)) {
+  // Port 395 (Gears-NX, renut_occlusion_real): not between an occlusion query's BEGIN and END: UE3's query boxes write
+  // no colour and no depth, and the GPU's samples-passed count is what they are drawn for (false outside real queries).
+  // pgr4-nx (2026-12-09): the item's answer from the switch table (filled again after each A/B switch).
+  if (::banjo::renut_gpu::DrawSwitchValue(::banjo::renut_gpu::kDsInertDraws,
+                                         [] { return sasrt::gpu_round::On(sasrt::gpu_round::kInertDraws); }) &&
+      !native::g_occlusion_query_open) {
     const GuestDevice inert_device(device_state);
     const u32 dc = inert_device.valid() ? u32(inert_device.dev().m_ControlPacket.DepthControl) : 6u;
     if ((dc & 6) != 6 && SasrtInertDrawLocked(device_state)) [[unlikely]] {
@@ -15527,13 +23011,21 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   static const size_t split_chunks = [] {
     const int mb = banjo::renut_gpu::SplitFrameMb();
-    return mb > 0 && IsDeko3D() ? std::max<size_t>(size_t(mb) / 16, 1) : ~size_t(0);
+    return mb > 0 && IsDeko3DSw() ? std::max<size_t>(size_t(mb) / 16, 1) : ~size_t(0);
   }();
   // sasrt-nx (2026-11-09 night, sasrt_memory_governor; port 58): at 48 MB (3 chunks) while memory is low (SASRT's
   // load frames grew the rings to 160-240 MB in its docked crashes); a frame split is submitted, the same pixels.
+  // Port 619 (fnv_deko3d_split_draws): a list of that many draws split too; at least 64 (a smaller limit splits every few
+  // draws: a submission and a slot wait each).
+  static const uint32_t split_draws = [] {
+    const int32_t n = REXCVAR_GET(fnv_deko3d_split_draws);
+    return n > 0 && IsDeko3D() ? uint32_t(std::max<int32_t>(n, 64)) : 0u;
+  }();
+  const bool draw_limit = split_draws && State().list_draws >= split_draws;
   if (const size_t chunk = Video::UploadsLocked().CurrentChunk();
-      chunk >= split_chunks || (chunk >= 3 && split_chunks != ~size_t(0) && banjo::renut_gpu::MemoryLow())) [[unlikely]]
-    SplitLongFrameLocked();  // kameo-nx (2026-11-04)
+      draw_limit || chunk >= split_chunks ||
+      (chunk >= 3 && split_chunks != ~size_t(0) && banjo::renut_gpu::MemoryLow())) [[unlikely]]
+    SplitLongFrameLocked(draw_limit);  // kameo-nx (2026-11-04)
   // banjo-nx (2026-10-26, the record-time draw path): the lean executor first; 0: this draw is DrawStateLocked's.
   if (const int fast = FastDrawLocked(device_state, call, replay))
     return fast > 0;
@@ -15567,6 +23059,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     declaration = g_last_declaration_va == declaration_va ? g_last_declaration : nullptr;
     if (!declaration && declaration_va == Video::GuestDevice() + kDeviceDeclarationOffset)
       declaration = DeviceDeclarationLocked(device);  // katamari-nx
+    if (!declaration) [[unlikely]]
+      declaration = GuestDeclarationLocked(declaration_va);  // port 624 (renut_guest_declaration_read)
     if (vs && S4ep2MergeShaderInputsOn()) [[unlikely]]  // S4ep2-XBLA-nx (s4ep2_merge_shader_inputs)
       declaration = DeclarationWithShaderInputsLocked(declaration, *vs);
   } else if (vs && vs->bound_declaration) {
@@ -15592,10 +23086,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     __builtin_prefetch(declaration);
   if (!vs || !declaration) {
     static uint32_t logged = 0;
+    // Port 625 (nier-nx 02e3da6f): every such draw counted, not only the 16 logged ones (the dropped-draws report said
+    // 16 where thousands were dropped).
+    ++g_dropped_draws[kDropShaderRecord];
     if (LogLimited(logged, 16)) {
       const u32 va = vs ? declaration_va : vs_va;
       const auto *words = GuestPtr<const be_u32>(va);
-      ++g_dropped_draws[kDropShaderRecord];
       RGPU_WARN("Draw dropped: {} {:08X} is not one the renderer knows (words {:08X} {:08X})",
                 vs ? "vertex declaration" : "vertex shader", va, words ? u32(words[0]) : 0,
                 words ? u32(words[1]) : 0);
@@ -15789,6 +23285,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     return std::memcmp(now, g_targets_reuse.va, sizeof(now)) == 0;
   };
   // banjo-nx (2026-10-26, Unleashed-style step 1): the words compared only when the recording said they changed.
+  // Port 458 (the cache-key audit, gap 1): the descriptor words compared below are the ones GetHostSurfaceLocked reads
+  // (SurfaceDescWords takes a replay's captured header too), so a header re-pointed at the same address is seen.
   if (targets_reuse_on && chain.seq && chain.seq == g_targets_reuse.seq + 1 &&
       (!(chain.fields & kFieldTargets) || target_words_same()) && g_targets_reuse.epoch == SurfaceEpochLocked()) {
     targets_reused = true;
@@ -15920,7 +23418,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // sasrt-nx (2026-11-08, sasrt_gpu_export_no_pixel_shader; the third GPU round): an export-only draw is drawn with the
   // rasterizer off and an empty scissor (sasrt_gpu_export_raster_discard, below): its pixel shader never runs, so it is
   // built without it (its vertex shader then writes no output for it). Not when the pixel shader exports itself.
-  if (ps && vs->export_only && IsDeko3D() && banjo::renut_gpu::ExportOnlyDrawsOn() &&
+  if (ps && vs->export_only && IsDeko3DSw() && banjo::renut_gpu::ExportOnlyDrawsOn() &&
       sasrt::gpu_round::On(sasrt::gpu_round::kExportDiscard) && sasrt::gpu_round::On(sasrt::gpu_round::kExportNoPs) &&
       !DrawSummaryOf(*ps).exports) {
     ps = nullptr;
@@ -15958,6 +23456,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     else
       std::memset(&sc, 0, sizeof(sc));
     sc.flt_max = std::numeric_limits<float>::max();  // banjo-nx: 0x7F7FFFFF, the clamps' bound (shader_common.h)
+    sc.pad_1512[1] = -std::numeric_limits<float>::max();  // ssasr-nx (2026-12-01): kNegFltMax
   } else if (g_draw_sc_track.skin) {
     SetShared(sc, sc.pad_1352[0], 0.0f);  // the last draw's skin mode
     g_draw_sc_track.skin = false;
@@ -15966,9 +23465,33 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
   g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);  // kameo-nx (2026-11-03)
   DmcFullscreenTakeLocked(device, targets, ps, call, u32(device.dev().m_ValuesPacket.ColorMask));  // dmc_devil-nx
+  // ssasr-nx (2026-11-28, ssasr_handover_pingpong): a draw into a target holding a resolve, or whose outside-the-rect
+  // token still holds, looked at for a proven cover (the take below; the token kept by the write).
+  plume::RenderRect pp_cover;
+  HostSurface *const pp_target = targets.color_count == 1 ? targets.colors[0] : nullptr;
+  const bool pp_covers = pp_target &&
+                         SsasrPingPongOn() &&  // port 454: the latched key first
+                         (pp_target->handed || (pp_target->pp_strip && pp_target->pp_strip_writes == pp_target->writes)) &&
+                         PingPongCoverLocked(device, call, *vs, ps, declaration, shader_strides, targets, pp_cover);
+  // ssasr-nx (2026-11-28, diagnostic, any back end): the proof for every draw of the full-screen vertex shader, counted
+  // and the first successes logged, without acting on it (the PC has no hand-over).
+  static const bool pp_diag = REXCVAR_GET(ssasr_diag_pingpong_cover);
+  if (pp_diag && !pp_covers && vs->hash == 0xA2FA447B39FB3C75ull) [[unlikely]] {
+    plume::RenderRect r;
+    if (PingPongCoverLocked(device, call, *vs, ps, declaration, shader_strides, targets, r)) {
+      static u32 ok_logged = 0;
+      if (LogLimited(ok_logged, 6))
+        RGPU_INFO("[renut] post ping-pong (diagnostic): ps {:016X} covers {},{}-{},{} of {}x{}", ps ? ps->hash : 0,
+                  r.left, r.top, r.right, r.bottom, targets.colors[0]->width, targets.colors[0]->height);
+    }
+    PingPongReport();
+  }
+  g_pp_cover_surface = pp_covers ? pp_target : nullptr;
+  g_pp_cover_rect = pp_covers ? pp_cover : plume::RenderRect{};
   HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
                            u32(device.dev().m_ValuesPacket.StencilRefMask),  // kameo-nx (2026-11-03)
-                           u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu);  // dmc_devil-nx: MakeKey's mask
+                           u32(device.dev().m_ValuesPacket.ColorMask) & 0xFFFFu,  // dmc_devil-nx: MakeKey's mask
+                           pp_covers && pp_target->handed ? &pp_cover : nullptr);  // ssasr-nx: ssasr_handover_pingpong
   g_handover_targets = &targets;  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   if (SasrtOrderEvery() > 0 && g_sasrt_order.on &&
       (targets.width != g_sasrt_order.tw || targets.height != g_sasrt_order.th)) [[unlikely]] {
@@ -16143,6 +23666,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // changed: the window, values and control packets (bytes 10432-10599), the word at 0x29C0, the predication, the
   // targets' sizes and scale, the tiles and the replay's predication.
   ViewportState viewport;
+  const uint64_t viewport_scale_ratio = ScaleRatioKeysOn() ? targets.scale.Ratio() : 0;  // port 482
   const bool viewport_reused =
       targets_reuse_on && chain.seq && chain.seq == g_viewport_reuse.seq + 1 &&
       // banjo-nx (2026-10-26, Unleashed-style step 1): what ComputeViewport reads of the device, by field (the
@@ -16151,6 +23675,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       g_viewport_reuse.width == targets.width && g_viewport_reuse.height == targets.height &&
       g_viewport_reuse.guest_width == targets.guest_width && g_viewport_reuse.guest_height == targets.guest_height &&
       g_viewport_reuse.scale == targets.scale.code && g_viewport_reuse.tiles == g_tiles.size() &&
+      g_viewport_reuse.scale_ratio == viewport_scale_ratio &&  // port 482
       g_viewport_reuse.predication == g_replay_predication;
   if (targets_reuse_on)
     CountReuse(2, viewport_reused);  // banjo-nx (2026-10-23)
@@ -16175,6 +23700,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     g_viewport_reuse.guest_width = targets.guest_width;
     g_viewport_reuse.guest_height = targets.guest_height;
     g_viewport_reuse.scale = targets.scale.code;
+    g_viewport_reuse.scale_ratio = viewport_scale_ratio;  // port 482
     g_viewport_reuse.tiles = g_tiles.size();
     g_viewport_reuse.predication = g_replay_predication;
     g_viewport_reuse.viewport = viewport;
@@ -16272,12 +23798,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // data address and size left 0 below) makes no allocation: it took 16 bytes at a 256-byte alignment of the upload
   // ring at every such draw (most draws: about 1.3 MB of ring a frame) and wrote the fetch record nothing reads then.
   const bool fetch_none_skip = g_ds_keys.fetch_none_skip;
-  const bool fetch_none = IsDeko3D() && fetch_mask == 0 && fetch_none_skip && !g_dump_fetch;
+  const bool fetch_none = IsDeko3DSw() && fetch_mask == 0 && fetch_none_skip && !g_dump_fetch;
   UploadAllocation fetch_alloc;
   if (fetch_none) {
     g_fetch_record.count = 0;
     g_fetch_record.unusable = call.up_vertices != nullptr;
   } else {
+    if (FetchCensusOn()) [[unlikely]]
+      g_fetch_census_vs = vs ? vs->hash : 0;  // pgr4-nx (renut_fetch_copy_census)
     fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
     // banjo-nx (2026-10-26): what it set: the mask's slots and the data's address and size.
     for (u32 bits = fetch_mask; bits; bits &= bits - 1)
@@ -16285,6 +23813,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     MarkShared(sc, &sc.vertex_fetch_data, sizeof(sc.vertex_fetch_data));
     MarkShared(sc, &sc.vertex_fetch_bytes, sizeof(sc.vertex_fetch_bytes));
   }
+  CheckBoundFetchEndians(sc, bound_entries);  // pgr3-nx (2026-12-02)
   if (g_dump_fetch) {
     static uint32_t logged = 0;
     if (logged++ < 24)
@@ -16303,10 +23832,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // 0 instead of this draw's new allocation, so the shared constants' line with them does not change at every draw,
   // and no binding is made.
   const bool fetch_data_unread = g_ds_keys.fetch_data_unread;
-  if (IsDeko3D() && fetch_mask == 0 && fetch_data_unread) {
+  if (IsDeko3DSw() && fetch_mask == 0 && fetch_data_unread) {
     SetShared(sc, sc.vertex_fetch_data, uint64_t(0));
     SetShared(sc, sc.vertex_fetch_bytes, 0u);
-  } else if (IsDeko3D() && sc.vertex_fetch_data) {
+  } else if (IsDeko3DSw() && sc.vertex_fetch_data) {
     const uint64_t address = sc.vertex_fetch_data;
     const uint64_t base = address & ~uint64_t(0xFF);
     banjo::renut_gpu::record::BindFetchData(s.command_list, base, u32(address - base) + sc.vertex_fetch_bytes);
@@ -16331,7 +23860,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   struct TwinTailReset {
     SharedConstants *sc = nullptr;
     ~TwinTailReset() {
-      static constexpr float kZero10[10] = {};
+      static constexpr float kZero10[10] = {0.0f, -std::numeric_limits<float>::max()};  // ssasr-nx: [1] kNegFltMax
       if (sc)
         SetShared(*sc, sc->pad_1512, kZero10);
     }
@@ -16347,7 +23876,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // SharedConstants from UBO binding 2 (its BANJO_DEKO3D branch, the "banjo-dk ubo=0x4" of its header), the binding
   // the pushed shared buffer is bound at; the address read is the Vulkan shader's.
 #if defined(PLUME_DEKO3D)
-  const bool pushed = IsDeko3D() && banjo::renut_gpu::PushConstantsOn() &&
+  const bool pushed = IsDeko3DSw() && banjo::renut_gpu::PushConstantsOn() &&
                       !(call.primitive == kPointList && s.point_sprite_gs && !PointFastDrawOn()) &&
                       EnsurePushedBuffers();
 #else
@@ -16416,8 +23945,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
                      call.tessellation, false);
 #if defined(PLUME_DEKO3D)
   // banjo-nx (deko3d renderer): the deko3d shaders write memexport through a binding of the buffer itself.
-  if (memexport && IsDeko3D())
+  if (memexport && IsDeko3DSw()) {
     banjo::renut_gpu::record::BindMemExport(s.command_list, memexport);
+    g_bound.memexport = nullptr;  // pgr4-nx (A/B 504): the fast path binds again at its next draw
+  }
 #endif
   UploadAllocation sc_alloc;
   if (pushed) {
@@ -16512,7 +24043,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // with the rasterizer off. The export-only draws this tree can tell: vivapinata-nx's export-mode shaders, or a memexport
   // draw whose render state writes nothing (SasrtInertDrawLocked with the vertex shader's exports allowed).
   const bool sasrt_export_discard =
-      IsDeko3D() && sasrt::gpu_round::On(sasrt::gpu_round::kExportDiscard) &&
+      IsDeko3DSw() && sasrt::gpu_round::On(sasrt::gpu_round::kExportDiscard) &&
       ((vs->export_only && banjo::renut_gpu::ExportOnlyDrawsOn()) || (export_count && SasrtInertDrawLocked(device_state, true)));
   // sasrt-nx (2026-11-09, sasrt_gpu_export_no_point_gs; the fourth GPU round): such a draw of a point list without Renut's
   // point-sprite geometry shader. It made a quad of every point for a rasterizer that is off: SASRT's skinning exports
@@ -16552,8 +24083,14 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   key.reserved = (key.reserved & ~8u) | SasrtClipBit(sc);  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
   {  // sasrt-nx (2026-11-08, the third round: SasrtSpecWordsOf)
-    const SasrtSpecWords words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets,
-                                                  AsuraSpecWrittenTargetsOn() ? key.color_mask : 0xFFFFu);
+    SasrtSpecWords words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets,
+                                            AsuraSpecWrittenTargetsOn() ? key.color_mask : 0xFFFFu);
+#if defined(PLUME_DEKO3D)
+    if (!pushed)
+      words.w[35] &= ~80u;  // ssasr-nx (2026-12-01): the preshader's registers are pushed only (PushPreshaderLocked)
+#endif
+    if (g_early_depth_listed >= 0 && EarlyDepthOf(ps, ps_constants))  // port 751
+      words.w[kEarlyDepthWord] |= kEarlyDepthWordBit;
     std::memcpy(key.sasrt_words, words.w, sizeof(words.w));
   }
   if (reuse_on) {
@@ -16619,7 +24156,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     // order than the draw before ran the draw before's specialised pipeline: SASRT's Ocean View octopus came apart under
     // a heavy GPU (more draws in a row without a lookup between them). Now the reuse needs them the same too (every
     // sasrt_words item goes through here). Console check: SASRT's run octo_fix38, the octopus right in all ten shots.
-    uint32_t sasrt_words[20] = {};
+    uint32_t sasrt_words[sizeof(PipelineKey::sasrt_words) / 4] = {};  // ssasr-nx (2026-11-30): 28 since list version 8
     uint32_t fetch_pad = 0, reserved = 0, point_sprite = 0;
   };
   static PipelineReuse preuse;
@@ -16679,15 +24216,24 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // keeps in part.
   if (pipeline)
     InheritEdramBeforeDrawLocked(targets, key.color_mask, key.blend_control);
+  if (pipeline && g_uip.active && targets.depth == g_uip.ui) [[unlikely]]  // ssasr-nx (2026-12-01, ssasr_ui_depth_partial)
+    UiDepthBeforeDrawLocked(key.depth_control, viewport.viewport, viewport.scissor);
   if ((!pipeline || !BindTargets(targets, draw_depth_writes, key.color_mask)) &&  // dmc_devil-nx: the colour mask
-      ++g_dropped_draws[kDropPipeline])
+      ++g_dropped_draws[kDropPipeline]) {
+    g_uip.draw_ok = false;
     return false;
+  }
+  g_uip.draw_ok = false;
 #if defined(PLUME_DEKO3D)
   // banjo-nx (2026-10-21, banjo_deko3d_async_variants): a pipeline drawing a shader's generic variant while its own was
   // compiled in the background takes it once done (one atomic load otherwise), bound again when a stage changed.
-  if (IsDeko3D() && plume::Deko3DRefreshPipeline(pipeline))
+  if (IsDeko3DSw() && plume::Deko3DRefreshPipeline(pipeline))
     g_bound.pipeline = nullptr;
 #endif
+  // Port 550 (renut_edram_stencil): a stencil-tested draw on a depth target alone takes the stencil from the colour over
+  // its EDRAM first, when that colour was written since.
+  if (StencilFromColourWanted(targets.depth != nullptr, key.depth_control, targets.color_count)) [[unlikely]]
+    EdramStencilFromColourLocked(targets);
   plume::RenderCommandList *cmd = s.command_list;
   // vivapinata-nx (2026-11-03, the white bird): a multipass vertex shader only exports to memory: the Xenos kills its primitives. It was
   // rasterized here, its pixel shader's literal white and its depth left under the coloured pass that reads the exported vertices:
@@ -16743,7 +24289,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (g_bound.pipeline != pipeline) {
     // banjo-nx: NVK's prefetch hint (the Switch); the record worker gives it itself, on the core that binds.
     // banjo-nx (2026-10-23, batch 6): not on deko3d (two calls a bind that did nothing there).
-    if (!IsDeko3D() && !banjo::renut_gpu::record::IsProxy(cmd))
+    if (!IsDeko3DSw() && !banjo::renut_gpu::record::IsProxy(cmd))
       banjo::renut_gpu::BeforePipelineBind(pipeline);
     if (!g_bound.pipeline)
       g_bound.depth_bias_set = false;  // rr6-nx: after an internal pass, whose pipeline set its own bias
@@ -16756,6 +24302,13 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     if (IsVulkan())
       g_bound.blend_constant_set = false;
   }
+#if defined(PLUME_DEKO3D)
+  // ssasr-nx (2026-12-01, ssasr_gpu_preshader): constant 1406's registers, before the draw (pushed in command order),
+  // here where the pixel shader's host object exists (made by the pipeline's lookup above on a first draw).
+  if (pushed && ps && (key.sasrt_words[35] & 80u))
+    PushPreshaderLocked(cmd, *ps, ps_constants, sc, g_pushed_buffers.address + kPushedFloatStride,
+                        key.sasrt_words[35] & 16u, key.sasrt_words[35] & 64u);
+#endif
   SetDrawDepthBias(cmd, dev);  // rr6-nx (2026-11-03, rr6_depth_bias)
   float blend_constant[4];
   if (DrawBlendConstant(dev, key, blend_constant) &&
@@ -16863,9 +24416,17 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_lean_diagnostics): the draw log's check once, not a call per draw.
   static const bool draw_log = !REXCVAR_GET(banjo_renut_lean_diagnostics) ||
-                               REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0;
-  if (draw_log)
+                               REXCVAR_GET(banjo_renut_diag_draw_log_s) > 0 ||
+                               !REXCVAR_GET(banjo_renut_diag_skip_shaders).empty();
+  // Port 444 (renut_diag_ps_constants): before the skip below, so a skipped shader's constants are still logged.
+  static const bool ps_constants_log = !REXCVAR_GET(renut_diag_ps_constants).empty();
+  if (ps_constants_log) [[unlikely]]
+    LogPsConstants(ps, ps_constants, sc, draw_fetches.f, device);
+  if (draw_log) {
     DrawLog(call, geometry, vs, ps, targets, key, sc, export_count);
+    if (DiagSkipShaders(vs ? vs->hash : 0, ps ? ps->hash : 0)) [[unlikely]]
+      return true;  // ssasr-nx (2026-11-28): banjo_renut_diag_skip_shaders
+  }
   // banjo-nx (2026-11-23, the Nutty Acres GPU work, banjo_renut_diag_tile_twins): N&B draws its sea once per predicated
   // tile (sub_82386BF8), the same tessellated draw twice in a row; what the twins' shaders read that differs.
   if (RttStaticDiagOn() && targets.color_count && targets.colors[0] && targets.colors[0]->width <= 256 &&
@@ -16875,9 +24436,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (TileTwinsDiagOn() && call.tessellation) [[unlikely]]
     NoteTileTwin(GuestDevice(device_state), call, geometry, *vs, ps, vs_constants, ps_constants, vs_used, ps_used, key);
   // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the targets this draw can write.
+  EdramStencilNoteDrawLocked(targets, key);  // port 550 (renut_edram_stencil): the EDRAM writes' order
   for (u32 i = 0; i < targets.color_count && i < key.color_count; ++i)
     if ((key.color_mask >> (4 * i)) & 0xF) {
       ++targets.colors[i]->writes;
+      PingPongNoteDrawWrite(targets.colors[i]);  // ssasr-nx (2026-11-28, ssasr_handover_pingpong)
+      RrNoteDraw(targets.colors[i]);  // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect); pgr4-nx (A/B 509)
       targets.colors[i]->write_seq = ++g_surface_write_seq;  // sasrt-nx: the EDRAM depth restore
       targets.colors[i]->blur_draw_seq = g_surface_write_seq;  // blur-nx (2026-11-10, port 76; its key 216)
       g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
@@ -16886,6 +24450,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   if (targets.depth) {
     const u32 dc = key.depth_control;
+    if (targets.depth == g_ui_depth_diag && (dc & 3u)) [[unlikely]]
+      UiDepthDiagNoteDraw(targets.depth);  // ssasr-nx (2026-12-01, diagnostic: ssasr_diag_ui_depth_rect)
+    if (targets.depth == g_cdiag.src) [[unlikely]]
+      CascadeDiagDraw(dc, key.stencil_ref_mask);  // ssasr-nx (2026-12-01, diagnostic: ssasr_diag_cascade_layers)
     const bool depth_writes = (dc & 2) && (dc & 4);
     const bool stencil_writes = DmcStencilWrites(dc, key.stencil_ref_mask);  // dmc_devil-nx
     if (depth_writes || stencil_writes) {
@@ -16935,11 +24503,31 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (ps && targets.color_count >= 1 && !export_count && DrawSummaryOf(*ps).composite) {
     // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa): a texture still sharing the target's image gets its resolve
     // drawn before SMAA writes the image (the composite draw settled them already; this keeps SMAA safe on its own).
-    if (targets.colors[0]->handed && SmaaAfterPs(ps->hash))
+    // pgr4-nx (2026-12-11): FXAA where the console mode's anti-aliasing is FXAA (renut_aa_*: render/fxaa.cpp), as SMAA.
+    const bool smaa_after = SmaaAfterPs(ps->hash);
+    const bool fxaa_after = !smaa_after && FxaaAfterPs(ps->hash);
+    if (targets.colors[0]->handed && (smaa_after || fxaa_after))
       DepthHandOverBeforeBindLocked(targets.colors[0], nullptr, 0);
-    const bool smaa = SmaaAfterPs(ps->hash) && SmaaRunLocked(targets.colors[0]);
-    const bool scaled = UiScaleAfterCompositeLocked(targets.colors[0]);
-    if (smaa || scaled) {
+    // ssasr-nx (2026-12-01, banjo_renut_smaa_also_after_ps): a menu's composite is SMAA's alone (not gameplay: no upscale).
+    const bool upscale = !DrawSummaryOf(*ps).smaa_only && UiScaleWillRunLocked(targets.colors[0]);
+    // pgr4-nx (2026-12-11, renut_smaa_fused): with the bilinear upscale after it, SMAA's blend in that same pass.
+    uint32_t smaa_weights = kInvalidDescriptor;
+    const bool smaa_fused = smaa_after && upscale && banjo::renut_gpu::SmaaFusedOn();
+    const bool smaa = smaa_after && SmaaRunLocked(targets.colors[0], smaa_fused, &smaa_weights);
+    // FXAA into its own texture when the upscale follows (it reads that, so no copy), else back into the target.
+    uint32_t fxaa_slot = kInvalidDescriptor;
+    // pgr4-nx (2026-12-11, renut_fxaa_copy 3): at the display's resolution, into the UI target (no copy), not for a menu.
+    bool fxaa = fxaa_after && !upscale && FxaaCopyMode() >= 3 && !DrawSummaryOf(*ps).smaa_only &&
+                FxaaToUiLocked(targets.colors[0]);
+    // pgr4-nx (2026-12-11, renut_fxaa_fused): with the bilinear upscale after it, FXAA in that same pass.
+    const bool fxaa_fused = fxaa_after && upscale && banjo::renut_gpu::FxaaFusedOn();
+    if (!fxaa && !fxaa_fused)
+      fxaa = fxaa_after && FxaaRunLocked(targets.colors[0], upscale, &fxaa_slot);
+    const bool scaled = !DrawSummaryOf(*ps).smaa_only &&
+                        UiScaleAfterCompositeLocked(targets.colors[0], fxaa && upscale ? fxaa_slot : kInvalidDescriptor,
+                                                    fxaa_fused, smaa ? smaa_weights : kInvalidDescriptor);
+    fxaa = fxaa || (fxaa_fused && scaled);
+    if (smaa || fxaa || scaled) {
       g_bound.framebuffer = nullptr;
       g_bound.pipeline = nullptr;
       g_bound.layout = false;
@@ -16952,7 +24540,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   // back what they leave in the block, and binds its own streams, index buffer and fetch data.)
   // banjo-nx (2026-10-28, per-draw night, banjo_renut_point_fast_state / A/B 59): a point-sprite draw's ring uploads
   // too (the only draws not pushed when pushing is on).
-  const bool point_ring = !pushed && call.primitive == kPointList && s.point_sprite_gs && IsDeko3D() &&
+  const bool point_ring = !pushed && call.primitive == kPointList && s.point_sprite_gs && IsDeko3DSw() &&
                           banjo::renut_gpu::PushConstantsOn() && PointFastStateOn();
   const bool fast_usable = (pushed || point_ring) && persistent_sc && !(ps && DrawSummaryOf(*ps).composite);
   StoreFastStateLocked(call, vs, store_device_ps, store_depth_only, declaration, shader_strides, declaration_va != 0,
@@ -16982,12 +24570,275 @@ std::vector<ResolveReadback> g_resolve_readbacks[kFramesInFlight];
 plume::RenderBuffer *g_resolve_readback_buffer[kFramesInFlight] = {};  // kept until exit
 uint64_t g_resolve_readbacks_done = 0;
 
+// ssasr-nx (2026-11-28, ssasr_resolve_readback_small; the user: "icicle valley is still too white on console vs on
+// 360"). The game's exposure: its luminance pyramid ends in an 8x8 resolve into texture A300E170 (tiled 8_8_8_8, 8in32,
+// at FFCA5000), whose memory the CPU reads every frame (it locks it once); Renut kept resolves on the host, so the CPU
+// read zeros, took the scene for black and opened the exposure all the way (the snow white, the tunnels pale; a PC run
+// with that memory filled with mid-grey looked as the 360's footage does). A resolve into a small 2D 8_8_8_8 texture (at
+// most 16x16, at 1x) is now also copied back to its guest memory once its frame's GPU work is done (the 1x1 float path's
+// way: a frame or two late, nothing waits), in the guest's layout (tiled or linear) and byte order.
+REXCVAR_DEFINE_BOOL(ssasr_resolve_readback_small, true, "SSASR/GPU",
+                    "A resolve into a small 8_8_8_8 texture (at most 16x16: the exposure's 8x8 luminance) is also "
+                    "copied back to guest memory when its frame's GPU work is done, where the game's CPU reads it (the "
+                    "exposure; without it Icicle Valley's snow is white). false: kept on the host only")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct SmallReadback {
+  u32 guest_pa, offset, width, height, desc0, desc1;
+};
+constexpr u32 kSmallReadbackStride = 16 * 256, kSmallReadbackCount = 4;  // 16 rows of 64 texels (256-byte rows)
+std::vector<SmallReadback> g_small_readbacks[kFramesInFlight];
+plume::RenderBuffer *g_small_readback_buffer[kFramesInFlight] = {};  // kept until exit
+uint64_t g_small_readbacks_done = 0;
+bool SmallReadbackDestination(const HostTexture *d) {
+  static const bool on = REXCVAR_GET(ssasr_resolve_readback_small);
+  return on && d && d->texture && d->dimension == TextureDimension::Tex2D && !d->stacked && d->width <= 16 &&
+         d->height <= 16 && !(d->width == 1 && d->height == 1) && d->guest_format == GpuTextureFormat::Fmt8_8_8_8 &&
+         d->host_format == plume::RenderFormat::R8G8B8A8_UNORM && d->scale.Factor() == 1.0f && d->base_page &&
+         !d->handed_from && !d->held_current;
+}
+void QueueSmallReadbackLocked(VideoState &s, HostTexture *dest) {
+  std::vector<SmallReadback> &list = g_small_readbacks[s.frame];
+  if (list.size() >= kSmallReadbackCount)
+    return;
+  plume::RenderBuffer *&buffer = g_small_readback_buffer[s.frame];
+  if (!buffer)
+    buffer = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(kSmallReadbackStride * kSmallReadbackCount))
+                 .release();
+  if (!buffer)
+    return;
+  const u32 offset = u32(list.size()) * kSmallReadbackStride;
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_SOURCE);
+  const plume::RenderBox box(0, 0, int32_t(dest->width), int32_t(dest->height));
+  s.command_list->copyTextureRegion(
+      plume::RenderTextureCopyLocation::PlacedFootprint(buffer, plume::RenderFormat::R8G8B8A8_UNORM, dest->width,
+                                                         dest->height, 1, 64, offset),
+      plume::RenderTextureCopyLocation::Subresource(dest->texture.get()), 0, 0, 0, &box);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
+  list.push_back({dest->base_page << 12, offset, dest->width, dest->height, dest->desc[0], dest->desc[1]});
+  g_bound.framebuffer = nullptr;  // the copy ends any render pass
+}
+// Its texels into guest memory: the fetch constant's pitch (dword 0 bits 22-30, in 32 texels), tiling (bit 31) and
+// endian (dword 1 bits 6-7) as the guest would read them.
+void CompleteSmallReadbacksLocked(uint32_t slot) {
+  std::vector<SmallReadback> &list = g_small_readbacks[slot];
+  if (list.empty())
+    return;
+  plume::RenderBuffer *buffer = g_small_readback_buffer[slot];
+  const plume::RenderRange range(0, uint64_t(kSmallReadbackStride) * kSmallReadbackCount);
+  if (const auto *data = buffer ? static_cast<const u8 *>(buffer->map(0, &range)) : nullptr) {
+    for (const SmallReadback &r : list) {
+      u8 *guest = GuestPhysicalPtr<u8>(r.guest_pa);
+      const u32 pitch = std::max<u32>(((r.desc0 >> 22) & 0x1FFu) * 32u, r.width);
+      const bool tiled = (r.desc0 >> 31) != 0;
+      const u32 endian = (r.desc1 >> 6) & 3u;
+      for (u32 y = 0; guest && y < r.height; ++y) {
+        for (u32 x = 0; x < r.width; ++x) {
+          u32 v;
+          std::memcpy(&v, data + r.offset + y * 256u + x * 4u, 4);
+          switch (endian) {
+          case 1: v = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu); break;  // 8in16
+          case 2: v = __builtin_bswap32(v); break;                                // 8in32
+          case 3: v = (v << 16) | (v >> 16); break;                               // 16in32
+          default: break;
+          }
+          const u32 at = tiled ? TiledOffset2D(x, y, pitch, 2) : (y * pitch + x) * 4u;
+          std::memcpy(guest + at, &v, 4);
+        }
+      }
+      if (g_small_readbacks_done++ < 4 || (g_small_readbacks_done & 0x7FF) == 0) {
+        u32 first;
+        std::memcpy(&first, data + r.offset, 4);
+        RGPU_INFO("[renut] small resolve readback {}: {}x{} to guest {:08X} ({}, pitch {}, endian {}), texel 0 "
+                  "{:08X} (ssasr_resolve_readback_small)", g_small_readbacks_done, r.width, r.height, r.guest_pa,
+                  tiled ? "tiled" : "linear", pitch, endian, first);
+      }
+    }
+    buffer->unmap();
+  }
+  list.clear();
+}
+
+// Port 626 (nier-nx 150a62c7, 2026-12-07; LoLrD/nier-nx): a small colour resolve into an 8_8_8_8 texture at any level,
+// read back to guest memory. NieR's auto exposure reads its luminance pyramid on the CPU (levels 3-8 of a 512x512
+// texture, 64x64 to 2x2, and an 8x8 target) with no lock; Renut keeps resolves on the host, the CPU read zeros and
+// opened the exposure all the way (a white town). A resolve of at most 16 KB of guest texels (64x64) into a 2D 8_8_8_8
+// texture is copied from its source target (8-bit or 16-bit UNORM, single-sampled, at most 128x128 host texels) after the
+// resolve and written to the level's guest memory once the slot's fence is waited (a frame or two late, as the other
+// readbacks): each guest texel the host texel at its centre (the render scale's), red and blue as the texture's view
+// has them, the level's tiling and byte order. Port 394's ssasr_resolve_readback_small (level 0, at most 16x16, at 1x)
+// takes what this one leaves (another format, multisampled). Hardened: nothing written past the level's storage or the
+// guest's physical memory; 16 a frame. nier_resolve_level_readback = false: as before.
+REXCVAR_DEFINE_BOOL(nier_resolve_level_readback, true, "Renut",
+                    "A colour resolve of at most 16 KB into an 8_8_8_8 texture, at any level, is also copied from its "
+                    "target back to guest memory when its frame's GPU work is done, where the game's CPU reads it (an "
+                    "exposure's luminance pyramid; nier-nx). false: kept on the host only (the 8x8 small readback of "
+                    "ssasr_resolve_readback_small still runs)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct LevelReadback {
+  u32 guest_pa, guest_bytes, offset, host_width, host_height, width, height, x, y, pitch, endian, level;
+  plume::RenderFormat format;
+  bool tiled, swap_red_blue;
+};
+constexpr u32 kLevelReadbackSide = 128, kLevelReadbackStride = kLevelReadbackSide * kLevelReadbackSide * 8,
+              kLevelReadbackCount = 16, kLevelReadbackGuestBytes = 16 * 1024;
+std::vector<LevelReadback> g_level_readbacks[kFramesInFlight];
+plume::RenderBuffer *g_level_readback_buffer[kFramesInFlight] = {};  // kept until exit
+uint64_t g_level_readbacks_done = 0;
+
+u32 LevelReadbackTexelBytes(plume::RenderFormat format) {
+  switch (format) {
+  case plume::RenderFormat::R16G16B16A16_UNORM:
+    return 8;
+  case plume::RenderFormat::R8G8B8A8_UNORM:
+    return 4;
+  default:
+    return 0;
+  }
+}
+
+bool QueueLevelReadbackLocked(VideoState &s, HostSurface *surface, HostTexture *dest, u32 dest_texture_va,
+                              const plume::RenderRect &rect, u32 width, u32 height, u32 x, u32 y, u32 level) {
+  static const bool on = REXCVAR_GET(nier_resolve_level_readback);
+  if (!on || !surface || !dest || !width || !height || uint64_t(width) * height * 4 > kLevelReadbackGuestBytes)
+    return false;
+  const u32 host_width = u32(rect.right - rect.left), host_height = u32(rect.bottom - rect.top);
+  const u32 texel_bytes = LevelReadbackTexelBytes(surface->format);
+  if (!texel_bytes || !surface->texture || surface->samples != plume::RenderSampleCount::COUNT_1 ||
+      dest->guest_format != GpuTextureFormat::Fmt8_8_8_8 || dest->dimension != TextureDimension::Tex2D ||
+      dest->stacked || !host_width || !host_height || host_width > kLevelReadbackSide ||
+      host_height > kLevelReadbackSide) {
+    static uint32_t logged = 0;
+    if (LogLimited(logged, 8))
+      RGPU_INFO("[renut] small resolve into {:08X} level {} ({}x{}, host {}x{}) not read back: source format {}, "
+                "samples {}, guest format {}, dimension {} (nier_resolve_level_readback)", dest_texture_va, level, width,
+                height, host_width, host_height, u32(surface->format), u32(surface->samples), u32(dest->guest_format),
+                u32(dest->dimension));
+    return false;
+  }
+  std::vector<LevelReadback> &list = g_level_readbacks[s.frame];
+  if (list.size() >= kLevelReadbackCount)
+    return false;
+  const auto *header = GuestPtr<const d3d::BaseTexture>(dest_texture_va);
+  if (!header)
+    return false;
+  const TextureFetch fetch = TextureFetch::FromHeader(header->Format);
+  const TextureLevelLayout layout = GetTextureLevelLayout(fetch, level);
+  if (!layout.page || !layout.pitch_texels || !layout.height)
+    return false;
+  // The level's storage (a packed tail's included), where every texel written must lie.
+  const uint64_t guest_bytes = uint64_t(layout.pitch_texels) * layout.height * 4u;
+  const u32 guest_pa = (layout.page << 12) + layout.offset;
+  if (uint64_t(guest_pa) + guest_bytes > 0x20000000ull)
+    return false;
+  plume::RenderBuffer *&buffer = g_level_readback_buffer[s.frame];
+  if (!buffer)
+    buffer = s.device
+                 ->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(kLevelReadbackStride) *
+                                                                        kLevelReadbackCount))
+                 .release();
+  if (!buffer)
+    return false;
+  const u32 offset = u32(list.size()) * kLevelReadbackStride;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
+  const plume::RenderBox box(rect.left, rect.top, rect.right, rect.bottom);
+  s.command_list->copyTextureRegion(
+      plume::RenderTextureCopyLocation::PlacedFootprint(buffer, surface->format, host_width, host_height, 1,
+                                                         kLevelReadbackSide, offset),
+      plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), 0, 0, 0, &box);
+  list.push_back({guest_pa, u32(guest_bytes), offset, host_width, host_height, width, height, x + layout.tail_x_blocks,
+                  y + layout.tail_y_blocks, layout.pitch_texels, fetch.Endian(), level, surface->format, fetch.Tiled(),
+                  dest->view_swap_red_blue});
+  g_bound.framebuffer = nullptr;  // the copy ends any render pass
+  return true;
+}
+
+u8 LevelReadbackUnorm16(const u8 *p) {
+  u16 v;
+  std::memcpy(&v, p, 2);
+  return u8((u32(v) * 255u + 32767u) / 65535u);
+}
+
+void CompleteLevelReadbacksLocked(uint32_t slot) {
+  std::vector<LevelReadback> &list = g_level_readbacks[slot];
+  if (list.empty())
+    return;
+  plume::RenderBuffer *buffer = g_level_readback_buffer[slot];
+  const plume::RenderRange range(0, uint64_t(kLevelReadbackStride) * kLevelReadbackCount);
+  if (const auto *data = buffer ? static_cast<const u8 *>(buffer->map(0, &range)) : nullptr) {
+    for (const LevelReadback &r : list) {
+      u8 *guest = GuestPhysicalPtr<u8>(r.guest_pa);
+      if (!guest)
+        continue;
+      const u32 texel_bytes = LevelReadbackTexelBytes(r.format);
+      u32 first = 0, outside = 0;
+      for (u32 y = 0; y < r.height; ++y) {
+        const u32 hy = std::min(r.host_height - 1, (2 * y + 1) * r.host_height / (2 * r.height));
+        for (u32 x = 0; x < r.width; ++x) {
+          const u32 hx = std::min(r.host_width - 1, (2 * x + 1) * r.host_width / (2 * r.width));
+          const u8 *t = data + r.offset + (hy * kLevelReadbackSide + hx) * texel_bytes;
+          u8 c[4];
+          if (texel_bytes == 8) {
+            for (u32 i = 0; i < 4; ++i)
+              c[i] = LevelReadbackUnorm16(t + 2 * i);
+          } else {
+            std::memcpy(c, t, 4);
+          }
+          if (r.swap_red_blue)
+            std::swap(c[0], c[2]);
+          u32 v = u32(c[0]) | u32(c[1]) << 8 | u32(c[2]) << 16 | u32(c[3]) << 24;
+          if (!x && !y)
+            first = v;
+          switch (r.endian) {
+          case 1: v = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu); break;  // 8in16
+          case 2: v = __builtin_bswap32(v); break;                                // 8in32
+          case 3: v = (v << 16) | (v >> 16); break;                               // 16in32
+          default: break;
+          }
+          const u32 gx = r.x + x, gy = r.y + y;
+          const uint64_t at = r.tiled ? TiledOffset2D(gx, gy, r.pitch, 2) : (uint64_t(gy) * r.pitch + gx) * 4u;
+          if (at + 4 > r.guest_bytes) {
+            ++outside;
+            continue;
+          }
+          std::memcpy(guest + at, &v, 4);
+        }
+      }
+      if (g_level_readbacks_done++ < 16 || (g_level_readbacks_done & 0xFFF) == 0)
+        RGPU_INFO("[renut] level resolve readback {}: level {} {}x{} (host {}x{}, format {}) to guest {:08X} at {},{} "
+                  "({}, pitch {}, endian {}), texel 0 {:08X}, {} outside the level skipped (nier_resolve_level_readback)",
+                  g_level_readbacks_done, r.level, r.width, r.height, r.host_width, r.host_height, u32(r.format),
+                  r.guest_pa, r.x, r.y, r.tiled ? "tiled" : "linear", r.pitch, r.endian, first, outside);
+    }
+    buffer->unmap();
+  }
+  list.clear();
+}
+
+// Port 627 (nier-nx 352ee7f3): a colour resolve into a texture level other than 0 that no path below writes into that
+// level: the deko3d resolve draw and the plain copy wrote it over level 0's top left (small copies of the scene stacked in
+// NieR's corner on the Switch). Port 628's copy writes such a resolve into its own level where it can; otherwise none is
+// written on the host (the guest's level stays as the CPU and port 626 leave it). nier_resolve_level_host_skip = false:
+// written as before.
+REXCVAR_DEFINE_BOOL(nier_resolve_level_host_skip, true, "Renut",
+                    "A colour resolve into a texture level other than 0 is not drawn over level 0 (no path here wrote "
+                    "that level: the deko3d draw and the plain copy wrote level 0's top left; nier-nx). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool SkipLevelResolveOnHost(u32 level) {
+  static const bool on = REXCVAR_GET(nier_resolve_level_host_skip);
+  return on && level != 0;
+}
+uint64_t g_level_resolve_copies = 0;
+
 bool ReadbackDestination(const HostTexture *dest) {
   return banjo::renut_gpu::ResolveReadbackOn() && dest && dest->width == 1 && dest->height == 1 &&
          dest->host_format == plume::RenderFormat::R32_FLOAT;
 }
 
 void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice, uint32_t z, u32 level) {
+  if (!slice && !z && !level && SmallReadbackDestination(dest)) {  // ssasr-nx (2026-11-28)
+    QueueSmallReadbackLocked(s, dest);
+    return;
+  }
   if (!ReadbackDestination(dest) || !dest->texture || slice || z || level || !dest->base_page)
     return;
   std::vector<ResolveReadback> &list = g_resolve_readbacks[s.frame];
@@ -17004,7 +24855,7 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
   // engine, from the texture as the resolve left it (in the read layout): a wait for the 3D engine and the L2 written back
   // for the CPU (Deko3DFlushL2) instead of the copy layout's full barriers on both sides of a copy-engine copy. The
   // same 32 bits land at the same place.
-  if (IsDeko3D() && s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
+  if (IsDeko3DSw() && s.texel_readback_pipeline && dest->slot != UINT32_MAX && dest->texture &&
       sasrt::gpu_round::On(sasrt::gpu_round::kTexelReadback)) {
     std::unique_ptr<plume::RenderDescriptorSet> &set = s.texel_readback_set[s.frame];
     if (!set || s.texel_readback_set_buffer[s.frame] != buffer) {
@@ -17053,6 +24904,8 @@ void QueueResolveReadbackLocked(VideoState &s, HostTexture *dest, uint32_t slice
 }
 
 void CompleteResolveReadbacksLocked(uint32_t slot) {
+  CompleteSmallReadbacksLocked(slot);  // ssasr-nx (2026-11-28)
+  CompleteLevelReadbacksLocked(slot);  // port 626 (nier_resolve_level_readback)
   std::vector<ResolveReadback> &list = g_resolve_readbacks[slot];
   if (list.empty())
     return;
@@ -17084,8 +24937,11 @@ void CompleteMemExportsLocked(uint32_t slot) {
   S4CaptureCompleteLocked(slot);  // S4ep2-XBLA-nx: the frame captures' readbacks to their writer
   CompleteResolveReadbacksLocked(slot);  // sasrt-nx (2026-10-30): before the exports' early return
   SlotExports &exports = g_exports[slot];
-  if (exports.pending.empty())
+  if (exports.pending.empty()) {
+    for (auto &e : g_export_snapshots[slot])  // port 408: emptied, their memory kept for the next frames
+      e.second.clear();
     return;
+  }
   auto &s = State();
   plume::RenderBuffer *readback = s.memexport_readback[slot].get();
   // banjo-nx (2026-10-23, batch 6): the slot's windows only (the readback buffer is CPU-cached: map drops the lines read).
@@ -17095,7 +24951,67 @@ void CompleteMemExportsLocked(uint32_t slot) {
       if (banjo::renut_gpu::ExportsHeldOn())  // sasrt-nx (2026-10-21, sasrt_renut_exports_held)
         HoldExport(p.base & 0x1FFFFFFFu, data + p.offset, p.size, g_stream_cache_frame);
       if (u8 *guest = GuestPhysicalPtr<u8>(p.base)) {
-        std::memcpy(guest, data + p.offset, p.size);
+        // Port 408 (renut_export_changed_words): only the words the GPU changed from the window's seed; the whole
+        // window when there is none.
+        const auto snap = g_export_snapshots[slot].find(p.offset);
+        // sasrt-nx (2026-12-03, sasrt_export_cpu_wins): the CPU changed the window since its seed: none of it written.
+        if (SasrtExportCpuWinsOn() && snap != g_export_snapshots[slot].end() && snap->second.size() >= p.size &&
+            std::memcmp(guest, snap->second.data(), p.size) != 0) {
+          ++g_export_windows_dropped;
+          g_export_cpu_kept += p.size;
+          g_export_bytes_kept += p.size;
+          continue;
+        }
+        if (snap != g_export_snapshots[slot].end() && snap->second.size() >= p.size) {
+          const u8 *gpu = data + p.offset, *was = snap->second.data();
+          // Port 446: equal 16-byte blocks skipped two 8-byte compares at a time, and each run of changed words
+          // written with one copy (the same words as one 4-byte copy each: a word written is a word that differs).
+          u32 written = 0, run = UINT32_MAX;  // run: the first byte of the changed words not yet written
+          auto flush = [&](u32 end) {
+            if (run != UINT32_MAX) {
+              std::memcpy(guest + run, gpu + run, end - run);
+              written += end - run;
+              run = UINT32_MAX;
+            }
+          };
+          u32 at = 0;
+          for (; at + 16 <= p.size; at += 16) {
+            uint64_t a[2], b[2];
+            std::memcpy(a, gpu + at, 16);
+            std::memcpy(b, was + at, 16);
+            if (a[0] == b[0] && a[1] == b[1]) [[likely]] {
+              flush(at);
+              continue;
+            }
+            for (u32 w = at; w < at + 16; w += 4) {
+              u32 x, y;
+              std::memcpy(&x, gpu + w, 4);
+              std::memcpy(&y, was + w, 4);
+              if (x != y) {
+                if (run == UINT32_MAX)
+                  run = w;
+              } else {
+                flush(w);
+              }
+            }
+          }
+          for (; at < p.size; at += 4) {  // the tail, a word (or the last bytes) at a time
+            const u32 len = std::min<u32>(4, p.size - at);
+            if (std::memcmp(gpu + at, was + at, len) != 0) {
+              if (run == UINT32_MAX)
+                run = at;
+            } else {
+              flush(at);
+            }
+          }
+          flush(p.size);
+          g_export_bytes_written += written;
+          g_export_bytes_kept += p.size - written;
+        } else {
+          if (ExportChangedWordsOn())
+            ++g_export_whole_writes;
+          std::memcpy(guest, data + p.offset, p.size);
+        }
         rex::memory::MarkStoreCardsAt(StoreCards(), 0xA0000000u + (p.base & 0x1FFFFFFFu), p.size);  // store cards
       }
     }
@@ -17103,6 +25019,10 @@ void CompleteMemExportsLocked(uint32_t slot) {
   }
   g_pending_export_count -= u32(exports.pending.size());
   exports.pending.clear();
+  if (g_export_snapshots[slot].size() > 256)  // port 408: many windows: let their memory go
+    g_export_snapshots[slot].clear();
+  for (auto &e : g_export_snapshots[slot])  // port 408: emptied, their memory kept for the next frames
+    e.second.clear();
   exports.used = 0;
   RebuildExportGranules();
   // banjo-nx (2026-10-17): guest memory changed under the draws: cached copies are proven again
@@ -17113,9 +25033,9 @@ void CompleteMemExportsLocked(uint32_t slot) {
 } // namespace detail
 
 // banjo-nx (2026-10-26, banjo_renut_diag_unleashed_census): see draw.h.
-bool UnleashedCensusOn() {
+bool UnleashedCensusOn_slow_() {  // pgr4-nx (2026-12-09, the inlining pass): the hot part in draw.h
   static const bool on = REXCVAR_GET(banjo_renut_diag_unleashed_census);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsUnleashedCensusOn, on);
 }
 namespace {
 struct HookResourceShard {
@@ -17309,13 +25229,22 @@ std::string ConvertReuseReport() {
   const uint64_t reused = m.reused, dispatched = m.dispatched, draws = g_memexport_draws, groups = g_readback_groups;
   const double seed_kb = double(g_seed_bytes) / 1024.0;
   const uint64_t in_place = g_exports_in_place;
+  // Port 408 (renut_export_changed_words): what the write-backs wrote and kept.
+  const double written_kb = double(g_export_bytes_written) / 1024.0, kept_kb = double(g_export_bytes_kept) / 1024.0;
+  const uint64_t whole = g_export_whole_writes;
+  const uint64_t windows_dropped = g_export_windows_dropped, cpu_kept = g_export_cpu_kept;  // sasrt-nx (2026-12-03)
+  g_export_bytes_written = g_export_bytes_kept = g_export_whole_writes = 0;
+  g_export_windows_dropped = g_export_cpu_kept = 0;
   m.reused = m.dispatched = 0;
   g_memexport_draws = g_readback_groups = g_seed_bytes = g_exports_in_place = 0;
   return fmt::format("memexport GPU work: {} memexport draws ({:.0f} KB of seeds from guest memory, {} streams written in place, "
                      "banjo_renut_export_in_place), {} readback copy "
                      "groups (banjo_renut_batched_readbacks); exported stream conversions {} dispatched, {} used again "
-                     "(banjo_renut_convert_reuse)",
-                     draws, seed_kb, in_place, groups, dispatched, reused);
+                     "(banjo_renut_convert_reuse); written back {:.0f} KB the GPU changed, {:.0f} KB kept as the CPU "
+                     "left them, {} windows whole (renut_export_changed_words); {} windows ({} bytes) not written "
+                     "back: the CPU changed them since the seed (sasrt_export_cpu_wins)",
+                     draws, seed_kb, in_place, groups, dispatched, reused, written_kb, kept_kb, whole, windows_dropped,
+                     cpu_kept);
 }
 
 // bangaio-nx (2026-10-29): WholeBuffersReport's "kind" split (CountKindWhy) and the ranges drawn without an entry
@@ -17329,14 +25258,17 @@ std::string KindWhyReport() {
   const uint64_t points = g_kind_up_points, first = g_first_sightings, quads = g_quad_static_draws;
   const uint64_t forgotten = g_ranges_forgotten;
   g_kind_up_points = g_first_sightings = g_quad_static_draws = g_ranges_forgotten = 0;
+  const uint64_t volatile_skipped = g_stream_volatile_skipped;  // port 541
+  g_stream_volatile_skipped = 0;
   return fmt::format("\n\"kind\" was: tessellation {}, immediate vertices {} ({} point lists), immediate indices {}, no "
                      "count {}, triangle fans {}, quad lists {}, skinned once {}, off or not deko3d {}; ranges drawn "
                      "at their first sighting, no entry made {}, range entries with no copy dropped (new at every "
                      "kick, or unused 120 frames) {} "
                      "(banjo_renut_stream_second_sighting, A/B 71); quad lists drawn with the index buffer made once "
-                     "{} (banjo_renut_quad_indices, A/B 72)",
+                     "{} (banjo_renut_quad_indices, A/B 72); streams rewritten at 8 conversions in a row, hash skipped {} "
+                     "(renut_stream_volatile_skip)",
                      k[kKindTess], k[kKindUpVertices], points, k[kKindUpIndices], k[kKindNoCount], k[kKindFan],
-                     k[kKindQuads], k[kKindSkin], k[kKindOff], first, forgotten, quads);
+                     k[kKindQuads], k[kKindSkin], k[kKindOff], first, forgotten, quads, volatile_skipped);
 }
 
 std::string WholeBuffersReport() {
@@ -17352,8 +25284,10 @@ std::string WholeBuffersReport() {
   g_fetch_kept_draws = 0;
   // banjo-nx (2026-10-27, #8): the mesh objects' answers.
   const uint64_t mesh_hits = g_mesh_hits, mesh_reproved = g_mesh_reproved, mesh_kept = g_mesh_kept,
-                 mesh_stale = g_mesh_stale, mesh_misses = g_mesh_misses;
-  g_mesh_hits = g_mesh_reproved = g_mesh_kept = g_mesh_stale = g_mesh_misses = 0;
+                 mesh_stale = g_mesh_stale, mesh_misses = g_mesh_misses, mesh_other_way = g_mesh_other_way;
+  g_mesh_hits = g_mesh_reproved = g_mesh_kept = g_mesh_stale = g_mesh_misses = g_mesh_other_way = 0;
+  const uint64_t mesh_next_ahead = g_mesh_next_ahead, mesh_next_reprove = g_mesh_next_reprove;  // pgr4-nx (A/B 507)
+  g_mesh_next_ahead = g_mesh_next_reprove = 0;
   if (!whole && !range)
     return {};
   uint64_t w[kWhyCount];
@@ -17399,8 +25333,11 @@ std::string WholeBuffersReport() {
   return objects + "\n" + fetch_cache + "\n" + geometry + "\n" + (extents.empty() ? std::string() : extents + "\n") +
          (shadows.empty() ? std::string() : shadows + "\n") +
          fmt::format("mesh objects (banjo_renut_mesh_objects, A/B 42): {} draws answered ({} after proving their "
-                     "copies for a new interval), {} objects made, {} of an older generation, {} other keys or none; "
-                     "generation {}\n", mesh_hits, mesh_reproved, mesh_kept, mesh_stale, mesh_misses, g_mesh_gen) +
+                     "copies for a new interval; {} found in their set's other entry, renut_mesh_objects_2way), {} "
+                     "objects made, {} of an older generation, {} other keys or none; generation {}; asked for a draw "
+                     "or two ahead: {} entries, {} reproofs (A/B 507)\n",
+                     mesh_hits, mesh_reproved, mesh_other_way, mesh_kept, mesh_stale, mesh_misses, g_mesh_gen,
+                     mesh_next_ahead, mesh_next_reprove) +
          fmt::format("whole buffers (banjo_renut_whole_buffers): {} draws from whole-buffer copies, {} from ranges "
                      "({:.1f} % whole; {} drawn with their base vertex, A/B 30; {} draws took {} draws after them, A/B 33); fetch copies made {:.1f} MB, {} draws kept the fetch data of the draw before (A/B 36); shaders' literals found still pushed {} (A/B 34); cache {:.1f} MB, whole copies made {:.1f} MB, range copies they replaced "
                      "dropped {:.1f} MB; ranges because: kind {}, stream source {}, stream in an export window {}, "
@@ -17410,7 +25347,78 @@ std::string WholeBuffersReport() {
                      whole, range, 100.0 * double(whole) / double(whole + range), base_draws, merged_draws, merged_ops, fetch_fill_mb, fetch_kept, literals_resident,
                      double(g_stream_cache_bytes) / 1048576.0, made_mb, dropped_mb, w[0], w[1], w[2], w[3], w[4], w[5],
                      w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13]) +
-         KindWhyReport();
+         // pgr4-nx (2026-12-07, A/B 479-481): the whole ranges' card reads and the range lookups left out.
+         fmt::format("; whole ranges not read again in their interval {} ({} pages; renut_whole_recheck_once, A/B 479), "
+                     "in a written stream's wait {} ({} pages; {} waits begun; renut_whole_written_backoff, A/B 480); "
+                     "ranges marked changing drawn without a lookup {} (renut_range_changing_first, A/B 481); draws of "
+                     "a buffer with waiting streams not tried whole {} ({} notes; renut_whole_dynamic_buffers, A/B 482); "
+                     "draws whose key's spec compares were left out {} (renut_key_spec_kept, A/B 489; verify: {} differ); "
+                     "spec answers taken from the earlier states' {} (renut_spec_keeps, A/B 491); only the fetch answers "
+                     "made again {} (renut_spec_bound_only, A/B 495); fetch uploads not counted as spec writes {} "
+                     "(renut_spec_lines_narrow, A/B 498); fetch sections skipped {} (renut_fetch_none_kept, A/B 500); "
+                     "fetch cache not tried for a queued copy's range {} (A/B 505); "
+                     "fetch copies read inside a queued one first {} (A/B 515); "
+                     "fetch ranges over 512 KB not tried in the fetch cache {} (A/B 522); "
+                     "fetch sections kept whole {} (A/B 523; verify: {} differ); "
+                     "EDRAM stencil colour notes by the kept entry {} (A/B 524); "
+                     "fetch ranges read in their family's kept copy {} ({} widest noted; A/B 525); "
+                     "kick copies made off the render thread {} jobs, {:.1f} MB ({} taken over; A/B 526); "
+                     "fetch3D masks kept: verify {} differ (A/B 529); "
+                     "whole draws bound by their copies' chunk {} (A/B 527; of {} looked at, {} streams; not: {} a "
+                     "stream without a copy or at stride 0, {} places differ, {} too far); "
+                     "texture slots kept at a "
+                     "fill {} in {} fills (renut_texture_slots_kept, A/B 492; verify: {} differ); "
+                     "card checks by their groups {} ({} groups set, {} written cards found setting them, {} ranges "
+                     "left to the cards; renut_card_groups, A/B 532); "
+                     "fast draws with kept targets' hand-over tests skipped {} (A/B 533); "
+                     "mesh objects proven again by their own interval {} (A/B 534)",
+                     std::exchange(g_whole_recheck_skipped, 0), std::exchange(g_whole_recheck_pages, 0),
+                     std::exchange(g_written_backoff_skipped, 0), std::exchange(g_written_backoff_pages, 0),
+                     std::exchange(g_written_backoff_started, 0), std::exchange(g_changing_first, 0),
+                     std::exchange(g_dynamic_gated, 0), std::exchange(g_dynamic_noted, 0),
+                     std::exchange(g_key_spec_kept, 0), g_key_spec_verify_differ,
+                     std::exchange(g_spec_from_keeps, 0), std::exchange(g_spec_bound_only, 0),
+                     std::exchange(g_spec_lines_exempted, 0), std::exchange(g_fetch_none_kept, 0),
+                     std::exchange(g_fetch_pool_skipped, 0), std::exchange(g_contained_first, 0),
+                     std::exchange(g_fetch_cache_big_skipped, 0), std::exchange(g_fetch_same_kept, 0),
+                     g_fetch_same_differ, std::exchange(g_es_last_entry_hits, 0),
+                     std::exchange(g_fetch_family_hits, 0), std::exchange(g_fetch_family_noted, 0),
+                     std::exchange(g_kick_copies_off_jobs, 0),
+                     double(std::exchange(g_kick_copies_off_bytes, 0)) / 1048576.0,
+                     render_thread::KickCopiesTakenOver(),
+                     g_fetch3d_kept_differ, std::exchange(g_chunk_stream_draws, 0), std::exchange(g_chunk_stream_why[3], 0),
+                     std::exchange(g_chunk_stream_why[4], 0), std::exchange(g_chunk_stream_why[0], 0),
+                     std::exchange(g_chunk_stream_why[1], 0), std::exchange(g_chunk_stream_why[2], 0),
+                     std::exchange(g_tex_slots_kept, 0),
+                     std::exchange(g_tex_slots_kept_draws, 0), g_tex_slots_kept_differ,
+                     std::exchange(g_card_group_ranges, 0), std::exchange(g_card_group_sets, 0),
+                     std::exchange(g_card_group_written, 0), std::exchange(g_card_group_left, 0),
+                     std::exchange(g_kept_unhanded, 0), std::exchange(g_mesh_reproved_by_object, 0)) +
+         fmt::format("; fetch uploads from an earlier one of their interval {} ({} kept; renut_fetch_upload_memo, A/B "
+                     "536; verify: {} checked, {} differ)",
+                     std::exchange(g_fetch_memo_hits, 0), std::exchange(g_fetch_memo_made, 0),
+                     std::exchange(g_fetch_memo_verified, 0), g_fetch_memo_differ) +
+         fmt::format("; mesh parts' ranges proven clean this interval already {} ({} proven; renut_range_proof_memo, "
+                     "A/B 537); mesh hits bound by their kept spans {} (renut_mesh_bind_words, A/B 538; verify: {} "
+                     "checked, {} differ)",
+                     std::exchange(g_range_proof_hits, 0), std::exchange(g_range_proof_checks, 0),
+                     std::exchange(g_mesh_bind_hits, 0), std::exchange(g_mesh_bind_verified, 0), g_mesh_bind_differ) +
+         fmt::format("; spec keeps taken as holding {} (renut_spec_held, A/B 549; verify: {} failed their own test); "
+                     "texel step words kept by their inputs {} (renut_step_inputs_kept, A/B 551; verify: {} differ); "
+                     "texture memo epochs by their binding generation {} (renut_memo_bind_gen, A/B 552; verify: {} "
+                     "differ); spec answers from the table {}, made in it {} (renut_spec_table, A/B 558)",
+                     std::exchange(g_spec_held, 0), g_spec_held_differ, std::exchange(g_step_kept, 0),
+                     g_step_kept_differ, std::exchange(g_memo_gen_hits, 0), g_memo_gen_differ,
+                     std::exchange(g_spec_from_table, 0), std::exchange(g_spec_table_made, 0)) +
+         (ReuseCensusOn()
+              ? fmt::format("; reuse census (renut_reuse_census): fetch data uploads {}, {} as one of the last 32 this "
+                            "kick interval, {} as the draw before's; texture fills {}, {} as one of the last 32 this "
+                            "texture frame, {} as the fill before's",
+                            std::exchange(g_reuse_census[0], 0), std::exchange(g_reuse_census[1], 0),
+                            std::exchange(g_reuse_census[2], 0), std::exchange(g_reuse_census[3], 0),
+                            std::exchange(g_reuse_census[4], 0), std::exchange(g_reuse_census[5], 0))
+              : std::string()) +
+         SpecCensusReport() + PersistentVerifyReport() + KindWhyReport() + RangeCensusReport() + SteadyCensusReport();
 }
 
 std::string RepeatCensusReport() {
@@ -17576,7 +25584,151 @@ void AgeRanges() {
   g_range_age_head = head;
 }
 
+// sasrt-nx (2026-12-02, sasrt_stream_cache_evict): room made in the frame the cache refuses copies, the least recently
+// drawn first. Only the copies go (the entries stay, as the drain's do: a draw finds no copy and converts into the upload
+// ring, and the copy is made again once it holds); a freed span is reused only once its frame slot has finished on the
+// GPU (CopyPool::Free). A whole copy among them clears the last-copy pointers and raises the objects' generations, as
+// the idle pass does.
+uint64_t g_evict_refused_seen = 0;  // g_stream_cache_refused at the last look (the 60-frame pass zeroes it)
+uint64_t g_evict_last_frame = 0;
+uint64_t g_evict_passes = 0, g_evict_copies = 0, g_evict_whole = 0, g_evict_bytes = 0;  // the census line's
+void EvictForRoomLocked() {
+  static const bool on = REXCVAR_GET(sasrt_stream_cache_evict);
+  if (!on)
+    return;
+  const uint64_t refused = g_stream_cache_refused;
+  const bool new_refusals = refused != 0 && refused != g_evict_refused_seen;
+  g_evict_refused_seen = refused;
+  const uint64_t cap = banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes);
+  if (!new_refusals && g_stream_cache_bytes <= cap)
+    return;
+  if (g_stream_cache_frame - g_evict_last_frame < 4)
+    return;
+  g_evict_last_frame = g_stream_cache_frame;
+  // Down to an eighth under the cap, or an eighth of the cap freed when the cache is already under that (a big copy
+  // refused).
+  // Port 515: stream_cache_math.h's EvictTargetBytes (tested).
+  const uint64_t target = EvictTargetBytes(g_stream_cache_bytes, cap);
+  static const uint64_t min_idle = uint64_t(std::max(REXCVAR_GET(sasrt_stream_cache_evict_idle_frames), 1));
+  struct Candidate {
+    uint64_t last_used;
+    CachedStream *stream;
+    CachedIndices *indices;
+  };
+  static std::vector<Candidate> candidates;
+  candidates.clear();
+  for (auto &[skey, c] : g_stream_cache)
+    if (c.copy && g_stream_cache_frame - c.last_used >= min_idle)
+      candidates.push_back({c.last_used, &c, nullptr});
+  for (auto &[ikey, c] : g_index_cache)
+    if (c.copy && g_stream_cache_frame - c.last_used >= min_idle)
+      candidates.push_back({c.last_used, nullptr, &c});
+  ++g_evict_passes;
+  if (candidates.empty())
+    return;
+  std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate &a, const Candidate &b) { return a.last_used < b.last_used; });
+  bool whole_gone = false;
+  for (const Candidate &k : candidates) {
+    if (g_stream_cache_bytes <= target)
+      break;
+    if (k.stream) {
+      g_evict_bytes += k.stream->bytes;
+      whole_gone |= k.stream->whole;
+      g_evict_whole += k.stream->whole;
+      DropCachedCopy(*k.stream);
+    } else {
+      g_evict_bytes += k.indices->bytes;
+      whole_gone |= k.indices->whole;
+      g_evict_whole += k.indices->whole;
+      DropCachedIndices(*k.indices);
+    }
+    ++g_evict_copies;
+  }
+  if (whole_gone)
+    ClearWholeLast();
+}
+
+// sasrt-nx (2026-12-02, sasrt_diag_whole_census): every 10 s, on the render thread (the caches are its own).
+void WholeCensusLocked() {
+  if (!WholeCensusOn())
+    return;
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(10))
+    return;
+  last = now;
+  // Made since the last line, by guest buffer.
+  struct ByGuest {
+    uint64_t guest_bytes = 0, host_bytes = 0;
+    u32 copies = 0, stride = 0, host_stride = 0;
+    bool index = false;
+  };
+  std::unordered_map<uintptr_t, ByGuest> by_guest;
+  uint64_t guest_total = 0, host_total = 0, index_host = 0;
+  for (const WholeCensusRec &r : g_whole_census) {
+    ByGuest &b = by_guest[r.guest];
+    if (!b.copies)
+      guest_total += r.guest_bytes;
+    b.guest_bytes = std::max(b.guest_bytes, r.guest_bytes);
+    b.host_bytes += r.host_bytes;
+    ++b.copies;
+    b.stride = r.stride;
+    b.host_stride = r.host_stride;
+    b.index = r.index;
+    host_total += r.host_bytes;
+    if (r.index)
+      index_host += r.host_bytes;
+  }
+  std::vector<std::pair<uintptr_t, ByGuest>> top(by_guest.begin(), by_guest.end());
+  std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.host_bytes > b.second.host_bytes; });
+  std::string biggest;
+  for (size_t i = 0; i < top.size() && i < 8; ++i) {
+    const ByGuest &b = top[i].second;
+    biggest += fmt::format("{}{:08X} {} {:.1f} MB x{} -> {:.1f} MB (stride {} -> {})", i ? "; " : "",
+                           u32(top[i].first), b.index ? "indices" : "vertices", double(b.guest_bytes) / 1048576.0,
+                           b.copies, double(b.host_bytes) / 1048576.0, b.stride, b.host_stride);
+  }
+  const double mb = 1048576.0;
+  RGPU_INFO("[renut] whole census (sasrt_diag_whole_census), 10 s: {} whole copies made of {} guest buffers, {:.1f} MB "
+            "of guest bytes -> {:.1f} MB of copies ({:.1f} MB of them indices); refused for overlapping a live one "
+            "(sasrt_whole_no_overlap) {}, live whole copies indexed {} ({} stale ones purged); the largest: {}",
+            g_whole_census.size(), by_guest.size(), double(guest_total) / mb, double(host_total) / mb,
+            double(index_host) / mb, g_whole_overlap_refused, g_whole_live.size(), g_whole_live_purged,
+            biggest.empty() ? "none" : biggest);
+  g_whole_census.clear();
+  g_whole_overlap_refused = g_whole_live_purged = 0;
+  // What the cache holds, by frames since each copy was drawn: [0, 1], [2, 10], [11, 150], older.
+  uint64_t whole_b[4] = {}, range_b[4] = {};
+  u32 whole_n[4] = {}, range_n[4] = {};
+  const auto bucket = [](uint64_t idle) { return idle <= 1 ? 0 : idle <= 10 ? 1 : idle <= 150 ? 2 : 3; };
+  for (const auto &[skey, c] : g_stream_cache) {
+    if (!c.copy)
+      continue;
+    const int k = bucket(g_stream_cache_frame - c.last_used);
+    (c.whole ? whole_b : range_b)[k] += c.bytes;
+    ++(c.whole ? whole_n : range_n)[k];
+  }
+  for (const auto &[ikey, c] : g_index_cache) {
+    if (!c.copy)
+      continue;
+    const int k = bucket(g_stream_cache_frame - c.last_used);
+    (c.whole ? whole_b : range_b)[k] += c.bytes;
+    ++(c.whole ? whole_n : range_n)[k];
+  }
+  RGPU_INFO("[renut] whole census: the cache {:.1f} MB (cap {:.0f} MB), by frames since drawn (0-1 / 2-10 / 11-150 / "
+            "older): whole copies {} {:.1f} MB / {} {:.1f} / {} {:.1f} / {} {:.1f}; range copies {} {:.1f} / {} {:.1f} / "
+            "{} {:.1f} / {} {:.1f}; evictions (sasrt_stream_cache_evict) {} passes, {} copies ({} whole), {:.1f} MB",
+            double(g_stream_cache_bytes) / mb,
+            double(banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes)) / mb, whole_n[0], whole_b[0] / mb,
+            whole_n[1], whole_b[1] / mb, whole_n[2], whole_b[2] / mb, whole_n[3], whole_b[3] / mb, range_n[0],
+            range_b[0] / mb, range_n[1], range_b[1] / mb, range_n[2], range_b[2] / mb, range_n[3], range_b[3] / mb,
+            g_evict_passes, g_evict_copies, g_evict_whole, double(g_evict_bytes) / mb);
+  g_evict_passes = g_evict_copies = g_evict_whole = g_evict_bytes = 0;
+}
+
 void AdvanceStreamCacheFrameLocked() {
+  SasrtKickCopiesFrame();  // sasrt-nx (2026-12-02, sasrt_renut_kick_stream_copies)
   banjo::renut_gpu::ResolveTraceFrameStart();
   SweepUnusedTargetsLocked();  // port 145 (tw2de_nx's, banjo_renut_keep_unused_targets): nothing kept when off
   ForgetChangingRanges();  // bangaio-nx (2026-10-29, v5)
@@ -17684,8 +25836,25 @@ void AdvanceStreamCacheFrameLocked() {
               g_held_reads, g_held_exports.size());
     g_held_reads = 0;
   }
+  // pgr3-nx (2026-12-02): pgr3_renut_page_hashes' line, every 600 frames.
+  if ((g_stream_cache_frame + 1) % 600 == 0 && (g_page_hash_stats[0] || g_page_hash_stats[3])) {
+    RGPU_INFO("[renut] page hashes (pgr3_renut_page_hashes), 600 frames: {} checks by their written pages ({:.1f} MB "
+              "rehashed, {:.1f} MB not), {} ranges' pages hashed after a whole hash",
+              g_page_hash_stats[0], double(g_page_hash_stats[1]) / 1048576.0,
+              double(g_page_hash_stats[2]) / 1048576.0, g_page_hash_stats[3]);
+    std::fill(std::begin(g_page_hash_stats), std::end(g_page_hash_stats), 0);
+  }
+  EvictForRoomLocked();  // sasrt-nx (2026-12-02, sasrt_stream_cache_evict)
+  WholeCensusLocked();   // sasrt-nx (2026-12-02, sasrt_diag_whole_census)
   if (++g_stream_cache_frame % 60)
     return;
+  // sasrt-nx (2026-12-02, sasrt_whole_no_overlap): the index's entries whose copy has gone, once it is big.
+  if (g_whole_live.size() > 2048) {
+    g_whole_live_purged += std::erase_if(g_whole_live, [](const auto &entry) {
+      const auto f = g_stream_cache.find(entry.second.key);
+      return f == g_stream_cache.end() || !f->second.copy;
+    });
+  }
   // banjo-nx: banjo_renut_memory_policy's idle time (Renut's kStreamCacheIdleFrames without it), or under pressure
   // (copies refused at the cap since the last pass, banjo_renut_stream_cache_pressure) kPressureIdleFrames.
   uint64_t idle_frames = banjo::renut_gpu::StreamCacheIdleFrames(kStreamCacheIdleFrames);
@@ -17740,6 +25909,7 @@ void AdvanceStreamCacheFrameLocked() {
   // converted into the upload ring meanwhile and copied again when it holds, as after any drop); empty, the chunk goes
   // back (ReleaseSlot). Whole-buffer copies (objects hold them) stay; a drain not done in 10 passes is given up. The
   // same pixels. SASRT: one chunk back in its first run, the pool refilled (copies spread with small holes): weak.
+  size_t drain_erased = 0;  // sasrt-nx (2026-12-02, sasrt_stream_cache_drain_hot): entries the drain erased
   {
     static const bool drain_on = REXCVAR_GET(sasrt_stream_cache_drain);
     CopyPool &pool = g_copy_pool;
@@ -17763,14 +25933,54 @@ void AdvanceStreamCacheFrameLocked() {
           DropCachedIndices(c);
         }
       }
+      // sasrt-nx (2026-12-02, sasrt_stream_cache_drain_hot): what kept the chunk: the copies drawn in the last frame and
+      // the whole-buffer copies (their entries erased, as the idle pass erases idle ones: the memos and, for a whole
+      // one, the objects' answers are cleared below), up to the budget a pass; and the fetch copies (DropIdleFetchCopies'
+      // way, whatever their age).
+      uint64_t hot = 0;
+      static const bool drain_hot = REXCVAR_GET(sasrt_stream_cache_drain_hot);
+      if (drain_hot) {
+        static const uint64_t budget = uint64_t(REXCVAR_GET(sasrt_stream_cache_drain_hot_kb)) << 10;
+        const u32 chunk = pool.draining_;
+        drain_erased += std::erase_if(g_stream_cache, [chunk, &hot, &whole_gone](auto &entry) {
+          CachedStream &c = entry.second;
+          if (!c.copy || c.copy.chunk != chunk || hot >= budget)
+            return false;
+          hot += c.bytes;
+          whole_gone |= c.whole;
+          DropCachedCopy(c);
+          return true;
+        });
+        drain_erased += std::erase_if(g_index_cache, [chunk, &hot, &whole_gone](auto &entry) {
+          CachedIndices &c = entry.second;
+          if (!c.copy || c.copy.chunk != chunk || hot >= budget)
+            return false;
+          hot += c.bytes;
+          whole_gone |= entry.first.primitive == kWholeIndexPrimitive;
+          DropCachedIndices(c);
+          return true;
+        });
+        for (FetchPoolEntry &e : g_fetch_pool) {
+          if (e.copy && e.copy.chunk == chunk && hot < budget) {
+            hot += e.copy.size;
+            DropFetchCopy(e);
+            e = {};
+          }
+        }
+        dropped += hot;
+      }
       static uint32_t drain_logged = 0;
       if (dropped && drain_logged++ < 16)
-        RGPU_INFO("[renut] stream cache: chunk {} drained ({:.1f} MB of copies dropped; {:.0f} MB of copies in a {:.0f} MB "
-                  "pool; {} chunks given back so far by draining, sasrt_stream_cache_drain)", pool.draining_,
-                  double(dropped) / 1048576.0, double(g_stream_cache_bytes) / 1048576.0,
-                  double(pool.Bytes()) / 1048576.0, pool.drained_);
-      if (++pool.drain_passes_ >= 10)
-        pool.draining_ = UINT32_MAX;  // whole copies or ones used every frame keep it: given up
+        RGPU_INFO("[renut] stream cache: chunk {} drained ({:.1f} MB of copies dropped, {:.1f} MB of them drawn, whole or "
+                  "fetch copies; {:.0f} MB of copies in a {:.0f} MB pool; {} chunks given back so far by draining, "
+                  "sasrt_stream_cache_drain)", pool.draining_, double(dropped) / 1048576.0, double(hot) / 1048576.0,
+                  double(g_stream_cache_bytes) / 1048576.0, double(pool.Bytes()) / 1048576.0, pool.drained_);
+      // Given up after 10 passes that dropped nothing (whole copies or ones used every frame keep it without
+      // sasrt_stream_cache_drain_hot); one that drops goes on until the chunk is empty (ReleaseSlot ends it).
+      if (dropped && drain_hot)
+        pool.drain_passes_ = 0;
+      else if (++pool.drain_passes_ >= 10)
+        pool.draining_ = UINT32_MAX;
     }
   }
   const size_t indices_gone = std::erase_if(g_index_cache, [idle_frames, &whole_gone](auto &entry) {
@@ -17783,7 +25993,7 @@ void AdvanceStreamCacheFrameLocked() {
   // The memos, the last-copy pointers and every mesh and geometry object's answer name entries: cleared when entries
   // went. banjo-nx (2026-10-28, per-draw night): only then (they were cleared at every pass, before it: the frame after
   // each pass, a frame in sixty, took every draw's geometry the full way). Nothing reads them in between.
-  if (streams_gone > ranges_gone || indices_gone) {  // bangaio-nx: the short-idle ones forgot their own slots
+  if (streams_gone > ranges_gone || indices_gone || drain_erased) {  // bangaio-nx: the short-idle ones forgot their own slots
     g_stream_memo.Clear();
     g_index_memo.Clear();
     if (whole_gone || banjo::renut_gpu::g_ab_off_plain == 60)  // banjo-nx (2026-10-28)
@@ -17922,6 +26132,13 @@ inline uint32_t PackEdramDepthStencilWord(const HostSurface *depth_surface,
   return ((depth24 & 0xFFFFFFu) << 8u) | (stencil & 0xFFu);
 }
 
+// Port 465 (2026-12-01, from rr6-nx): see the scale split in ClearTargets.
+REXCVAR_DEFINE_BOOL(renut_clear_split_small_depth, true, "Renut",
+                    "A clear whose depth target is smaller than its colour target clears each on its own (a framebuffer "
+                    "cannot be larger than an attachment: Vulkan lost the device; port 465, from rr6-nx). The same "
+                    "pixels. false: one framebuffer, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, const float color[4],
                   float depth, u32 stencil) {
   if (S4CaptureActive()) [[unlikely]]  // S4ep2-XBLA-nx: the frame captures
@@ -17943,7 +26160,14 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
     return;
   // banjo-nx (2026-10-21, internal resolution): colour and depth targets of different scales (the HUD's UI target with
   // the scene's depth, the post-processing buffers at 1x with it) cleared one at a time, each at its own scale.
-  if (t.depth && t.color_count && t.depth->scale != t.scale) {
+  // Port 465 (2026-12-01, from rr6-nx 2026-11-02; renut_clear_split_small_depth): also a depth target smaller than the
+  // colour target (Ridge Racer 6 clears its 1440x800 buffer, flags 0x3F, with the 1280x720 depth bound): a framebuffer's
+  // attachments cannot be smaller than it. Vulkan lost the device on that one; Direct3D 12 let it pass. One at a time,
+  // as here, is the same pixels on both.
+  static const bool split_small_depth = REXCVAR_GET(renut_clear_split_small_depth);
+  if (t.depth && t.color_count &&
+      (t.depth->scale != t.scale ||
+       (split_small_depth && (t.depth->width < t.width || t.depth->height < t.height)))) {
     Targets colors = t;
     colors.depth = nullptr;
     if (flags & 0xF)
@@ -18033,6 +26257,15 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
     const bool repeat = repeat_on && is_whole && c->clear_known && c->clear_generation == c->generation &&
                         c->clear_writes == c->writes && std::memcmp(c->clear_color, color, sizeof(c->clear_color)) == 0;
     ++c->writes;  // banjo-nx (banjo_renut_resolve_skip)
+    // Port 454 (2026-11-30): the token only with ssasr_handover_pingpong (the key; an A/B off half keeps its tokens):
+    // its readers (the cover proof, the take's strip compare) run only then, and PingPongClearToken searched up to
+    // 4,096 colours at every whole clear (a game fading its clear colour fills them). Off: no token, nothing read.
+    static const bool pp_tokens = SsasrPingPongKeyOn();
+    if (is_whole && pp_tokens) {  // ssasr-nx (2026-11-28, ssasr_handover_pingpong): the whole image this colour
+      c->pp_strip = PingPongClearToken(color);
+      c->pp_strip_rect = plume::RenderRect{};
+      c->pp_strip_writes = c->writes;
+    }
     NoteSiblingClear(*c, host_rect);  // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling)
     c->write_seq = ++g_surface_write_seq;  // sasrt-nx: the EDRAM depth restore
     g_blur_color_write_last = c->write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
@@ -18068,6 +26301,7 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
       }
     }
   }
+  EdramStencilNoteClearLocked(t, flags);  // port 550 (renut_edram_stencil): the EDRAM writes' order
   if (t.depth && (flags & 0x30)) {
     HostSurface *d = t.depth;
     const bool zc = (flags & 0x10) != 0, sc = (flags & 0x20) != 0;
@@ -18374,7 +26608,7 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   // stencil view (binding 1) as BOUND textures (tools/deko3d_glsl.py). Bindless, the multisampled fetch was one Ryujinx's
   // shader translator cannot follow ("Failed to find handle source for bindless access of type texture2DMS"): it read
   // 0, and Beautiful Katamari's depth of field, which reads this resolve of its 4x depth, blurred the whole scene.
-  if (variant == 1 && IsDeko3D()) {
+  if (variant == 1 && IsDeko3DSw()) {
     const uint32_t slots[2] = {source_slot, push.param1 != 0.0f ? push.sampler_index : source_slot};
     banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, slots, 2);
   }
@@ -18416,10 +26650,96 @@ REXCVAR_DEFINE_BOOL(ssasr_depth_slice_direct, true, "SSASR/GPU",
                     "301). false: the scratch and the copy")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 bool SsasrDepthSliceDirectOn() {
-  static const bool on = REXCVAR_GET(ssasr_depth_slice_direct) && IsDeko3D();
+  static const bool on = REXCVAR_GET(ssasr_depth_slice_direct) && IsDeko3DSw();
   return on && banjo::renut_gpu::g_ab_off_plain != 301;
 }
 uint64_t g_ssasr_slice_direct = 0;  // resolves drawn so (the slice log line)
+
+// ssasr-nx (2026-11-28, the user's GPU batch: "please do all three"; A/B 303): the post chain's ping-pong. The game runs
+// its post-processing in a 1280x736 EDRAM target (720 lines rounded up to its tiles), each pass a full-screen rectangle
+// resolved into a 1280x720 texture the next pass reads: 11 resolves a frame, 9 of them into the same texture, all drawn
+// (the colour hand-over wanted the destination as tall as the target). Now (deko3d):
+//   * such a resolve, the target's first rows into a destination as wide, is left in the target's image like any
+//     whole-target one, and the destination is sampled through the image's row alias (plume::Deko3DRowAlias: an image
+//     over the same memory with the destination's height, the same layout for those rows: the same texels);
+//   * the next draw into the target, when it provably writes every pixel of a rect (PingPongCoverLocked: an opaque
+//     full-viewport rectangle, nothing discarded, nothing tested), gives the image to the destination as a whole clear
+//     does, the target taking the destination's previous image; what that rect leaves (the 16 rows under 720 here) is
+//     copied into it from the image first, so every texel of the target is what it was.
+// The same texels everywhere; a resolve not drawn and a copy of 1280x16 in place of each 1280x720 one.
+// Off by default (2026-11-28, the corners' log): the nine passes of ps CA5502336441F260 are not full-screen but a
+// shrinking rectangle in the target's top-left corner (a downsample pyramid: half, a quarter ... of the width), each
+// followed by a whole 1280x720 resolve into the same texture, so no draw covers the resolved rect and the take never
+// happens (the resolve was drawn later after all). To be replaced by resolving only what changed since the last resolve
+// into the same texture.
+REXCVAR_DEFINE_BOOL(ssasr_handover_pingpong, false, "SSASR/GPU",
+                    "deko3d renderer: a colour resolve of a target's first rows into a destination as wide is left in the "
+                    "target's image (sampled through a row alias of it), and a draw into the target that writes every "
+                    "pixel of a rect gives the image to the destination, the rest copied (same texels; A/B 303). false: "
+                    "those resolves drawn")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool SsasrPingPongOn() {
+  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3DSw();
+  return on && banjo::renut_gpu::g_ab_off_plain != 303;
+}
+bool SsasrPingPongKeyOn() {  // port 454
+  static const bool on = REXCVAR_GET(ssasr_handover_pingpong) && IsDeko3DSw();
+  return on;
+}
+// ssasr-nx (2026-12-01, the shader-cost goal's batch 2; A/B 318): the ping-pong's row hand-over (above) for one
+// destination only, the texture the last present scanned out: the frame's last resolve, the UI target's first 720 of its
+// 736 rows into the 1280x720 front buffer, is left in the UI target's image and scanned out from its first rows
+// (FrontBufferImageLocked: the hand-over's row alias); the next frame's UI upscale writes the UI target whole
+// (HandOverBeforeWholeWriteLocked), so the front buffer takes the image as at a whole clear and the UI target another.
+// No copy of the frame. The same texels: a hand-over is drawn after all before anything else writes the target.
+REXCVAR_DEFINE_BOOL(ssasr_scanout_rows_handover, true, "SSASR/GPU",
+                    "deko3d renderer: the frame's last resolve, into a front buffer with fewer rows than the target, "
+                    "is left in the target's image and scanned out from its first rows (same texels; A/B 318). false: "
+                    "copied first")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// The textures the last presents scanned out (FrontBufferImageLocked), most recent first: a game with two front buffers
+// resolves each frame into the one not shown last.
+u32 g_scanout_va = 0;
+u32 g_scanout_vas[4] = {};
+void NoteScanOut(u32 va) {
+  g_scanout_va = va;
+  if (g_scanout_vas[0] == va)
+    return;
+  u32 i = 1;
+  while (i < 3 && g_scanout_vas[i] != va)
+    ++i;
+  for (; i > 0; --i)
+    g_scanout_vas[i] = g_scanout_vas[i - 1];
+  g_scanout_vas[0] = va;
+}
+bool SsasrScanoutRowsOn(u32 dest_va) {
+  static const bool on = REXCVAR_GET(ssasr_scanout_rows_handover) && IsDeko3DSw();
+  if (!on || dest_va == 0 || banjo::renut_gpu::g_ab_off_plain == 318 || banjo::renut_gpu::g_ab_off_plain == 327)
+    return false;
+  for (u32 va : g_scanout_vas)
+    if (va == dest_va)
+      return true;
+  return false;
+}
+// 0 resolves left in a taller target's image, 1 binds through a row alias, 2 images taken at a covering draw, 3 strips
+// copied, 4 handed targets drawn into by a draw not proven to cover (the resolve drawn after all), 5 no row alias.
+uint64_t g_pingpong[6] = {};
+uint64_t g_pingpong_strips_same = 0;  // takes whose images already held the same outside the rect (nothing copied)
+void PingPongReport() {
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next)
+    return;
+  next = now + std::chrono::seconds(10);
+  RGPU_INFO("[renut] post ping-pong (ssasr_handover_pingpong): {} resolves left in a taller target's image, {} binds "
+            "through its row alias, {} images taken at a covering draw ({} strips copied, {} takes needing none), {} "
+            "handed targets drawn into by a draw not proven to cover, {} without a row alias",
+            g_pingpong[0], g_pingpong[1], g_pingpong[2], g_pingpong[3], g_pingpong_strips_same, g_pingpong[4],
+            g_pingpong[5]);
+  RGPU_INFO("[renut] post ping-pong: covers refused by shader/targets {}, kill {}, alpha {}, depth {}, blend {}, clip {}, "
+            "position {}, stream {}, corners {}, viewport {}", g_pp_why[0], g_pp_why[1], g_pp_why[2], g_pp_why[3],
+            g_pp_why[4], g_pp_why[5], g_pp_why[6], g_pp_why[7], g_pp_why[8], g_pp_why[9]);
+}
 plume::RenderFramebuffer *DepthSliceFramebufferLocked(HostTexture &t, uint32_t slice) {
   if (!t.texture || !t.words || !t.words->texture || slice == 0 || slice >= t.depth)
     return nullptr;
@@ -18519,11 +26839,68 @@ void UnhandLocked(HostTexture &d) {
   if (!d.handed_from)
     return;
   BumpTextureBindings(d);  // banjo-nx (2026-10-27): its bindings' answer changes
-  if (d.handed_from->handed)
+  if (d.handed_from->handed) {
     --d.handed_from->handed;
+    ++g_handed_gen;  // pgr4-nx (A/B 533)
+  }
   d.handed_from = nullptr;
   std::erase(g_handed, &d);
 }
+
+// Port 466 (2026-12-01; the user: "harden them to fix the issue without turning the optimisation off by default"): the
+// colour hand-over made safe against a lost resolve. S4ep2-XBLA-nx (GitHub issue 1, its 1753fa18) turned the deko3d
+// resolve shortcuts off for its special-stage pause and results backgrounds, which were noise, solid green and black
+// blocks: every colour resolve of the pause's blur chain was left in its target's image (5 a frame), on a renderer
+// before the base's ports 279 and 281, which fixed two ways such a resolve is lost (several resolves taken at one whole
+// clear; the UI scale pass). A lost resolve is one whose target was written before it was drawn out
+// (MaterialiseLocked: "hand-over lost"): the destination then shows its own image, and a destination made for the
+// resolve has never been written: uninitialised memory, the noise and blocks. Two guards, both exact (a resolve drawn
+// gives the same texels as one left and drawn out later):
+//   renut_handover_quarantine: a target one of whose resolves was lost has its later resolves drawn for the rest of the
+//   run (HostSurface::handover_lost). Whatever wrote it unseen costs one frame, not every frame.
+//   renut_handover_seed_dest: a colour destination no resolve has written yet (HostTexture::handover_seeded) gets its
+//   first resolve drawn; after that a lost resolve shows the destination's last content, never memory nothing wrote.
+// renut_handover_test_lose (test only, 0 = off): every Nth colour resolve left in a target's image is marked lost on
+// purpose (the target's write count moved, as an unaccounted write would): the quarantine's own check.
+REXCVAR_DEFINE_BOOL(renut_handover_quarantine, true, "Renut",
+                    "deko3d renderer: a target one of whose resolves left in its image was lost (written before it was "
+                    "drawn out) has its later resolves drawn, not left, for the rest of the run (exact; port 466). "
+                    "false: left as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_handover_seed_dest, true, "Renut",
+                    "deko3d renderer: a colour resolve is left in its target's image only for a destination a resolve "
+                    "has written before; the first one is drawn, so a lost resolve never shows memory nothing wrote "
+                    "(exact; port 466). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(renut_handover_test_lose, 0, "Renut",
+                     "Test only (port 466): every Nth colour resolve left in a target's image is marked lost on purpose "
+                     "(the target's write count moved). 0: off. Never in a player's toml")
+    .range(0, 1 << 20)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+struct HandOverSafety {
+  uint64_t quarantined_targets = 0, drawn_quarantined = 0, drawn_seeding = 0, test_lost = 0;
+} g_hos;
+[[gnu::noinline]] void HandOverSafetyReport() {
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  if (const auto now = std::chrono::steady_clock::now(); now >= next) {
+    next = now + std::chrono::seconds(10);
+    RGPU_INFO("[renut] hand-over safety (port 466, so far): {} targets quarantined after a lost resolve, {} of their "
+              "resolves drawn since; {} first resolves into a new destination drawn (renut_handover_seed_dest); {} "
+              "marked lost by renut_handover_test_lose", g_hos.quarantined_targets, g_hos.drawn_quarantined,
+              g_hos.drawn_seeding, g_hos.test_lost);
+  }
+}
+
+// Port 703 (Street12-NX v0.91.0, 2026-12-05, "Codex's review", GPL-3.0): a failed draw-out of a resolve that is still in its
+// target's image (the target unchanged since) stays handed (colour or depth) or held, so the next try draws it again instead
+// of the destination being left with its older content. Nothing happens until a draw-out fails. OFF here: a destination that
+// can never be drawn would keep its target counted as holding it for good (and be tried at every materialise); the base's
+// own answer to a lost resolve is port 466's quarantine. For a port whose picture shows a stale destination after a failed draw.
+REXCVAR_DEFINE_BOOL(renut_handover_retry_failed, false, "Renut",
+                    "deko3d renderer: a draw-out of a resolve left in its target's image that failed stays pending, to be "
+                    "tried again at the next use of the destination (the target unchanged since); false: given up at the "
+                    "first failure, as before (port 466's quarantine then draws that target's later resolves)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // Draws the resolve left out into the destination's own targets, from where its content is.
 bool MaterialiseLocked(HostTexture &d, bool words) {
@@ -18536,11 +26913,34 @@ bool MaterialiseLocked(HostTexture &d, bool words) {
     UnhandLocked(d);
     if (same && DrawHandedResolveLocked(source, d, src, words)) {
       d.words_current = words;
+      d.handover_seeded = d.handover_seeded || d.handed_color;  // port 466: 'texture' written
       CountHanded(d, 3);
       CountHanded(d, g_materialise_cause);  // banjo-nx (2026-10-28, diagnostic)
       return true;
     }
+    if (same && source->texture) {  // port 703 (renut_handover_retry_failed): still the target's image, as left
+      static const bool retry = REXCVAR_GET(renut_handover_retry_failed);
+      if (retry) {
+        d.handed_from = source;
+        ++source->handed;
+        g_handed.push_back(&d);
+        BumpTextureBindings(d);
+      }
+    }
     CountHanded(d, 5);
+    // Port 466 (renut_handover_quarantine): this target's resolves are drawn from now on.
+    if (source->handover_lost++ == 0) {
+      static const bool quarantine = REXCVAR_GET(renut_handover_quarantine);
+      if (quarantine) {
+        ++g_hos.quarantined_targets;
+        static u32 logged = 0;
+        if (LogLimited(logged, 16))
+          RGPU_WARN("[renut] hand-over safety (port 466): target {:08X} {}x{} base {:03X} lost a {} resolve; its "
+                    "resolves are drawn from now on (renut_handover_quarantine)", source->guest_va, source->width,
+                    source->height, u32(source->color_info_word) & 0xFFF, d.handed_color ? "colour" : "depth");
+        HandOverSafetyReport();
+      }
+    }
     // banjo-nx (2026-11-24, diagnostic: N&B's lost colour resolves after the base's port 279): the first 48 named,
     // with what of the target changed since the resolve was left in its image, and the code asking.
     static u32 lost_logged = 0;
@@ -18576,6 +26976,9 @@ bool MaterialiseLocked(HostTexture &d, bool words) {
     CountHanded(d, 3);
     CountHanded(d, 4);
   } else {
+    static const bool retry = REXCVAR_GET(renut_handover_retry_failed);  // port 703
+    if (retry)
+      d.held_current = true;  // still the image's, for the next try
     CountHanded(d, 5);
   }
   return ok;
@@ -18646,19 +27049,76 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
                            bool words) {
   const bool whole = src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) &&
                      dest_x == 0 && dest_y == 0;
-  const bool kind_on = s->depth ? banjo::renut_gpu::DepthHandOverOn() && !words
-                                : banjo::renut_gpu::ColorHandOverOn() &&
-                                      (!banjo::renut_gpu::SmaaOn() ||  // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa)
+  // Port 541 (renut_handover_min_texels; wwe2k14-nx's wwe2k14_handover_min_texels): a colour destination of fewer texels
+  // is not handed over (copied, as before the hand-over). Covers the row hand-overs below too (they need kind_on).
+  static const int64_t min_texels = REXCVAR_GET(renut_handover_min_texels);
+  bool kind_on = s->depth ? banjo::renut_gpu::DepthHandOverOn() && !words
+                          : HandOverSizeEnough(d->width, d->height, min_texels) &&
+                                      banjo::renut_gpu::ColorHandOverOn() &&
+                                      (!(banjo::renut_gpu::SmaaOn() || banjo::renut_gpu::FxaaOn()) ||  // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa); pgr4-nx: FXAA too
                                        sasrt::gpu_round::On(sasrt::gpu_round::kHandoverSmaa)) &&
                                       ResolveCopyPossible(s, d) &&
                                       !(IsFixed16Surface(s) && banjo::renut_gpu::Fixed16ClampOn()) &&  // its resolve clamps
                                       !(S4ep2ResolveClamp7e3On() && S4ep2Is7e3Surface(s)) &&  // S4ep2-XBLA-nx: so does this
                                       !detail::ReadbackDestination(d);  // the CPU reads it (sasrt_renut_resolve_readback)
-  bool can = IsDeko3D() && kind_on && whole && s->texture &&
+  // Port 466: a target that lost one is drawn from now on (colour and depth); a colour destination no resolve has
+  // written yet is drawn once first.
+  if (kind_on) {
+    static const bool quarantine = REXCVAR_GET(renut_handover_quarantine), seed = REXCVAR_GET(renut_handover_seed_dest);
+    if (quarantine && s->handover_lost) [[unlikely]] {
+      kind_on = false;
+      ++g_hos.drawn_quarantined;
+      HandOverSafetyReport();
+    } else if (seed && !s->depth && !d->handover_seeded) [[unlikely]] {
+      kind_on = false;
+      ++g_hos.drawn_seeding;
+      HandOverSafetyReport();
+    }
+  }
+  bool can = IsDeko3DSw() && kind_on && whole && s->texture &&
              s->samples == plume::RenderSampleCount::COUNT_1 && d->width == s->width &&
              d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
              d->alloc_height == s->scale.Size(s->height) && d->dimension == TextureDimension::Tex2D &&
              !d->stacked && d->extra_levels == 0 && d->mip_levels == 1;
+  // ssasr-nx (2026-11-28, ssasr_handover_pingpong): a colour destination as wide as the target with fewer rows, the
+  // resolve its first rows to (0, 0): left in the image too, sampled through the image's row alias (DepthHandOverSlotLocked).
+  // ssasr-nx (2026-12-01, diagnostic: ssasr_scanout_rows_handover never took in batch 2's race 0): the first 8 colour
+  // resolves of a target's first rows into a destination as wide, with what the row hand-over compares.
+  if (!can && !s->depth && d->width == s->width && d->height < s->height) [[unlikely]] {
+    static u32 logged = 0;
+    if (LogLimited(logged, 8))
+      RGPU_INFO("[renut] row hand-over (diagnostic): {:08X} {}x{} -> {:08X} {}x{} (alloc {}x{}, scale {} / {}), src {},{}-{},{} "
+                "dest {},{}; scanned out {:08X} {:08X}; kind {} (colour hand-over {}, SMAA {}, copy {}, fixed16 {}, readback {}), "
+                "texture {}, samples {}, 2D {}, stacked {}, levels {}+{}, rows on {}",
+                s->guest_va, s->width, s->height, d->guest_va, d->width, d->height, d->alloc_width, d->alloc_height,
+                d->scale.Factor(), s->scale.Factor(), src.x1, src.y1, src.x2, src.y2, dest_x, dest_y, g_scanout_vas[0],
+                g_scanout_vas[1],
+                kind_on, banjo::renut_gpu::ColorHandOverOn(), banjo::renut_gpu::SmaaOn(), ResolveCopyPossible(s, d),
+                s->sasrt_fixed16, detail::ReadbackDestination(d), s->texture != nullptr, int(s->samples),
+                d->dimension == TextureDimension::Tex2D, d->stacked, d->mip_levels, d->extra_levels,
+                SsasrScanoutRowsOn(d->guest_va));
+  }
+  if (!can && !s->depth && kind_on && (SsasrPingPongOn() || SsasrScanoutRowsOn(d->guest_va)) && s->texture &&
+      s->samples == plume::RenderSampleCount::COUNT_1 &&
+      src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && src.y2 == int32_t(d->height) && dest_x == 0 &&
+      dest_y == 0 && d->width == s->width && d->height < s->height && d->scale == s->scale &&
+      d->alloc_width == s->scale.Size(s->width) && d->alloc_height == s->scale.Size(d->height) &&
+      d->dimension == TextureDimension::Tex2D && !d->stacked && d->extra_levels == 0 && d->mip_levels == 1) {
+#if defined(PLUME_DEKO3D)
+    if (plume::Deko3DRowAlias(s->texture.get(), d->alloc_height)) {
+      can = true;
+      ++g_pingpong[0];
+    } else {
+      ++g_pingpong[5];
+      static u32 no_alias_logged = 0;
+      if (LogLimited(no_alias_logged, 8))
+        RGPU_INFO("[renut] post ping-pong: no row alias of target {:08X} {}x{} (host {}x{}, format {}) for {:08X} {}x{}",
+                  s->guest_va, s->width, s->height, s->scale.Size(s->width), s->scale.Size(s->height), int(s->format),
+                  d->guest_va, d->alloc_width, d->alloc_height);
+    }
+#endif
+    PingPongReport();
+  }
   // blur-nx (2026-11-17): a resolve drawn from the view's sample grid is not left in the view's image (above). Looked at
   // only for a resolve that could be left there otherwise (the hand-over on: G1 with SMAA, or SMAA off).
   if (can && !s->depth && SampleGridResolveWantedLocked(s, d)) [[unlikely]] {
@@ -18708,10 +27168,21 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   d->handed_writes = s->writes;
   d->handed_color = !s->depth;
   ++s->handed;
+  ++g_handed_gen;  // pgr4-nx (A/B 533)
   g_handed.push_back(d);
   ++g_texture_epoch;
   BumpTextureBindings(*d);  // banjo-nx (2026-10-27)
   CountHanded(*d, 0);
+  // Port 466 (renut_handover_test_lose, test only): this one marked lost, as an unaccounted write of the target would.
+  static const uint32_t test_lose = uint32_t(REXCVAR_GET(renut_handover_test_lose));
+  if (test_lose && !s->depth) [[unlikely]] {
+    static uint64_t n = 0;
+    if (++n % test_lose == 0) {
+      ++s->writes;
+      ++g_hos.test_lost;
+      HandOverSafetyReport();
+    }
+  }
   return true;
 }
 
@@ -18731,7 +27202,18 @@ bool TakeImageLocked(HostTexture &d, HostSurface &s) {
   UnhandLocked(d);
   if (AsuraShadowDirtyRectOn())
     d.depth_resolved_clean = false;  // asura-nx
+  // ssasr-nx (2026-11-28, ssasr_handover_pingpong): the outside-the-rect tokens go with the images (the target's only if
+  // nothing unaccounted wrote it since it was set).
+  const uint64_t leaving = s.pp_strip_writes == s.writes ? s.pp_strip : 0;
+  const plume::RenderRect leaving_rect = s.pp_strip_rect;
+  const uint64_t coming = d.held->pp_strip;
+  const plume::RenderRect coming_rect = d.held->pp_strip_rect;
   SwapDepthImageLocked(s, *d.held);
+  d.held->pp_strip = leaving;
+  d.held->pp_strip_rect = leaving_rect;
+  s.pp_strip = coming;
+  s.pp_strip_rect = coming_rect;
+  s.pp_strip_writes = s.writes;
   d.held_current = true;
   ++g_texture_epoch;
   BumpTextureBindings(d);  // banjo-nx (2026-10-27)
@@ -18748,6 +27230,12 @@ void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect
   bool take = clear_rect && fills &&
               clear_rect->left <= 0 && clear_rect->top <= 0 && clear_rect->right >= int32_t(surface->width) &&
               clear_rect->bottom >= int32_t(surface->height);
+  // ssasr-nx (2026-11-28, ssasr_handover_pingpong): 'clear_rect' the rect a draw writes whole (PingPongCoverLocked, in
+  // guest pixels): the image is taken as at a whole clear, and what the rect leaves is copied into the target's new image
+  // from the taken one below.
+  const bool cover_draw = (clear_flags & kPingPongCoverFlag) != 0 && clear_rect && !surface->depth;
+  if (cover_draw && fills)
+    take = true;
   std::vector<HostTexture *> holders;
   for (HostTexture *d : g_handed)
     if (d->handed_from == surface)
@@ -18789,8 +27277,49 @@ void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect
   for (HostTexture *d : holders)
     if (d != taker)
       MaterialiseLocked(*d, false);
-  if (taker && !TakeImageLocked(*taker, *surface))
+  if (taker && !TakeImageLocked(*taker, *surface)) {
     MaterialiseLocked(*taker, false);
+  } else if (taker && cover_draw && taker->held && taker->held->texture && surface->texture) {
+    // ssasr-nx (2026-11-28, ssasr_handover_pingpong): the target's pixels outside the drawn rect, from the image it gave.
+    ++g_pingpong[2];
+    const int32_t w = int32_t(surface->scale.Size(surface->width)), h = int32_t(surface->scale.Size(surface->height));
+    const plume::RenderRect c = ScaleRect(*clear_rect, surface->scale);
+    const int32_t cl = std::clamp(c.left, 0, w), cr = std::clamp(c.right, cl, w);
+    const int32_t ct = std::clamp(c.top, 0, h), cb = std::clamp(c.bottom, ct, h);
+    const plume::RenderBox strips[4] = {plume::RenderBox(0, 0, w, ct), plume::RenderBox(0, cb, w, h),
+                                        plume::RenderBox(0, ct, cl, cb), plume::RenderBox(cr, ct, w, cb)};
+    bool any = false;
+    for (const plume::RenderBox &b : strips)
+      any = any || (b.right > b.left && b.bottom > b.top);
+    // Both images known to hold the same outside the rect (the same whole clear's colour, written since only inside
+    // proven covers within the rect): nothing to copy.
+    const DepthImage &gave = *taker->held;
+    const bool same = surface->pp_strip != 0 && surface->pp_strip == gave.pp_strip &&
+                      PingPongWithin(surface->pp_strip_rect, *clear_rect) && PingPongWithin(gave.pp_strip_rect, *clear_rect);
+    if (any && same) {
+      any = false;
+      ++g_pingpong_strips_same;
+    } else if (any) {
+      surface->pp_strip = PingPongWithin(gave.pp_strip_rect, *clear_rect) ? gave.pp_strip : 0;
+      surface->pp_strip_rect = *clear_rect;
+      surface->pp_strip_writes = surface->writes;
+    }
+    if (any) {
+      plume::RenderCommandList *cmd = State().command_list;
+      TransitionDepthImageLocked(*taker->held, plume::RenderTextureLayout::COPY_SOURCE);
+      TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_DEST);
+      for (const plume::RenderBox &b : strips) {
+        if (b.right <= b.left || b.bottom <= b.top)
+          continue;
+        cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(surface->texture.get()),
+                               plume::RenderTextureCopyLocation::Subresource(taker->held->texture.get()),
+                               uint32_t(b.left), uint32_t(b.top), 0, &b);
+        ++g_pingpong[3];
+      }
+      TransitionDepthImageLocked(*taker->held, plume::RenderTextureLayout::SHADER_READ);
+      g_bound.framebuffer = nullptr;  // the target is bound again for the draw
+    }
+  }
 }
 
 // banjo-nx (2026-10-18, banjo_deko3d_draw_resolves): a single-sampled colour resolve drawn into the destination
@@ -18980,11 +27509,132 @@ bool S4ep2Resolve7e3Locked(HostSurface *surface, HostTexture *dest, const plume:
 
 // sasrt-nx (2026-10-20): the EDRAM depth restore (see DepthRestoreSourceLocked): the depth of 'depth' from the words 'color'
 // holds over the same EDRAM, its stencil 0 (a game's restore copies a depth whose stencil it cleared).
+// Port 426 (2026-11-30; Theft4-NX's U7, 1846a14): Zcull dropped after the restore's depth pass.
+REXCVAR_DEFINE_BOOL(renut_restore_zcull_drop, true, "Renut",
+                    "deko3d: after the EDRAM depth restore (a pixel shader writes the depth), the depth target's Zcull "
+                    "data is dropped, as after a copy into it: Zcull kept describing the depth cleared just before and "
+                    "could cull the draws that test the restored depth (Theft4-NX: GTA IV's light volumes). false: kept, "
+                    "as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 595 (2026-12-08; Theft4-NX's U35, 94d462b, its t4_restore_clear_skip): see ClearTargetsLocked.
+REXCVAR_DEFINE_BOOL(renut_restore_clear_skip, true, "Renut",
+                    "The EDRAM depth restore (sasrt_renut_depth_restore) is left out before a clear of the depth target's "
+                    "depth and stencil with no colour target that covers the whole target (every pixel it would write "
+                    "is overwritten; the colour counts as restored from). false: drawn first, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_restore_clear_skips = 0;  // port 595
+// Port 608 (2026-12-08; kanelynch-nx's kanelynch_clear_viewport_screen, 6e253a1): see ClearTargetsLocked.
+REXCVAR_DEFINE_BOOL(renut_clear_viewport_past_tile, true, "Renut",
+                    "A clear's viewport that ends past the edge of the target's tile-sized surface (wider than the "
+                    "tile: already in the target's coordinates, a split screen's view) is kept; only one ending at the "
+                    "tile's edge is taken as the whole target (Kane & Lynch's co-op: the right half black). false: any "
+                    "viewport reaching the tile's edge clears the whole target, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 428 (2026-11-30; Theft4-NX's 00683a5 / U5b): the half-tile swap in guest pixels.
+REXCVAR_DEFINE_BOOL(renut_restore_guest_tiles, true, "Renut",
+                    "The EDRAM depth restore swaps the two halves of each 80-pixel tile column in guest pixels, at any "
+                    "render scale (shaders/host/depth_restore_ps.hlsl SwapHalfTile): at another scale host-pixel "
+                    "arithmetic swapped the wrong columns. The same at scale 1. false: host pixels, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 442 (2026-11-30; Theft4-NX's U13 / U16, its old renderer's 6921903; the audit's D3 + D4): the restore's stencil.
+REXCVAR_DEFINE_BOOL(renut_restore_stencil, false, "Renut",
+                    "The EDRAM depth restore (sasrt_renut_depth_restore) also restores the stencil from the colour "
+                    "words' low byte, as the Xbox 360's EDRAM holds it (depth 24 bits, stencil 8): eight full-screen "
+                    "passes after the depth's, one a bit (Theft4-NX: GTA IV's lighting tests that stencil; ~12.8 ms a "
+                    "restore on its console). Closer to the 360, but costly, so off. false: the stencil 0, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 442: the host depth formats that carry a stencil.
+bool RestoreFormatHasStencil(plume::RenderFormat format) {
+  return format == plume::RenderFormat::D24_UNORM_S8_UINT || format == plume::RenderFormat::D32_FLOAT_S8_UINT;
+}
+
+// Port 442 (renut_restore_stencil): after the restore's depth pass, over the stencil its clear set to 0, one pass a bit:
+// the pixels whose word has the bit set write it (reference 0xFF, write mask that bit, REPLACE; depth test ALWAYS, depth
+// writes off; the shader discards where the bit is clear, g_Push.param1 -1 to -8). All eight pipelines are made before
+// the first pass, so a pipeline that cannot be made leaves the stencil 0 (as before) instead of half restored. True when
+// drawn.
+bool RestoreStencilFromWordsLocked(plume::RenderCommandList *cmd, plume::RenderShader *ps, plume::RenderFormat format,
+                                   UtilityPush push) {
+  auto &s = State();
+  if (!ps || !s.present_vs || !RestoreFormatHasStencil(format))
+    return false;
+  struct StencilEntry {
+    plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
+    std::unique_ptr<plume::RenderPipeline> bits[8];
+    bool failed = false;
+  };
+  static StencilEntry entries[4];
+  StencilEntry *entry = nullptr;
+  for (StencilEntry &e : entries) {
+    if (e.format == format || e.format == plume::RenderFormat::UNKNOWN) {
+      e.format = format;
+      entry = &e;
+      break;
+    }
+  }
+  if (!entry || entry->failed) {
+    static bool said = false;
+    if (!said) {
+      said = true;
+      RGPU_WARN("[renut] EDRAM depth restore: no stencil pipelines for depth format {} ({}): the stencil stays 0",
+                uint32_t(format), entry ? "they could not be made" : "four formats are held already");
+    }
+    return false;
+  }
+  for (uint32_t bit = 0; bit < 8; ++bit) {
+    std::unique_ptr<plume::RenderPipeline> &p = entry->bits[bit];
+    if (p)
+      continue;
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = ps;
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 0;
+    desc.depthTargetFormat = format;
+    desc.depthEnabled = true;
+    desc.depthWriteEnabled = false;
+    desc.depthFunction = plume::RenderComparisonFunction::ALWAYS;
+    desc.stencilEnabled = true;
+    desc.stencilReadMask = 0xFF;
+    desc.stencilWriteMask = 1u << bit;
+    desc.stencilReference = 0xFF;
+    plume::RenderStencilFaceDesc face;
+    face.compareFunction = plume::RenderComparisonFunction::ALWAYS;
+    face.passOp = plume::RenderStencilOp::REPLACE;
+    face.depthFailOp = plume::RenderStencilOp::REPLACE;
+    face.failOp = plume::RenderStencilOp::KEEP;
+    desc.stencilFrontFace = face;
+    desc.stencilBackFace = face;
+    p = s.device->createGraphicsPipeline(desc);
+    if (!p) {
+      entry->failed = true;
+      RGPU_WARN("[renut] EDRAM depth restore: the stencil pipeline of bit {} (depth format {}) could not be made: the "
+                "stencil stays 0", bit, uint32_t(format));
+      return false;
+    }
+    p->setName("renut depth restore stencil");
+  }
+  for (uint32_t bit = 0; bit < 8; ++bit) {
+    cmd->setPipeline(entry->bits[bit].get());
+    push.param1 = -float(bit + 1);
+    cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    cmd->drawInstanced(3, 1, 0, 0);
+  }
+  return true;
+}
+
 bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
   auto &s = State();
   // renut-ultimate: a resolve handed over in this target's image is drawn out first; the restore writes the image.
   if (depth->handed)
     DepthHandOverBeforeBindLocked(depth, nullptr, 0);
+  // ssasr-nx (2026-12-01, ssasr_ui_depth_partial): the restore writes the image through its own framebuffer: the UI depth
+  // target filled whole first (a part filled later would write over what the restore leaves).
+  if (g_uip.active && depth == g_uip.ui) [[unlikely]]
+    UiDepthCompleteLocked();
   static std::unique_ptr<plume::RenderShader> ps;
   static bool ps_tried = false;
   if (!ps_tried) {
@@ -19056,11 +27706,45 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
   cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
   UtilityPush push{};
   push.scale[0] = push.scale[1] = 1.0f;
+  // Port 428 (renut_restore_guest_tiles): the depth target's render scale, so the shader swaps the tile halves in guest
+  // pixels (present_vs uses the scale only for a uv this shader does not read). The colour target is read at the depth
+  // target's host pixels, so both are expected at one scale; otherwise said once.
+  static const bool guest_tiles = REXCVAR_GET(renut_restore_guest_tiles);
+  if (guest_tiles) {
+    push.scale[0] = push.scale[1] = depth->scale.Factor();
+    if (!(color->scale == depth->scale)) {
+      static bool said = false;
+      if (!said) {
+        said = true;
+        RGPU_WARN("[renut] EDRAM depth restore: the colour target's render scale {} is not the depth target's {} "
+                  "(renut_restore_guest_tiles: the depth's taken)", color->scale.Factor(), depth->scale.Factor());
+      }
+    }
+  }
   push.texture_index = slot;
   push.sampler_index = kPointClampSamplerSlot;
   push.param0 = GpuTextureFormat(depth->format_word & 0x3F) == GpuTextureFormat::Fmt24_8_Float ? 1.0f : 0.0f;
   cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
   cmd->drawInstanced(3, 1, 0, 0);
+  // Port 442 (renut_restore_stencil, off): the stencil from the words, before the Zcull drop below (Zcull's stencil part
+  // does not see these passes either); with the count line (Theft4-NX's D4) every 2,000 restores.
+  static const bool restore_stencil = REXCVAR_GET(renut_restore_stencil);
+  if (restore_stencil) {
+    static uint64_t restores = 0, with_stencil = 0;
+    if (RestoreStencilFromWordsLocked(cmd, ps.get(), depth->format, push))
+      ++with_stencil;
+    if (++restores % 2000 == 1)
+      RGPU_INFO("[renut] EDRAM depth restores: {}, {} with the stencil from the words (renut_restore_stencil)", restores,
+                with_stencil);
+  }
+#if defined(PLUME_DEKO3D)
+  // Port 426 (renut_restore_zcull_drop; Theft4-NX's U7, on its console since run 70): the depth came from the pixel
+  // shader, which Zcull never sees; it kept describing the depth cleared above, and GTA IV's lighting tests this depth
+  // right after. Dropped, as plume does after a copy into a depth target; through the command stage when it is on.
+  static const bool zcull_drop = REXCVAR_GET(renut_restore_zcull_drop);
+  if (zcull_drop && IsDeko3DSw())
+    banjo::renut_gpu::record::InvalidateZcull(cmd);
+#endif
   ++depth->writes;
   depth->write_seq = ++g_surface_write_seq;
   if (AsuraShadowDirtyRectOn())
@@ -19073,11 +27757,15 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color) {
   return true;
 }
 
+static bool ResolveCopyFormatExact(plume::RenderFormat format);
 bool ResolveCopyPossible(const HostSurface *surface, const HostTexture *dest) {
   if (!State().resolve_copy_ps || !dest->texture || !dest->render_target || dest->host_format != surface->format ||
       dest->dimension != TextureDimension::Tex2D || dest->stacked)
     return false;
-  switch (surface->format) {  // formats a texel load gives back exactly when written as a colour
+  return ResolveCopyFormatExact(surface->format);
+}
+static bool ResolveCopyFormatExact(plume::RenderFormat format) {
+  switch (format) {  // formats a texel load gives back exactly when written as a colour
   case plume::RenderFormat::R8G8B8A8_UNORM:
   case plume::RenderFormat::B8G8R8A8_UNORM:
   case plume::RenderFormat::R16G16B16A16_UNORM:
@@ -19172,8 +27860,11 @@ bool DrawSampleGridResolveLocked(HostSurface *grid, HostTexture *dest, const plu
 // when not converting).
 // renut-ultimate (2026-11-13, sasrt-nx's sasrt_gpu_diag_resolve_split): 'split_surface', DrawResolveCopy's source with
 // the split diagnostic on (its parts 1 and 2 are marked here, part 0 there); null for none (the staging sources).
+// pgr3-nx (2026-12-02, pgr3_resolve_layer_draw): 'layer_framebuffer', a framebuffer over one layer of dest (a cube face)
+// to draw into instead of dest->copy_framebuffer; null for dest's own.
 bool DrawCopyFromSlotLocked(uint32_t source_slot, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
-                            uint32_t host_y, float color_scale, const HostSurface *split_surface = nullptr) {
+                            uint32_t host_y, float color_scale, const HostSurface *split_surface = nullptr,
+                            plume::RenderFramebuffer *layer_framebuffer = nullptr) {
   auto &s = State();
   if (source_slot == kInvalidDescriptor || !s.resolve_copy_ps || !dest->texture || !dest->render_target)
     return false;
@@ -19194,7 +27885,7 @@ bool DrawCopyFromSlotLocked(uint32_t source_slot, HostTexture *dest, const plume
       return false;
     pipeline->setName("renut resolve copy");
   }
-  if (!dest->copy_framebuffer) {
+  if (!layer_framebuffer && !dest->copy_framebuffer) {
     const plume::RenderTexture *targets[] = {dest->texture.get()};
     dest->copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
     if (!dest->copy_framebuffer)
@@ -19208,7 +27899,7 @@ bool DrawCopyFromSlotLocked(uint32_t source_slot, HostTexture *dest, const plume
     gpu_profile::Mark(s, SasrtResolvePartLabel(surface, 1));
     gpu_profile::CountDraw(s, SasrtResolvePartLabel(surface, 1));  // its resolves a frame
   }
-  cmd->setFramebuffer(dest->copy_framebuffer.get());
+  cmd->setFramebuffer(layer_framebuffer ? layer_framebuffer : dest->copy_framebuffer.get());
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
   cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
                                      int32_t(host_y) + (rect.bottom - rect.top)));
@@ -19309,6 +28000,215 @@ bool DrawResolveCopy(HostSurface *surface, HostTexture *dest, const plume::Rende
     gpu_profile::Mark(s, SasrtResolvePartLabel(surface, 0));
   TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
   return DrawCopyFromSlotLocked(source_slot, dest, rect, host_x, host_y, color_scale, split ? surface : nullptr);
+}
+
+// pgr3-nx (2026-12-02, pgr3_resolve_layer_draw; the GPU block): a colour resolve into a face of a cube destination drawn
+// into that face (DrawCopyFromSlotLocked through a framebuffer over the one layer), as DrawResolveCopy draws a 2D one,
+// instead of copied by the copy engine. PGR3 renders its reflection cube every frame as six 256x256 RGBA16F faces into
+// one target, each resolved into its face and cleared (resolve flags 0x300). The copy engine's copy took a full GPU
+// wait before it, one after (its texture cache invalidate) and one before the clear that follows: 18 full waits a frame
+// in the London grid's frame capture (con40), "resolves | colour 256x256 format 10 and clear" 0.54 ms a frame. The draw
+// needs only the fragment barriers of a render-to-texture pass. Same texels: the copy shader's texel load and colour
+// write give every format of ResolveCopyFormatExact back bit for bit (the 2D resolves' own path since 2026-10-18).
+// Only a single-level cube destination of the target's host format, single-sampled, no exponent bias; anything else is
+// copied as before. false: copied as before. Read at start. In-run A/B: banjo_renut_ab_target = 401.
+REXCVAR_DEFINE_BOOL(pgr3_resolve_layer_draw, true, "PGR3/GPU",
+                    "Renut's renderer on deko3d: a colour resolve into a cube face is drawn into the face, as the 2D "
+                    "resolves are, instead of copied by the copy engine (which waits for the whole GPU three times a "
+                    "face). Same texels. false: copied as before. Read at start")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_pgr3_layer_draws = 0;
+// pgr4-nx (2026-12-11, the user: "work on reducing the MSAA ms resolves by as much as possible make sure pixel
+// identical"): a whole multisampled colour resolve into a layer of a cube or array resolved straight into that layer on
+// deko3d (ResolveTargetsLockedImpl, plume::Deko3DResolveLayer) instead of into a staging image and copied in. Same
+// texels. false: through the staging image as before. Read at start.
+REXCVAR_DEFINE_BOOL(renut_ms_layer_resolve, true, "PGR4/GPU",
+                    "Renut's renderer on deko3d: a whole multisampled colour resolve into a cube face (PGR4's "
+                    "reflection cube with MSAA) resolved straight into the face, not into a staging image then copied "
+                    "in by the copy engine. Same texels. false: the staging image and the copy. Read at start")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+bool MsLayerResolveOn() {
+  static const bool on = REXCVAR_GET(renut_ms_layer_resolve);
+  return on;
+}
+uint64_t g_ms_layer_resolves = 0;
+// Port 752 (Project G.E.C.K., robzilla10001, with its author's permission; its fo3_draw_ms_resolve of 2026-11-07): a 2x
+// or 4x multisampled colour resolve as a draw that averages the samples (shaders/host/resolve_ms*_ps.hlsl) instead of
+// deko3d's 2D-engine resolve, which has the whole GPU idle before and after it (plume_deko3d_commands.cpp
+// resolveTextureRegion): a draw is ordered like any other. The Xenos resolve averages too; whether every bit is the 2D
+// engine's is what renut_ms_resolve_draw_check says. Off (so is G.E.C.K.'s): no console measurement yet. A/B 613.
+REXCVAR_DEFINE_BOOL(renut_ms_resolve_draw, false, "Renut",
+                    "deko3d: a multisampled (2x, 4x) colour resolve is drawn, averaging the samples, instead of made by "
+                    "the 2D engine, which waits for the whole GPU before and after. In-run A/B: banjo_renut_ab_target = "
+                    "613. false: the 2D engine, as before. Read at start")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(renut_ms_resolve_draw_check, false, "Renut",
+                    "Diagnostic, with renut_ms_resolve_draw: every 10 s one RGBA8 resolve is made both ways and compared "
+                    "texel by texel (the log's [renut] multisampled resolve check). Waits for the GPU")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+bool MsResolveDrawOn() {
+  static const bool on = REXCVAR_GET(renut_ms_resolve_draw) && IsDeko3DSw();
+  return on && banjo::renut_gpu::g_ab_off_plain != 613;
+}
+bool DrawMsResolveLocked(HostSurface *surface, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
+                         uint32_t host_y) {
+#if defined(PLUME_DEKO3D)
+  auto &s = State();
+  const bool two = surface->samples == plume::RenderSampleCount::COUNT_2;
+  plume::RenderShader *const ps = s.resolve_ms_ps[two ? 0 : 1].get();
+  const plume::RenderFormat format = surface->format;
+  if (!ps || !s.present_vs || (!two && surface->samples != plume::RenderSampleCount::COUNT_4) || !dest->texture ||
+      !dest->render_target || dest->host_format != format || dest->dimension != TextureDimension::Tex2D || dest->stacked ||
+      dest->has_stacked_alias || dest->extra_levels != 0 ||
+      (format != plume::RenderFormat::R8G8B8A8_UNORM && format != plume::RenderFormat::B8G8R8A8_UNORM &&
+       format != plume::RenderFormat::R10G10B10A2_UNORM && format != plume::RenderFormat::R16G16B16A16_FLOAT &&
+       format != plume::RenderFormat::R11G11B10_FLOAT))
+    return false;
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  if (source_slot == kInvalidDescriptor)
+    return false;
+  auto &pipeline = s.resolve_ms_pipelines[uint32_t(format) << 1 | uint32_t(two)];
+  if (!pipeline) {
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = ps;
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    pipeline = s.device->createGraphicsPipeline(desc);
+    if (!pipeline)
+      return false;
+    pipeline->setName("renut multisampled resolve");
+  }
+  if (!dest->copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {dest->texture.get()};
+    dest->copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+    if (!dest->copy_framebuffer)
+      return false;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(dest->copy_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
+  cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
+                                     int32_t(host_y) + (rect.bottom - rect.top)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = push.scale[1] = 1.0f;
+  push.translate[0] = float(rect.left - int32_t(host_x));
+  push.translate[1] = float(rect.top - int32_t(host_y));
+  push.texture_index = source_slot;
+  push.sampler_index = kPointClampSamplerSlot;
+  // A multisampled texture of a host shader is a bound one on deko3d (tools/deko3d_glsl.py, as the depth resolve's).
+  const uint32_t slots[1] = {source_slot};
+  banjo::renut_gpu::record::BindFragmentTextures(cmd, 0, slots, 1);
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  banjo::renut_gpu::CountDrawnResolve();
+  static uint32_t logged = 0;
+  if (LogLimited(logged, 4))
+    RGPU_INFO("[renut] multisampled resolve of {:08X} ({}x{}, {}x, format {}) drawn (renut_ms_resolve_draw)",
+              surface->guest_va, surface->width, surface->height, two ? 2 : 4, uint32_t(format));
+  // The draw path binds its own layout, pipeline, targets and viewport again.
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  return true;
+#else
+  (void)surface, (void)dest, (void)rect, (void)host_x, (void)host_y;
+  return false;
+#endif
+}
+bool MsResolveCheckDue(const HostTexture *dest) {
+  static const bool on = REXCVAR_GET(renut_ms_resolve_draw_check);
+  if (!on || !dest->gpu_written ||
+      (dest->host_format != plume::RenderFormat::R8G8B8A8_UNORM && dest->host_format != plume::RenderFormat::B8G8R8A8_UNORM))
+    return false;
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next)
+    return false;
+  next = now + std::chrono::seconds(10);
+  return true;
+}
+void ReportMsResolveCheck(const HostSurface *surface, const std::vector<u32> &drawn, const std::vector<u32> &blit) {
+  uint64_t differ = 0;
+  u32 most = 0, colours = 0, last = 0;
+  for (size_t i = 0; i < drawn.size() && i < blit.size(); ++i) {
+    colours += drawn[i] != last;  // (not one flat colour: that compares nothing)
+    last = drawn[i];
+    if (drawn[i] == blit[i])
+      continue;
+    ++differ;
+    for (u32 c = 0; c < 32; c += 8) {
+      const int a = int((drawn[i] >> c) & 0xFF), b = int((blit[i] >> c) & 0xFF);
+      most = std::max(most, u32(std::abs(a - b)));
+    }
+  }
+  RGPU_INFO("[renut] multisampled resolve check: {} of {} texels of {}x{} ({}x) differ from the 2D engine's, by {} of 255 "
+            "at most; {} changes of colour along the rows", differ, drawn.size(), surface->width, surface->height,
+            uint32_t(surface->samples), most, colours);
+}
+bool DrawResolveLayerCopyLocked(HostSurface *surface, HostTexture *dest, uint32_t slice, const plume::RenderRect &rect,
+                                uint32_t host_x, uint32_t host_y) {
+  static const bool on = REXCVAR_GET(pgr3_resolve_layer_draw);
+  if (!on || !IsDeko3DSw() || banjo::renut_gpu::g_ab_off_plain == 401)  // A/B 401: copied in the off half
+    return false;
+  auto &s = State();
+  if (!s.resolve_copy_ps || surface->samples != plume::RenderSampleCount::COUNT_1 || !dest->texture ||
+      !dest->render_target || dest->host_format != surface->format || dest->dimension != TextureDimension::Cube ||
+      dest->stacked || dest->has_stacked_alias || dest->mip_levels != 1 || dest->extra_levels != 0 ||
+      slice >= dest->depth || !ResolveCopyFormatExact(surface->format))
+    return false;
+  const uint32_t layers = dest->depth;
+  if (dest->stacked_layer_framebuffers.size() < layers) {
+    dest->stacked_layer_views.reserve(layers);
+    dest->stacked_layer_framebuffers.reserve(layers);
+    for (uint32_t z = uint32_t(dest->stacked_layer_framebuffers.size()); z < layers; ++z) {
+      plume::RenderTextureViewDesc vd = plume::RenderTextureViewDesc::Texture2D(dest->host_format);
+      vd.mipSlice = 0;
+      vd.mipLevels = 1;
+      vd.arrayIndex = z;
+      vd.arraySize = 1;
+      auto lv = dest->texture->createTextureView(vd);
+      if (!lv)
+        return false;
+      const plume::RenderTexture *att = dest->texture.get();
+      const plume::RenderTextureView *att_view = lv.get();
+      plume::RenderFramebufferDesc fbd(&att, 1);
+      fbd.colorAttachmentViews = &att_view;
+      auto fb = s.device->createFramebuffer(fbd);
+      if (!fb) {
+        Video::RetireLocked(std::move(lv));
+        return false;
+      }
+      dest->stacked_layer_views.push_back(std::move(lv));
+      dest->stacked_layer_framebuffers.push_back(std::move(fb));
+    }
+  }
+  const uint32_t source_slot = SurfaceSampleSlotLocked(surface);
+  if (source_slot == kInvalidDescriptor)
+    return false;
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
+  if (!DrawCopyFromSlotLocked(source_slot, dest, rect, host_x, host_y, 1.0f, nullptr,
+                              dest->stacked_layer_framebuffers[slice].get()))
+    return false;
+  ++g_pgr3_layer_draws;
+  static uint32_t logged = 0;
+  if (LogLimited(logged, 2))
+    RGPU_INFO("[renut] colour resolve of {:08X} ({}x{}) into face {} of cube {:08X} drawn into the face "
+              "(pgr3_resolve_layer_draw; {} so far)",
+              surface->guest_va, surface->width, surface->height, slice, dest->guest_va, g_pgr3_layer_draws);
+  return true;
 }
 
 // halo3-nx (2026-11-03): a resolve about to read 'surface', when another format's target over the same EDRAM view was drawn to
@@ -19604,6 +28504,114 @@ void SyncColorViewLocked(HostSurface *surface) {
     SyncColorViewHalo3Locked(surface);
 }
 
+// Port 507 (Gears-NX's gears_fused_fp10_resolve of 2026-11-20, as dmc_devil-nx v1.0.1 (546fed5) carries it; base row
+// 395 had left it out as near-exact). A resolve of a 2_10_10_10 view (AS_16, 0x36) whose 2_10_10_10_FLOAT (7e3, 0x3F)
+// view over the same EDRAM was drawn after it: the 7e3 words encoded from that view straight into the destination in
+// one draw (view_fp10_encode_ps, times the resolve's exponent scale), instead of the view carried into the 2_10_10_10
+// target and then resolved. Near-exact: the carried target held the 10-bit words exactly, but its 2-bit alpha was
+// quantised there and here it is the 7e3 view's alpha times the scale. Off: as before.
+REXCVAR_DEFINE_BOOL(gears_fused_fp10_resolve, false, "Banjo/Renut",
+                    "Gears-NX / dmc_devil-nx: a resolve of a 2_10_10_10 view whose 7e3 view was drawn after it encodes "
+                    "the 7e3 words straight into the destination in one draw (no view carry first). Near-exact (the "
+                    "alpha is not quantised to 2 bits first); off: carried, then resolved, as before")
+    .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
+inline bool GearsFusedFp10On() {
+  static const bool on = REXCVAR_GET(gears_fused_fp10_resolve);
+  return on;
+}
+
+// The 7e3 view to encode from, or null (then the view is carried as before). Only a whole single-sampled 2D level 0
+// destination, a source not handed over, a 7e3 view of the same scale at least as large, written after the source.
+HostSurface *FusedEncodeSourceLocked(HostSurface *surface, const HostTexture *dest, uint32_t dest_level,
+                                     uint32_t dest_slice) {
+  auto &s = State();
+  if (!GearsFusedFp10On() || dest_level != 0 || dest_slice != 0 || !s.view_fp10_encode_ps || !dest || !dest->texture ||
+      !dest->render_target || dest->dimension != TextureDimension::Tex2D || dest->stacked || surface->handed ||
+      surface->samples != plume::RenderSampleCount::COUNT_1)
+    return nullptr;
+  constexpr u32 kFormat2_10_10_10_Float_Edram = 0x3F, kFormat2_10_10_10_As_16 = 0x36;
+  if ((surface->format_word & 0x3F) != kFormat2_10_10_10_As_16)
+    return nullptr;
+  static std::vector<HostSurface *> aliases;
+  ColorAliasesLocked(surface, aliases);
+  HostSurface *latest = nullptr;
+  for (HostSurface *alias : aliases) {
+    if (alias && alias->write_seq > surface->write_seq && (!latest || alias->write_seq > latest->write_seq))
+      latest = alias;
+  }
+  if (!latest || (surface->synced_view == latest && surface->synced_writes == latest->writes))
+    return nullptr;
+  if ((latest->format_word & 0x3F) != kFormat2_10_10_10_Float_Edram || !latest->texture ||
+      latest->samples != plume::RenderSampleCount::COUNT_1 || latest->scale.Factor() != surface->scale.Factor() ||
+      latest->width < surface->width || latest->height < surface->height)
+    return nullptr;
+  return latest;
+}
+
+// The encode into the destination; false (nothing drawn) when a pipeline, framebuffer or descriptor cannot be had: the
+// caller then carries the view and resolves as before.
+bool DrawFusedEncodeResolveLocked(HostSurface *latest, HostTexture *dest, const plume::RenderRect &rect, uint32_t host_x,
+                                  uint32_t host_y, float exp_scale) {
+  auto &s = State();
+  const uint32_t source_slot = SurfaceSampleSlotLocked(latest);
+  if (source_slot == kInvalidDescriptor)
+    return false;
+  auto &pipeline = s.view_fp10_encode_pipelines[uint32_t(dest->host_format)];
+  if (!pipeline) {
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = s.present_vs.get();
+    desc.pixelShader = s.view_fp10_encode_ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = dest->host_format;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    pipeline = s.device->createGraphicsPipeline(desc);
+    if (!pipeline)
+      return false;
+    pipeline->setName("renut view fp10 encode");
+  }
+  if (!dest->copy_framebuffer) {
+    const plume::RenderTexture *targets[] = {dest->texture.get()};
+    dest->copy_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+    if (!dest->copy_framebuffer)
+      return false;
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(latest, plume::RenderTextureLayout::SHADER_READ);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(dest->copy_framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(dest->alloc_width), float(dest->alloc_height)));
+  cmd->setScissors(plume::RenderRect(int32_t(host_x), int32_t(host_y), int32_t(host_x) + (rect.right - rect.left),
+                                     int32_t(host_y) + (rect.bottom - rect.top)));
+  cmd->setGraphicsPipelineLayout(s.utility_layout.get());
+  cmd->setPipeline(pipeline.get());
+  cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
+  cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
+  UtilityPush push{};
+  push.scale[0] = exp_scale;  // view_fp10_encode_ps: the resolve's exponent scale (1 for the view carries)
+  push.scale[1] = 1.0f;
+  push.translate[0] = float(rect.left - int32_t(host_x));
+  push.translate[1] = float(rect.top - int32_t(host_y));
+  push.texture_index = source_slot;
+  push.sampler_index = kPointClampSamplerSlot;
+  push.param0 = banjo::renut_gpu::TargetBiasRgbOn() ? 1.0f : std::ldexp(1.0f, int32_t(latest->color_info_word << 6) >> 26);
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  banjo::renut_gpu::CountDrawnResolve();
+  static uint32_t logged = 0;
+  if (LogLimited(logged, 4))
+    RGPU_INFO("[renut] resolve of a 2_10_10_10 view encoded straight from its 7e3 view ({}x{}, times {}; "
+              "gears_fused_fp10_resolve)", rect.right - rect.left, rect.bottom - rect.top, exp_scale);
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+  return true;
+}
+
 plume::RenderRect ClampRect(const ClearRect *rect, uint32_t width, uint32_t height) {
   if (!rect)
     return plume::RenderRect(0, 0, int32_t(width), int32_t(height));
@@ -19655,6 +28663,8 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
   ClearTargetsLocked(targets, viewport, flags, rect, color, depth, stencil);
 }
 
+void CascadeBeforeClearLocked(HostSurface *s, u32 flags, bool whole);  // ssasr-nx (2026-12-01): below
+bool CascadeIsSourceLocked(const HostSurface *s);
 void ClearTargetsLocked(const u32 *target_words, const float *viewport, u32 flags, const ClearRect *rect,
                         const float color[4], float depth, u32 stencil) {
   auto &s = State();
@@ -19663,8 +28673,31 @@ void ClearTargetsLocked(const u32 *target_words, const float *viewport, u32 flag
   SyncBound(s);
   if (!target_words)  // blur-nx (2026-11-13, #55): was a null device state
     return;
+  // Port 595 (Theft4-NX U35, renut_restore_clear_skip): a clear of depth and stencil with no colour target gathers its
+  // depth target without the EDRAM depth restore (restored_from_seq held at its top meanwhile, so
+  // DepthRestoreSourceLocked finds no source), then draws the restore below unless the clear covers the whole target.
+  // Exact: the restore writes only the target's depth and stencil, every pixel of which the whole clear overwrites (and
+  // a repeat clear left unsent, banjo_renut_clear_repeat, means the image holds those values already).
+  static const bool restore_clear_skip = REXCVAR_GET(renut_restore_clear_skip);
+  HostSurface *held_depth = nullptr;
+  uint64_t held_restored = 0;
+  if ((flags & 0x3Fu) == 0x30u && !target_words[0] && restore_clear_skip && banjo::renut_gpu::DepthRestoreOn()) {
+    held_depth = GetHostSurfaceLocked(target_words[4]);  // GatherTargetsWords' depth (kDeviceOffsetDepthStencil)
+    if (held_depth && held_depth->depth) {
+      held_restored = held_depth->restored_from_seq;
+      held_depth->restored_from_seq = ~uint64_t(0);
+    } else {
+      held_depth = nullptr;
+    }
+  }
   Targets targets;
-  if (!GatherTargetsWords(target_words, targets))
+  const bool gathered = GatherTargetsWords(target_words, targets);
+  HostSurface *restore_from = nullptr;
+  if (held_depth) {
+    held_depth->restored_from_seq = held_restored;
+    restore_from = targets.depth == held_depth ? DepthRestoreSourceLocked(held_depth) : nullptr;
+  }
+  if (!gathered)
     return;
   if (DrawLogFrameLocked(TextureFrameLocked())) {  // culdcept-nx (2026-11-19): the draw log's window takes clears too
     const HostSurface *c0 = targets.color_count ? targets.colors[0] : nullptr;
@@ -19685,9 +28718,26 @@ void ClearTargetsLocked(const u32 *target_words, const float *viewport, u32 flag
     // A target grown for tiling: D3D bounds the viewport by the tile-sized
     // surface, which covers the whole target across the tiles (as for the
     // scissor in ComputeViewport).
-    if (targets.width > targets.guest_width && vx2 >= int32_t(targets.guest_width))
+    // Port 608 (kanelynch-nx, 6e253a1, renut_clear_viewport_past_tile): only a viewport ending at the tile's edge (or
+    // one past it) is bounded so; one ending further in (wider than the tile) is already in the target's coordinates and
+    // is kept. Kane & Lynch's co-op split screen draws into a 1280x720 target whose surface is a 320-wide tile (resolved
+    // in four strips): the left view's clears (viewport 0 0 638 720) cleared the whole target, the right view's picture
+    // with it, and the right half of the screen stayed black. A viewport reaching the target's end clears as before.
+    static const bool past_tile = REXCVAR_GET(renut_clear_viewport_past_tile);
+    const auto bounded = [&](int32_t end, uint32_t tile) {
+      return end >= int32_t(tile) && (!past_tile || end <= int32_t(tile) + 1);
+    };
+    if (targets.width > targets.guest_width && bounded(vx2, targets.guest_width)) {
       vx2 = int32_t(targets.width);
-    if (targets.height > targets.guest_height && vy2 >= int32_t(targets.guest_height))
+    } else if (past_tile && targets.width > targets.guest_width && vx2 > int32_t(targets.guest_width) + 1 &&
+               vx2 < int32_t(targets.width)) {
+      static uint32_t logged = 0;
+      if (LogLimited(logged, 4))
+        RGPU_INFO("[renut] clear kept to its viewport {} {} {} {} in a {}x{} target of {}-wide tiles "
+                  "(renut_clear_viewport_past_tile)", vx, vy, vw, vh, targets.width, targets.height,
+                  targets.guest_width);
+    }
+    if (targets.height > targets.guest_height && bounded(vy2, targets.guest_height))
       vy2 = int32_t(targets.height);
     r.x1 = std::max(r.x1, int32_t(vx));
     r.y1 = std::max(r.y1, int32_t(vy));
@@ -19695,13 +28745,471 @@ void ClearTargetsLocked(const u32 *target_words, const float *viewport, u32 flag
     r.y2 = std::min(r.y2, vy2);
   }
   const plume::RenderRect clear_rect = ClampRect(&r, targets.width, targets.height);
+  if (DrawLogFrameLocked(TextureFrameLocked())) [[unlikely]]  // port 608 (kanelynch-nx): the rect it clears
+    RGPU_INFO("[drawlog] frame {} clear's rect {} {} {} {} (viewport {} {} {} {}; targets {}x{}, guest {}x{})",
+              TextureFrameLocked(), clear_rect.left, clear_rect.top, clear_rect.right, clear_rect.bottom, viewport[0],
+              viewport[1], viewport[2], viewport[3], targets.width, targets.height, targets.guest_width,
+              targets.guest_height);
+  if (restore_from) {  // port 595: what GatherTargetsWords would have drawn, unless the clear overwrites all of it
+    if (clear_rect.left <= 0 && clear_rect.top <= 0 && clear_rect.right >= int32_t(held_depth->width) &&
+        clear_rect.bottom >= int32_t(held_depth->height)) {
+      held_depth->restored_from_seq = restore_from->write_seq;  // as RestoreDepthFromColorLocked notes it
+      if (++g_restore_clear_skips % 1000 == 1)
+        RGPU_INFO("[renut] renut_restore_clear_skip: {} EDRAM depth restores left out before a whole depth and "
+                  "stencil clear", g_restore_clear_skips);
+    } else {
+      RestoreDepthFromColorLocked(held_depth, restore_from);
+    }
+  }
   if (clear_rect.right <= clear_rect.left || clear_rect.bottom <= clear_rect.top)
     return;
+  static const bool uid_diag = REXCVAR_GET(ssasr_diag_ui_depth_rect);
+  if (uid_diag && targets.depth && (flags & 0x30u) && UiRedirectedLocked()) [[unlikely]] {  // ssasr-nx (2026-12-01)
+    const bool whole = clear_rect.left <= 0 && clear_rect.top <= 0 &&
+                       clear_rect.right >= int32_t(targets.depth->width) &&
+                       clear_rect.bottom >= int32_t(targets.depth->height);
+    ++(targets.depth == g_ui_depth_diag ? g_uid.clear_ui : g_uid.clear_scene)[whole ? 0 : 1];
+    if (g_uid.event_frame != TextureFrameLocked()) {
+      g_uid.event_frame = TextureFrameLocked();
+      ++g_uid.first[whole ? 0 : 1];
+    }
+  }
+  if (targets.depth && targets.depth == g_cdiag.src && (flags & 0x30u)) [[unlikely]] {  // ssasr-nx (2026-12-01)
+    CascadeDiag &c = g_cdiag;
+    ++c.clears;
+    if ((flags & 0x10u) && clear_rect.left <= 0 && clear_rect.top <= 0 &&
+        clear_rect.right >= int32_t(targets.depth->width) && clear_rect.bottom >= int32_t(targets.depth->height)) {
+      ++c.whole_depth_clears;
+      c.in_flight = true;
+    }
+    if (flags & 0x20u)
+      ++(stencil == 0 ? c.stencil_clears_0 : c.stencil_clears_other);
+  }
+  if (CascadeIsSourceLocked(targets.depth)) [[unlikely]]  // ssasr-nx (2026-12-01, ssasr_cascade_layers)
+    CascadeBeforeClearLocked(targets.depth, flags,
+                             clear_rect.left <= 0 && clear_rect.top <= 0 &&
+                                 clear_rect.right >= int32_t(targets.depth->width) &&
+                                 clear_rect.bottom >= int32_t(targets.depth->height));
+  // ssasr-nx (2026-12-01, ssasr_ui_depth_partial): all of the UI depth target's depth cleared: nothing left to fill.
+  if (g_uip.active && targets.depth == g_uip.ui && (flags & 0x10u) && clear_rect.left <= 0 && clear_rect.top <= 0 &&
+      clear_rect.right >= int32_t(targets.depth->width) && clear_rect.bottom >= int32_t(targets.depth->height)) {
+    g_uip.active = false;
+    ++g_uip.cleared;
+  }
   ClearTargets(targets, flags, clear_rect, color, depth, stencil);
 }
 
 // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): a destination's first resolves write the words either way.
 constexpr uint32_t kDepthWordsProbe = 300;
+
+// ---------------------------------------------------------------------------
+// ssasr-nx (2026-12-01, ssasr_cascade_layers; A/B 304): the shadow cascades drawn straight into the layers of the array
+// the scene samples
+// ---------------------------------------------------------------------------
+// Sonic & SEGA All-Stars Racing draws three shadow cascades a frame into one depth target (1024x1024, D32F_S8 here) and
+// resolves each into a slice of a stacked texture (1024x1024x4, R32F here), which the scene samples as an array. Each
+// resolve was a full-screen draw (0.80 ms a frame) behind a drain (0.41 ms). Now the texture also gets an array image in
+// the target's format with a 2D alias of each layer (plume::Deko3DLayerAlias); once the slices have been seen coming in
+// turn (0, 1, 2, 0, ...), each whole depth clear of the target that starts a cascade gives the target the alias of the
+// layer the next resolve goes to (SwapDepthImageLocked), the draws land in that layer, and the resolve is not drawn. After
+// a round the texture is sampled through a depth view of the array (deko3d samples depth as its red channel: the float the
+// resolve wrote). The slices no cascade writes (slice 3 here) are copied into their layers once (UiDepthCopyLocked).
+// The console's diagnostic (ssasr_diag_cascade_layers) showed the target's stencil never reaching the picture (function
+// ALWAYS, writes of 0 only), the slices always in turn and the texture never sampled while a cascade is under way. Not
+// exact where the never-written slice holds what a depth target cannot (a float outside 0..1; the user's call, 2026-12-01).
+// Anything else (another source, a slice out of turn, words wanted, the A/B's off half) ends it: the layers the texture
+// takes from the array are drawn into its own image (the float resolve from each layer), and the slices are learnt again.
+// OFF (2026-12-01 evening; the user: "visuals are very broken", a video of it): with it on, no race draws its 3D on the
+// console (the HUD over the last intro card, its texts smeared: the composite never reaches the UI target), every
+// build from its first (07:00, b5_304) on and on every course; with it off (out/console_runs/nocasc_c3) the race is
+// whole again. Its A/B (-0.36 ms) measured the broken frame. Not looked into yet: off until it is.
+REXCVAR_DEFINE_BOOL(ssasr_cascade_layers, false, "SSASR/GPU",
+                    "deko3d renderer: the shadow cascades drawn straight into the layers of an array the scene samples, "
+                    "their resolves not drawn (A/B 304). OFF: it breaks the race's picture on the console (no 3D); "
+                    "false: each cascade resolved into its slice")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool SsasrCascadeLayersOn() {
+  static const bool on = REXCVAR_GET(ssasr_cascade_layers) && IsDeko3DSw();
+  return on && banjo::renut_gpu::g_ab_off_plain != 304;
+}
+struct CascadeLayers {
+  HostTexture *dest = nullptr;
+  HostSurface *src = nullptr;
+  int learn_last = -1;     // the last slice resolved the normal way while learning
+  uint32_t learn_rounds = 0, round_len = 0;
+  bool engaged = false;    // slices seen in turn: rounds may go into the array
+  bool round_active = false;  // a round under way in the array
+  uint32_t expected = 0;   // the slice the next resolve should be
+  uint32_t done = 0;       // the layers this round wrote
+  bool use = false;        // the texture sampled through the array
+  bool others_copied = false;  // the slices no cascade writes copied into their layers
+  DepthImage array;        // the array (its texture, layout and sampling views)
+  std::vector<DepthImage> pool;  // the layers' aliases, and the target's own image while it holds an alias
+  std::vector<const plume::RenderTexture *> alias;  // the alias of each layer (wherever it is held)
+  uint64_t blocked = 0;  // the texture, target and size no array could be made for (CascadeKey): not tried again
+  uint64_t rounds = 0, aborts = 0, copies = 0, materialised = 0;
+} g_cl;
+
+void CascadeReport() {
+  static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  if (const auto now = std::chrono::steady_clock::now(); now >= next) {
+    next = now + std::chrono::seconds(10);
+    const CascadeLayers &c = g_cl;
+    RGPU_INFO("[renut] cascades in layers (ssasr_cascade_layers, so far): {} rounds drawn into the array ({} slices a "
+              "round), {} ended (their layers drawn back {} times), {} other slices copied; now {}", c.rounds,
+              c.round_len, c.aborts, c.materialised, c.copies,
+              c.use ? "sampled from the array" : c.engaged ? "learnt, a round to start" : "learning");
+  }
+}
+
+uint64_t CascadeKey(const HostTexture *d, const HostSurface *s) {
+  return d && s ? (uint64_t(d->guest_va) << 32 | s->guest_va) ^ (uint64_t(s->scale.Size(s->width)) << 12) ^
+                      s->scale.Size(s->height)
+                : 0;
+}
+
+// The pool entry holding the alias of 'layer', or -1.
+int CascadePoolIndex(uint32_t layer) {
+  CascadeLayers &c = g_cl;
+  if (layer >= c.alias.size())
+    return -1;
+  for (size_t i = 0; i < c.pool.size(); ++i)
+    if (c.pool[i].texture.get() == c.alias[layer])
+      return int(i);
+  return -1;
+}
+
+// The array and its aliases, for the target and texture in g_cl.
+bool CascadeEnsureLocked() {
+  CascadeLayers &c = g_cl;
+  if (c.array.texture)
+    return true;
+#if defined(PLUME_DEKO3D)
+  HostSurface *s = c.src;
+  HostTexture *d = c.dest;
+  if (!s || !d || !s->texture)
+    return false;
+  const uint32_t w = s->scale.Size(s->width), h = s->scale.Size(s->height);
+  plume::RenderTextureDesc desc =
+      plume::RenderTextureDesc::DepthTarget(w, h, s->format, plume::RenderMultisampling(plume::RenderSampleCount::COUNT_1));
+  desc.arraySize = d->depth;
+  c.array.texture = Video::Device()->createTexture(desc);
+  if (!TextureCreated(c.array.texture.get())) {
+    c.array.texture.reset();
+    return false;
+  }
+  c.array.texture->setName("ssasr cascade layers");
+  c.array.layout = plume::RenderTextureLayout::UNKNOWN;
+  c.array.generation = NewImageGenerationLocked();
+  c.array.host_width = w;
+  c.array.host_height = h;
+  c.array.format = s->format;
+  c.array.samples = s->samples;
+  c.array.format_word = s->format_word;
+  c.pool.clear();
+  c.alias.clear();
+  for (uint32_t k = 0; k < d->depth; ++k) {
+    std::unique_ptr<plume::RenderTexture> a = plume::Deko3DLayerAlias(c.array.texture.get(), k);
+    if (!a) {
+      static u32 logged = 0;
+      if (LogLimited(logged, 2))
+        RGPU_WARN("[renut] cascades in layers: no alias of layer {} of a {}x{}x{} array (format {}): off; deko3d: {}",
+                  k, w, h, d->depth, int(s->format), plume::Deko3DLayerLayoutProbe(s->format, w, h, d->depth));
+      c.pool.clear();
+      c.alias.clear();
+      Video::RetireLocked(std::move(c.array.texture));
+      return false;
+    }
+    DepthImage image;
+    image.texture = std::move(a);
+    image.layout = plume::RenderTextureLayout::UNKNOWN;
+    image.generation = NewImageGenerationLocked();
+    image.host_width = w;
+    image.host_height = h;
+    image.format = s->format;
+    image.samples = s->samples;
+    image.format_word = s->format_word;
+    c.alias.push_back(image.texture.get());
+    c.pool.push_back(std::move(image));
+  }
+  c.pool.emplace_back();  // the target's own image goes here at its first alias
+  RGPU_INFO("[renut] cascades in layers: a {}x{}x{} array (format {}) for {:08X}, drawn into by {:08X}", w, h, d->depth,
+            int(s->format), d->guest_va, s->guest_va);
+  return true;
+#else
+  return false;
+#endif
+}
+
+// Draws the float resolve of layer 'layer' (its alias, wherever held) into the texture's own slice.
+bool CascadeDrawLayerBackLocked(uint32_t layer) {
+  CascadeLayers &c = g_cl;
+  HostSurface *s = c.src;
+  HostTexture *d = c.dest;
+  if (!s || !d || layer >= c.alias.size())
+    return false;
+  plume::RenderFramebuffer *fb = layer ? DepthSliceFramebufferLocked(*d, layer) : nullptr;
+  if (layer && !fb)
+    return false;
+  const ClearRect src{0, 0, int32_t(s->width), int32_t(s->height)};
+  if (s->texture.get() == c.alias[layer])
+    return ResolveDepth(s, d, src, 0, 0, false, fb);
+  const int i = CascadePoolIndex(layer);
+  if (i < 0)
+    return false;
+  HostSurface image;  // the layer as the target it was drawn by, for ResolveDepth
+  image.width = s->width;
+  image.height = s->height;
+  image.scale = s->scale;
+  image.depth = true;
+  image.format = s->format;
+  image.samples = s->samples;
+  image.format_word = s->format_word;
+  SwapDepthImageLocked(image, c.pool[size_t(i)]);
+  const bool ok = ResolveDepth(&image, d, src, 0, 0, false, fb);
+  SwapDepthImageLocked(image, c.pool[size_t(i)]);
+  return ok;
+}
+
+// Ends the array's use: what the texture takes from it drawn into its own image; the slices learnt again.
+void CascadeEndLocked(bool texture_going) {
+  CascadeLayers &c = g_cl;
+  if (c.engaged || c.use)
+    ++c.aborts;
+  if (!texture_going && c.dest && c.array.texture) {
+    for (uint32_t k = 0; k < c.round_len && k < c.alias.size(); ++k) {
+      if (c.use || ((c.done >> k) & 1u)) {
+        if (CascadeDrawLayerBackLocked(k))
+          ++c.materialised;
+      }
+    }
+  }
+  if (c.use && c.dest) {
+    ++g_texture_epoch;
+    BumpTextureBindings(*c.dest);
+  }
+  c.use = false;
+  c.round_active = false;
+  c.engaged = false;
+  c.done = 0;
+  c.expected = 0;
+  c.learn_last = -1;
+  c.learn_rounds = 0;
+  CascadeReport();
+}
+
+// The array and aliases given back (the target first takes its own image again).
+void CascadeTeardownLocked(bool texture_going) {
+  CascadeLayers &c = g_cl;
+  CascadeEndLocked(texture_going);
+  if (c.src && c.src->texture) {
+    for (DepthImage &image : c.pool) {
+      bool alias = false;
+      for (const plume::RenderTexture *a : c.alias)
+        alias = alias || image.texture.get() == a;
+      if (image.texture && !alias) {
+        // the target holds an alias: its own image back
+        bool holds_alias = false;
+        for (const plume::RenderTexture *a : c.alias)
+          holds_alias = holds_alias || c.src->texture.get() == a;
+        if (holds_alias) {
+          SwapDepthImageLocked(*c.src, image);
+          g_bound.framebuffer = nullptr;  // the target's image changed under a bound framebuffer
+        }
+        break;
+      }
+    }
+  }
+  for (DepthImage &image : c.pool)
+    if (image.texture)
+      RetireDepthImageLocked(image);
+  c.pool.clear();
+  c.alias.clear();
+  if (c.array.texture)
+    RetireDepthImageLocked(c.array);
+  c.others_copied = false;
+  c.dest = nullptr;
+  c.src = nullptr;
+}
+
+// The slices no cascade writes copied from the texture's own image into their layers.
+void CascadeCopyOthersLocked() {
+  CascadeLayers &c = g_cl;
+  HostTexture *d = c.dest;
+  if (c.others_copied || !d || !d->texture)
+    return;
+  c.others_copied = true;
+  for (uint32_t k = c.round_len; k < c.alias.size(); ++k) {
+    const int i = CascadePoolIndex(k);
+    if (i < 0)
+      continue;
+    DepthImage &layer = c.pool[size_t(i)];
+    plume::RenderTextureViewDesc vd = plume::RenderTextureViewDesc::Texture2D(d->host_format);
+    vd.arrayIndex = k;
+    vd.arraySize = 1;
+    vd.mipSlice = 0;
+    vd.mipLevels = 1;
+    std::unique_ptr<plume::RenderTextureView> view = d->texture->createTextureView(vd);
+    const uint32_t slot = view ? Video::AllocateTextureSlotLocked() : kInvalidDescriptor;
+    if (slot == kInvalidDescriptor) {
+      Video::RetireLocked(std::move(view));
+      continue;
+    }
+    Video::SetTextureSlotLocked(slot, d->texture.get(), view.get());
+    std::unique_ptr<plume::RenderFramebuffer> fb =
+        Video::Device()->createFramebuffer(plume::RenderFramebufferDesc(nullptr, 0, layer.texture.get()));
+    TransitionTextureLocked(d, plume::RenderTextureLayout::SHADER_READ);
+    TransitionDepthImageLocked(layer, plume::RenderTextureLayout::DEPTH_WRITE);
+    if (fb && UiDepthCopyLocked(fb.get(), layer.format, slot, layer.host_width, layer.host_height)) {
+      ++c.copies;
+      TransitionDepthImageLocked(layer, plume::RenderTextureLayout::SHADER_READ);
+    }
+    Video::RetireLocked(std::move(fb));
+    Video::FreeTextureSlotLocked(slot);
+    Video::RetireLocked(std::move(view));
+  }
+  g_bound.framebuffer = nullptr;
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+  g_bound.viewport_set = false;
+}
+
+// A whole clear of a target's depth (ClearTargetsLocked, before the clear): the target that draws the cascades takes the
+// alias of the layer the next resolve goes to.
+void CascadeBeforeClearLocked(HostSurface *s, u32 flags, bool whole) {
+  CascadeLayers &c = g_cl;
+  if (!s || s != c.src || !c.engaged || !(flags & 0x10u) || !whole)
+    return;
+  if (!SsasrCascadeLayersOn()) {
+    CascadeEndLocked(false);
+    return;
+  }
+  if (!c.round_active) {
+    if (c.expected != 0)
+      return;  // a round going the normal way
+    c.round_active = true;
+    c.done = 0;
+  }
+  if (!CascadeEnsureLocked()) {  // not for this texture, target and size: not tried again
+    c.blocked = CascadeKey(c.dest, c.src);
+    CascadeEndLocked(false);
+    return;
+  }
+  const uint32_t k = c.expected;
+  if (s->texture.get() == c.alias[k])
+    return;
+  const int i = CascadePoolIndex(k);
+  if (i < 0) {
+    CascadeEndLocked(false);
+    return;
+  }
+  SwapDepthImageLocked(*s, c.pool[size_t(i)]);  // another image now (the framebuffer key goes by its generation)
+  g_bound.framebuffer = nullptr;
+}
+
+// A depth resolve of 's' into slice 'slice' of the stacked texture 'd' (before it is drawn): true when it is in the layer
+// already (not drawn).
+bool CascadeResolveLocked(HostSurface *s, HostTexture *d, uint32_t slice, const ClearRect &src, i32 dest_x, i32 dest_y) {
+  CascadeLayers &c = g_cl;
+  const bool eligible = SsasrCascadeLayersOn() && d && d->stacked && d->depth >= 2 && d->texture && s && s->depth &&
+                        s->texture && s->samples == plume::RenderSampleCount::COUNT_1 && src.x1 == 0 && src.y1 == 0 &&
+                        src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) && dest_x == 0 && dest_y == 0 &&
+                        d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
+                        d->alloc_height == s->scale.Size(s->height) && d->mip_levels == 1 && !d->extra_levels &&
+                        !d->words_wanted && d->words_probe >= kDepthWordsProbe && slice < d->depth;
+  if (eligible && c.blocked && c.blocked == CascadeKey(d, s))
+    return false;
+  if (c.dest != d || c.src != s) {
+    if (!eligible)
+      return false;
+    if (c.dest || c.src)
+      CascadeTeardownLocked(false);
+    c.dest = d;
+    c.src = s;
+  }
+  if (!eligible) {
+    if (c.engaged || c.use)
+      CascadeEndLocked(false);
+    return false;
+  }
+  if (!c.engaged) {  // learning: the slices in turn from 0, two rounds alike
+    if (slice == 0) {
+      if (c.learn_last >= 1) {
+        const uint32_t n = uint32_t(c.learn_last) + 1;
+        c.learn_rounds = c.round_len == n ? c.learn_rounds + 1 : 1;
+        c.round_len = n;
+        if (c.learn_rounds >= 2) {
+          c.engaged = true;
+          c.expected = 1;  // this round goes on the normal way
+        }
+      }
+      c.learn_last = 0;
+    } else if (c.learn_last >= 0 && int(slice) == c.learn_last + 1) {
+      c.learn_last = int(slice);
+    } else {
+      c.learn_last = -1;
+      c.learn_rounds = 0;
+    }
+    return false;
+  }
+  if (!c.round_active) {  // engaged, the round before the first in the array
+    if (slice == c.expected) {
+      c.expected = (slice + 1) % c.round_len;
+      return false;
+    }
+    CascadeEndLocked(false);
+    return false;
+  }
+  if (slice != c.expected || slice >= c.alias.size() || s->texture.get() != c.alias[slice]) {
+    CascadeEndLocked(false);
+    return false;
+  }
+  // In the layer already: the target's image moves to the read layout (its decompression and the wait), as before the
+  // resolve's draw.
+  TransitionSurfaceLocked(s, plume::RenderTextureLayout::SHADER_READ);
+  c.done |= 1u << slice;
+  c.expected = slice + 1;
+  d->resolve_signature = 0;
+  ++d->resolves;
+  if (c.expected >= c.round_len) {
+    c.round_active = false;
+    c.expected = 0;
+    ++c.rounds;
+    CascadeCopyOthersLocked();
+    if (!c.use) {
+      c.use = true;
+      ++g_texture_epoch;
+      BumpTextureBindings(*d);
+    }
+  }
+  CascadeReport();
+  return true;
+}
+
+// textures.cpp: the slot a bind of 'd' samples, the array's (or UINT32_MAX: its own).
+uint32_t CascadeLayersSlotLocked(HostTexture &d, const plume::RenderComponentMapping &mapping, BindEffects *fx) {
+  CascadeLayers &c = g_cl;
+  if (&d != c.dest || !c.use || !c.array.texture)
+    return UINT32_MAX;
+  const uint32_t slot = DepthImageViewSlotLocked(c.array.texture.get(), c.array.format, c.array.views, mapping);
+  if (slot == kInvalidDescriptor)
+    return UINT32_MAX;
+  // Read only through this view: its layers are written through the aliases, whose move to the read layout at each
+  // cascade's resolve is the barrier; the array itself moves once.
+  TransitionDepthImageLocked(c.array, plume::RenderTextureLayout::SHADER_READ);
+  (void)fx;
+  return slot;
+}
+bool CascadeIsSourceLocked(const HostSurface *s) { return s && s == g_cl.src; }
+// textures.cpp / surfaces.cpp: a texture or a target going.
+void CascadeLayersForgetTextureLocked(const HostTexture &d) {
+  if (&d == g_cl.dest)
+    CascadeTeardownLocked(true);
+}
+void CascadeLayersForgetSurfaceLocked(const HostSurface *s) {
+  if (s == g_cl.src)
+    CascadeTeardownLocked(false);
+}
 
 // renut-ultimate (2026-11-13, sasrt-nx's resolve project R1; logging only, off by default): per depth resolve destination
 // (guest address and size, the first 16), its resolves asked with and without the words, the reads of its words
@@ -19721,9 +29229,10 @@ struct DepthWordsCensus {
 };
 std::mutex g_depth_words_census_mutex;
 std::vector<DepthWordsCensus> g_depth_words_census;
-bool DepthWordsCensusOn() {
+RENUT_SWITCH_HOT(DepthWordsCensusOn, ::banjo::renut_gpu::kDsDepthWordsCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool DepthWordsCensusOn_slow_() {
   static const bool on = REXCVAR_GET(sasrt_gpu_diag_depth_words);
-  return on;
+  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsDepthWordsCensusOn, on);
 }
 DepthWordsCensus *DepthWordsCensusOf(const HostTexture &d) {  // under the mutex
   for (auto &c : g_depth_words_census)
@@ -19800,6 +29309,11 @@ void EnsureDepthWordsLocked(HostTexture &dest) {
 std::unordered_set<u32> g_depth_resolve_read_va;
 
 void DepthResolveReadLocked(HostTexture &d, int path) {
+  if (&d == g_cdiag.dest && path != 2) [[unlikely]] {  // ssasr-nx (2026-12-01, diagnostic: ssasr_diag_cascade_layers)
+    ++g_cdiag.reads;
+    if (g_cdiag.in_flight)
+      ++g_cdiag.read_in_flight;
+  }
   if (d.depth_read) [[likely]]
     return;
   d.depth_read = true;
@@ -19855,8 +29369,18 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
       g_materialise_cause = 9;
       return UINT32_MAX;
     }
-    const uint32_t slot =
-        DepthImageViewSlotLocked(source->texture.get(), source->format, source->handover_views, mapping);
+    uint32_t slot = kInvalidDescriptor;
+    if (d.handed_color && d.alloc_height < source->scale.Size(source->height)) {
+      // ssasr-nx (2026-11-28, ssasr_handover_pingpong): the target's first rows, through the image's row alias.
+#if defined(PLUME_DEKO3D)
+      if (plume::RenderTexture *alias = plume::Deko3DRowAlias(source->texture.get(), d.alloc_height)) {
+        slot = DepthImageViewSlotLocked(alias, source->format, source->handover_row_views, mapping);
+        ++g_pingpong[1];
+      }
+#endif
+    } else {
+      slot = DepthImageViewSlotLocked(source->texture.get(), source->format, source->handover_views, mapping);
+    }
     if (slot == kInvalidDescriptor) {
       MaterialiseLocked(d, false);
       return UINT32_MAX;
@@ -19870,7 +29394,18 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
   if (!d.held || !d.held_current)
     return UINT32_MAX;
   DepthImage &image = *d.held;
-  const uint32_t slot = DepthImageViewSlotLocked(image.texture.get(), image.format, image.views, mapping);
+  uint32_t slot = kInvalidDescriptor;
+  if (d.handed_color && d.alloc_height < image.host_height) {
+    // ssasr-nx (2026-11-28, ssasr_handover_pingpong): a taller target's image taken whole: its first rows, as above.
+#if defined(PLUME_DEKO3D)
+    if (plume::RenderTexture *alias = plume::Deko3DRowAlias(image.texture.get(), d.alloc_height)) {
+      slot = DepthImageViewSlotLocked(alias, image.format, image.row_views, mapping);
+      ++g_pingpong[1];
+    }
+#endif
+  } else {
+    slot = DepthImageViewSlotLocked(image.texture.get(), image.format, image.views, mapping);
+  }
   if (slot == kInvalidDescriptor) {
     MaterialiseLocked(d, false);
     return UINT32_MAX;
@@ -19889,6 +29424,14 @@ void DepthHandOverForgetLocked(HostTexture &d) {
     RetireDepthImageLocked(*d.held);
     d.held.reset();
   }
+}
+
+// ssasr-nx (2026-12-01, ssasr_ui_depth_partial): surfaces.cpp's hooks (surfaces.h).
+void UiDepthPartialBeforeTransitionLocked(HostSurface *surface, plume::RenderTextureLayout layout) {
+  UiDepthBeforeTransitionLocked(surface, layout);
+}
+void UiDepthPartialBeforeRetireLocked(const HostSurface *surface) {
+  UiDepthForgetLocked(surface);
 }
 
 void DepthHandOverBeforeRetireLocked(HostSurface *surface) {
@@ -19972,6 +29515,26 @@ struct HbResolveScope {
       ::renut::gpu::host_batch::Add(::renut::gpu::host_batch::kResolveTicksWork, total > dest ? total - dest : 0);
     }
 };
+// Port 628 (nier-nx 5b4f501f): a resolve copied into level 'level' of 'dest' (a destination with the guest's levels,
+// port 628's nier_resolve_dest_levels in textures.cpp), clipped to the level's size.
+static void CopyResolveIntoLevelLocked(plume::RenderCommandList *cmd, HostSurface *surface, HostTexture *dest,
+                                       u32 level, const plume::RenderRect &rect, u32 host_x, u32 host_y) {
+  const u32 level_w = std::max(1u, dest->alloc_width >> level);
+  const u32 level_h = std::max(1u, dest->alloc_height >> level);
+  if (host_x >= level_w || host_y >= level_h || rect.right <= rect.left || rect.bottom <= rect.top)
+    return;
+  const plume::RenderBox box(rect.left, rect.top, std::min(rect.right, rect.left + int32_t(level_w - host_x)),
+                             std::min(rect.bottom, rect.top + int32_t(level_h - host_y)));
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
+  TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), level, 0),
+                         plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), host_x, host_y, 0, &box);
+  if (detail::g_level_resolve_copies++ < 16 || (detail::g_level_resolve_copies & 0xFFF) == 0)
+    RGPU_INFO("[renut] resolve into level {} of {:08X} copied: {}x{} at {},{} of {}x{} ({} levels; {} so far; "
+              "nier_resolve_dest_levels)", level, dest->guest_va, box.right - box.left, box.bottom - box.top, host_x,
+              host_y, level_w, level_h, dest->mip_levels, detail::g_level_resolve_copies);
+}
+
 static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearRect *source_rect,
                                      u32 dest_texture_va, const d3d::TextureFetchConstant *dest_format,
                                      i32 dest_x, i32 dest_y, u32 dest_level, u32 dest_slice,
@@ -20014,6 +29577,9 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
   SyncBound(s);
   if (!targets)  // blur-nx (2026-11-13, M-35): was a null device state
     return;
+  // Port 544 (renut_fetch_by_base): the destination's header is the one a later fetch constant of that page finds.
+  if (dest_texture_va && dest_format && FetchByBaseKeeping())
+    g_header_by_base.Note(TextureFetch::FromHeader(*dest_format).BasePage(), dest_texture_va);
 
   const u32 source = flags & 7;
   // blur-nx (2026-11-13, M-35): word 4 is the depth-stencil surface (kDeviceOffsetDepthStencil), as before.
@@ -20078,9 +29644,12 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         u32(surface->samples), dest_texture_va, dest_x, dest_y, dest_level, dest_slice, r.x1, r.y1, r.x2, r.y2, flags));
   }
   if (surface && DrawLogFrameLocked(TextureFrameLocked())) [[unlikely]] {  // culdcept-nx (2026-11-19): the draw log's window
-    RGPU_INFO("[drawlog] frame {} resolve {} at {:08X} ({}x{}) -> texture {:08X}, flags {:X}{}{}", TextureFrameLocked(),
+    const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};  // port 608 (kanelynch-nx): its rects
+    RGPU_INFO("[drawlog] frame {} resolve {} at {:08X} ({}x{}) -> texture {:08X}, flags {:X}{}{}; rect ({},{})-({},{}) "
+              "to ({},{})", TextureFrameLocked(),
               surface->depth ? "depth" : "colour", surface->guest_va, surface->width, surface->height, dest_texture_va,
-              flags, (flags & 0x100) ? ", clears the colour after" : "", (flags & 0x200) ? ", clears depth after" : "");
+              flags, (flags & 0x100) ? ", clears the colour after" : "", (flags & 0x200) ? ", clears depth after" : "",
+              r.x1, r.y1, r.x2, r.y2, dest_x, dest_y);
   }
   plume::RenderCommandList *cmd = s.command_list;
   static uint32_t depth_logged = 0;
@@ -20123,7 +29692,12 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           // ssasr-nx (2026-11-26, ssasr_depth_slice_direct, A/B 301): straight into the layer.
           // Single-sampled, with the float-only pipeline (which masks the words target): the words target over the
           // layer's framebuffer is the destination's own (slice 0's words), never written here.
-          if (SsasrDepthSliceDirectOn() && surface->samples == plume::RenderSampleCount::COUNT_1 &&
+          if (CascadeDiagOn()) [[unlikely]]
+            CascadeDiagResolve(surface, stacked, dest_slice, false);  // ssasr-nx (2026-12-01, diagnostic)
+          // ssasr-nx (2026-12-01, ssasr_cascade_layers): drawn into the layer already.
+          if (CascadeResolveLocked(surface, stacked, dest_slice, src, dest_x, dest_y))
+            slice_done = true;
+          if (!slice_done && SsasrDepthSliceDirectOn() && surface->samples == plume::RenderSampleCount::COUNT_1 &&
               State().depth_resolve_float_pipeline[0]) {
             if (plume::RenderFramebuffer *fb = DepthSliceFramebufferLocked(*stacked, dest_slice);
                 fb && ResolveDepth(surface, stacked, src, dest_x, dest_y, false, fb)) {
@@ -20167,6 +29741,8 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           RGPU_WARN("Depth resolve into {:08X} (level {}, slice {}) not done", dest_texture_va,
                     dest_level, dest_slice);
         }
+      } else if (fit(dest, src) && dest->stacked && CascadeResolveLocked(surface, dest, 0, src, dest_x, dest_y)) {
+        // ssasr-nx (2026-12-01, ssasr_cascade_layers): drawn into layer 0 already.
       } else if (fit(dest, src)) {
         if (SasrtOrderEvery() > 0 && g_sasrt_order.on) [[unlikely]]  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
           SasrtOrderToken(fmt::format("Z{}x{}f{}[{},{},{},{}]>{}x{}f{}@{},{}", surface->width, surface->height,
@@ -20179,6 +29755,8 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         const bool lazy = banjo::renut_gpu::DepthWordsLazyOn();
         const bool words = !lazy || dest->words_wanted || dest->words_probe < kDepthWordsProbe;
         DepthWordsCensusResolve(*dest, words);  // renut-ultimate (2026-11-13, sasrt-nx's R1)
+        if (CascadeDiagOn() && dest->stacked) [[unlikely]]
+          CascadeDiagResolve(surface, dest, 0, words);  // ssasr-nx (2026-12-01, diagnostic: ssasr_diag_cascade_layers)
         // vivapinata-nx (2026-11-12, vivapinata_depth_resolve_skip_unread; NOT exact in principle, the owner's call): a
         // resolve of a multisampled depth target into a destination nothing has read yet (neither its float nor its
         // words, nor a destination at its address before) is left out; DepthResolveReadLocked draws it when one is
@@ -20219,7 +29797,11 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
                  return GetResolveTextureLocked(dest_texture_va, surface->format, surface->scale, dest_format,
                                                 ResolveCoverPixels(surface, source_rect));  // port 76 (212)
                })) {
-      SyncColorViewLocked(surface);  // halo3-nx (2026-11-03)
+      // Port 507 (gears_fused_fp10_resolve, off): a 2_10_10_10 view whose newer 7e3 view is encoded straight into dest
+      // below is not carried first (never while a frame capture records the carried source).
+      HostSurface *fused_from = S4CaptureActive() ? nullptr : FusedEncodeSourceLocked(surface, dest, dest_level, dest_slice);
+      if (!fused_from)
+        SyncColorViewLocked(surface);  // halo3-nx (2026-11-03)
       if (S4CaptureActive()) [[unlikely]]
         S4CaptureResolveSourceLocked(surface, dest);  // S4ep2-XBLA-nx: the frame captures (after the view carry-over)
       ClearRect src;
@@ -20228,6 +29810,10 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
       const uint32_t slice = volume ? 0 : dest_slice;
       const uint32_t z = volume ? dest_slice : 0;
       const bool fits = fit(dest, src);
+      if (fused_from && !fits) {  // port 507: the encode needs the whole rect: carried as before
+        fused_from = nullptr;
+        SyncColorViewLocked(surface);
+      }
       // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order): R<target w>x<h>f<host format>[<rect>]><texture w>x<h>f<host
       // format, guest format>@<x>,<y> (l: a level or slice; x: ResolveCopyPossible says no; s: stacked or not 2D)
       if (SasrtOrderEvery() > 0 && g_sasrt_order.on && fits) [[unlikely]]
@@ -20244,6 +29830,12 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
       uint64_t sig = fits ? ResolveSignature(surface, src, dest_x, dest_y, dest_level, dest_slice) : 0;
       if (sig && exp_bias)
         sig ^= (uint64_t(uint32_t(exp_bias) & 63u) + 1u) * 0x9E3779B97F4A7C15ull;  // a biased resolve is another one
+      if (sig && fused_from) {  // port 507: what the encode reads, the 7e3 view's image and writes
+        sig ^= (uint64_t(fused_from->generation) * 0xC2B2AE3D27D4EB4Full) ^
+               (uint64_t(fused_from->writes) * 0x165667B19E3779F9ull) ^ 0x5851F42D4C957F2Dull;
+        if (!sig)
+          sig = 1;
+      }
       // blur-nx (2026-11-17, the menu backdrop): a resolve the sample grid draws (below) reads the grid's target, not the
       // view, which the game never draws into (its writes and image never change). Its signature takes the grid target's
       // image, writes and last draw too: with the view's alone, banjo_renut_resolve_skip kept the first resolve for good.
@@ -20262,7 +29854,7 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         banjo::renut_gpu::CountSkippedResolve(false);
         if (S4CaptureActive()) [[unlikely]]
           S4CaptureNote("path: skipped (the same resolve of an unchanged source is in the destination already)");
-      } else if (fits && slice == 0 && z == 0 && dest_level == 0 && exp_bias == 0 &&
+      } else if (fits && slice == 0 && z == 0 && dest_level == 0 && exp_bias == 0 && !fused_from &&  // port 507
                  !dest->has_stacked_alias &&  // asura-nx: its stacked alias copies from the image (key on only)
                  HandOverResolveLocked(surface, dest, src, dest_x, dest_y, false)) {
         // kameo-nx (2026-11-03, banjo_deko3d_color_handover): left in the target's image; the target stays bound
@@ -20289,6 +29881,13 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         // pass the destination's host size by a texel.
         rect.right = std::min(rect.right, rect.left + int32_t(dest->alloc_width - host_x));
         rect.bottom = std::min(rect.bottom, rect.top + int32_t(dest->alloc_height - host_y));
+        // Port 466: nor read past the source's own image (a drawn resolve sampled its clamped edge there, a copy read
+        // outside the image).
+        rect.right = std::min(rect.right, int32_t(surface->scale.Size(surface->width)));
+        rect.bottom = std::min(rect.bottom, int32_t(surface->scale.Size(surface->height)));
+        rect.right = std::max(rect.right, rect.left);
+        rect.bottom = std::max(rect.bottom, rect.top);
+        dest->handover_seeded = true;  // port 466 (renut_handover_seed_dest): this resolve writes 'texture
         const plume::RenderRect dest_rect(int32_t(host_x), int32_t(host_y),
                                           int32_t(host_x) + (rect.right - rect.left),
                                           int32_t(host_y) + (rect.bottom - rect.top));
@@ -20310,11 +29909,54 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
             grid_alias = nullptr;
         }
         const uint32_t grid_x = guest_msaa == 2 ? 2u : 1u;
+        // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect): the rect this resolve must copy: all of it, or (the same
+        // resolve into the same destination, which holds it still, every write of the target since known) the known
+        // writes' union within it. rr_entry: the target's record for this destination (made below).
+        plume::RenderRect copy_rect = rect;
+        uint32_t copy_x = host_x, copy_y = host_y;
+        bool copy_none = false;
+        HostSurface::RrEntry *rr_entry = nullptr;
+        const bool rr_kind = !multisampled && !grid_alias && exp_bias == 0 && slice == 0 && z == 0 && dest_level == 0 &&
+                             !dest->extra_levels && !surface->sasrt_fixed16 && SsasrResolveDirtyOn();
+        if (rr_kind) {
+          for (HostSurface::RrEntry &e : surface->rr)
+            if (e.dest_va == dest_texture_va)
+              rr_entry = &e;
+          HostSurface::RrEntry *e = rr_entry;
+          if (e && prev_sig != 0 && e->sig == prev_sig && e->x1 == src.x1 && e->y1 == src.y1 && e->x2 == src.x2 &&
+              e->y2 == src.y2 && e->dest_x == dest_x && e->dest_y == dest_y && e->generation == surface->generation &&
+              surface->writes - e->writes == surface->rr_notes - e->notes_base) {
+            const int32_t l = std::max(rect.left, e->left), tp = std::max(rect.top, e->top);
+            const int32_t r = std::min(rect.right, e->right), b = std::min(rect.bottom, e->bottom);
+            if (e->right <= e->left || r <= l || b <= tp) {
+              copy_none = true;
+              ++g_rr_none;
+            } else {
+              copy_x = host_x + uint32_t(l - rect.left);
+              copy_y = host_y + uint32_t(tp - rect.top);
+              copy_rect = plume::RenderRect(l, tp, r, b);
+              ++g_rr_partial;
+              g_rr_partial_px += uint64_t(r - l) * uint64_t(b - tp);
+            }
+          } else {
+            g_rr_full_px += uint64_t(rect.right - rect.left) * uint64_t(rect.bottom - rect.top);
+          }
+        }
         // blur-nx (2026-11-10, port 76; its key 219: blur_renut_resolve_exp_bias): with a bias, a resolve is drawn (a copy
         // cannot scale): a single-sampled source straight from its view, a multisampled one through a staging image of its
         // own format (resolved whole by the API).
+        // Port 507 (gears_fused_fp10_resolve): the encode first. When it cannot be drawn the view is carried now and the
+        // resolve goes on as before (the bias staging below included).
+        bool fused_drawn = false;
+        if (fused_from) {
+          fused_drawn = DrawFusedEncodeResolveLocked(fused_from, dest, rect, host_x, host_y, exp_scale);
+          if (!fused_drawn) {
+            SyncColorViewLocked(surface);
+            fused_from = nullptr;
+          }
+        }
         uint32_t biased_slot = kInvalidDescriptor;
-        if (exp_bias != 0 && !grid_alias && slice == 0 && z == 0 && dest_level == 0) {
+        if (exp_bias != 0 && !grid_alias && !fused_from && slice == 0 && z == 0 && dest_level == 0) {  // port 507
           if (!multisampled) {
             biased_slot = SurfaceSampleSlotLocked(surface);
             if (biased_slot != kInvalidDescriptor)
@@ -20337,7 +29979,18 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
                       surface->width, surface->height, exp_bias, exp_scale,
                       grid_alias || biased_slot != kInvalidDescriptor ? "" : ": not drawable here, copied without it");
         }
-        if (grid_alias && DrawSampleGridResolveLocked(grid_alias, dest, rect, host_x, host_y, grid_x, 2u, exp_scale)) {
+        if (dest_level != 0 && dest_level < dest->mip_levels && dest->extra_levels == 0 && !multisampled &&
+            !fused_from && exp_bias == 0 && slice == 0 && z == 0 && dest->host_format == surface->format &&
+            dest->scale == surface->scale) {
+          // Port 628 (nier-nx 5b4f501f, nier_resolve_dest_levels): into its own level of a destination that has the
+          // guest's levels (not host mips: extra_levels), of the target's format and scale.
+          CopyResolveIntoLevelLocked(cmd, surface, dest, dest_level, rect, host_x, host_y);
+          dest->resolve_signature = 0;
+        } else if (detail::SkipLevelResolveOnHost(dest_level)) {
+          dest->resolve_signature = 0;  // port 627: no path below writes that level
+        } else if (fused_drawn) {
+          // gears-nx (2026-11-20, gears_fused_fp10_resolve; port 507): 7e3 encoded straight into dest.
+        } else if (grid_alias && DrawSampleGridResolveLocked(grid_alias, dest, rect, host_x, host_y, grid_x, 2u, exp_scale)) {
           static uint32_t logged = 0;
           if (logged++ < 4)
             RGPU_INFO("[renut] resolve of a {}x{} {}x view drawn from the {}x{} target of its sample grid "
@@ -20370,7 +30023,31 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
           // level of its destination (D3D12's writes level 0 only, and
           // resolves in place below). Without one (device lost) nothing of
           // the resolve lands.
-          if (HostTexture *staging = ResolveStagingLocked(dest)) {
+          // pgr4-nx (2026-12-11, renut_ms_layer_resolve; the user: "work on reducing the MSAA ms resolves by as much as
+          // possible make sure pixel identical"): on deko3d a whole resolve into a layer (PGR4's reflection cube, six
+          // 256x256 2x faces a frame, each into its face) straight into that layer (plume::Deko3DResolveLayer: the same
+          // dkCmdBufResolveImage, through a view of the face) instead of into the staging image and then copied in by
+          // the copy engine, which waits for the whole GPU around it. The same texels: the same resolve, and the copy
+          // moved them bit for bit.
+          const bool whole_layer =
+              MsLayerResolveOn() && IsDeko3DSw() && z == 0 && dest_level == 0 && !dest->extra_levels &&
+              rect.left == 0 && rect.top == 0 && host_x == 0 && host_y == 0 &&
+              uint32_t(rect.right) == surface->scale.Size(surface->width) &&
+              uint32_t(rect.bottom) == surface->scale.Size(surface->height) &&
+              dest->alloc_width == uint32_t(rect.right) && dest->alloc_height == uint32_t(rect.bottom);
+          if (whole_layer) {
+            TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
+            TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
+#if defined(PLUME_DEKO3D)  // the base (hand-off 6): record::ResolveLayer is deko3d only (whole_layer is false elsewhere)
+            banjo::renut_gpu::record::ResolveLayer(cmd, dest->texture.get(), slice, surface->texture.get());
+#endif
+            ++g_ms_layer_resolves;
+            static uint32_t logged = 0;
+            if (LogLimited(logged, 2))
+              RGPU_INFO("[renut] multisampled resolve of {:08X} ({}x{}) into layer {} of {:08X} straight into the layer "
+                        "(renut_ms_layer_resolve; {} so far)", surface->guest_va, surface->width, surface->height, slice,
+                        dest->guest_va, g_ms_layer_resolves);
+          } else if (HostTexture *staging = ResolveStagingLocked(dest)) {
             TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
             TransitionTextureLocked(staging, plume::RenderTextureLayout::RESOLVE_DEST);
             cmd->resolveTextureRegion(staging->texture.get(), host_x, host_y,
@@ -20450,10 +30127,32 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
                         sib.right, sib.bottom, rect.left, rect.top, rect.right, rect.bottom, host_x, host_y);
           }
           if (!copied) {
-            TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
-            TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
-            cmd->resolveTextureRegion(dest->texture.get(), host_x, host_y, surface->texture.get(),
-                                      &rect);
+            // Port 752 (renut_ms_resolve_draw): drawn. With its check due, the two images read back one after the other
+            // (the 2D engine's stays): each read submits the list, so 'cmd' is taken again.
+            bool drawn = MsResolveDrawOn() && slice == 0 && z == 0 && dest_level == 0 && exp_bias == 0 &&
+                         DrawMsResolveLocked(surface, dest, rect, host_x, host_y);
+            std::vector<u32> check_drawn, check_blit;
+            u32 check_w = dest->width, check_h = dest->height;
+            if (drawn && MsResolveCheckDue(dest) &&
+                ReadResolvedTextureLocked(dest_texture_va, check_w, check_h, check_drawn)) {
+              if (!Video::EnsureCommandListLocked())
+                return;
+              cmd = s.command_list;
+              drawn = false;
+            }
+            if (!drawn) {
+              TransitionSurfaceLocked(surface, plume::RenderTextureLayout::RESOLVE_SOURCE);
+              TransitionTextureLocked(dest, plume::RenderTextureLayout::RESOLVE_DEST);
+              cmd->resolveTextureRegion(dest->texture.get(), host_x, host_y, surface->texture.get(),
+                                        &rect);
+            }
+            if (!check_drawn.empty()) {
+              if (ReadResolvedTextureLocked(dest_texture_va, check_w, check_h, check_blit))
+                ReportMsResolveCheck(surface, check_drawn, check_blit);
+              if (!Video::EnsureCommandListLocked())
+                return;
+              cmd = s.command_list;
+            }
             // The destination's texels at the target's coordinates (a resolve to its own place): a sibling for later.
             surface->ms_sibling = {};
             if (rect.left == int32_t(host_x) && rect.top == int32_t(host_y)) {
@@ -20475,20 +30174,45 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
         } else if (S4ep2ResolveClamp7e3On() && S4ep2Is7e3Surface(surface) && slice == 0 && z == 0 &&
                    dest_level == 0 && exp_bias == 0 && S4ep2Resolve7e3Locked(surface, dest, rect, host_x, host_y)) {
           // S4ep2-XBLA-nx (s4ep2_resolve_clamp_7e3): a 7e3 target, drawn with the console's range.
-        } else if (IsDeko3D() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
-                   DrawResolveCopy(surface, dest, rect, host_x, host_y)) {
+        } else if (copy_none) {
+          // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect): nothing the target's writes changed reaches this rect
+        } else if (IsDeko3DSw() && banjo::renut_gpu::DrawResolvesOn() && slice == 0 && z == 0 &&
+                   DrawResolveCopy(surface, dest, copy_rect, copy_x, copy_y)) {
           // banjo-nx (2026-10-18): drawn, not copied (deko3d).
+        } else if (IsDeko3DSw() && banjo::renut_gpu::DrawResolvesOn() && z == 0 && dest_level == 0 && exp_bias == 0 &&
+                   DrawResolveLayerCopyLocked(surface, dest, slice, rect, host_x, host_y)) {
+          // pgr3-nx (2026-12-02, pgr3_resolve_layer_draw): a cube face, drawn into the face.
         } else {
           if (S4CaptureActive()) [[unlikely]]  // S4ep2-XBLA-nx: the frame captures
             S4CaptureNote(fmt::format("path: plain copy, rect {} {} {} {} to {},{}", rect.left, rect.top, rect.right,
                                       rect.bottom, host_x, host_y));
           TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
           TransitionTextureLocked(dest, plume::RenderTextureLayout::COPY_DEST);
-          const plume::RenderBox box(rect.left, rect.top, rect.right, rect.bottom);
+          const plume::RenderBox box(copy_rect.left, copy_rect.top, copy_rect.right, copy_rect.bottom);
           cmd->copyTextureRegion(
               plume::RenderTextureCopyLocation::Subresource(dest->texture.get(), 0, slice),
-              plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), host_x,
-              host_y, z, &box);
+              plume::RenderTextureCopyLocation::Subresource(surface->texture.get()), copy_x,
+              copy_y, z, &box);
+        }
+        // ssasr-nx (2026-12-01, ssasr_resolve_dirty_rect): this resolve recorded for the next one into dest
+        if (rr_kind) {
+          if (!rr_entry) {
+            rr_entry = &surface->rr[surface->rr_next];
+            surface->rr_next = (surface->rr_next + 1) & 3;
+          }
+          *rr_entry = HostSurface::RrEntry{dest_texture_va, sig, src.x1, src.y1, src.x2, src.y2, dest_x, dest_y,
+                                           surface->generation, surface->writes, surface->rr_notes, 0, 0, 0, 0};
+          // pgr4-nx (A/B 509): its bits (an entry with a destination, its union empty: open).
+          const uint8_t bit = uint8_t(1u << u32(rr_entry - surface->rr));
+          surface->rr_live = dest_texture_va ? uint8_t(surface->rr_live | bit) : uint8_t(surface->rr_live & ~bit);
+          surface->rr_open = dest_texture_va ? uint8_t(surface->rr_open | bit) : uint8_t(surface->rr_open & ~bit);
+          static auto rr_next_log = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+          if (const auto now = std::chrono::steady_clock::now(); now >= rr_next_log) {
+            rr_next_log = now + std::chrono::seconds(10);
+            RGPU_INFO("[renut] colour resolves (ssasr_resolve_dirty_rect, so far): {} copied in part ({:.1f} M pixels), "
+                      "{} with nothing to copy, {:.1f} M pixels copied whole", g_rr_partial, double(g_rr_partial_px) / 1e6,
+                      g_rr_none, double(g_rr_full_px) / 1e6);
+          }
         }
         TransitionTextureLocked(dest, plume::RenderTextureLayout::SHADER_READ);
         // asura-nx (asura_renut_stacked_resolve_alias, textures.cpp): what its stacked alias copies from.
@@ -20501,7 +30225,12 @@ static void ResolveTargetsLockedImpl(const u32 *targets, u32 flags, const ClearR
             BumpTexturePage(dest->base_page);
           }
         }
-        detail::QueueResolveReadbackLocked(s, dest, slice, z, dest_level);  // sasrt-nx (2026-10-30)
+        // Port 626 (nier_resolve_level_readback): a small resolve at any level read back from its target; otherwise
+        // sasrt-nx's 1x1 float and ssasr-nx's small level-0 readbacks, as before.
+        if (!(slice == 0 && z == 0 &&
+              detail::QueueLevelReadbackLocked(s, surface, dest, dest_texture_va, rect, u32(src.x2 - src.x1),
+                                               u32(src.y2 - src.y1), u32(dest_x), u32(dest_y), dest_level)))
+          detail::QueueResolveReadbackLocked(s, dest, slice, z, dest_level);  // sasrt-nx (2026-10-30)
         if (dest->extra_levels && LazyResolveMipsOn()) {
           // banjo-nx (2026-10-28, banjo_renut_lazy_resolve_mips; from sa2-nx): made where they are read
           // (FlushResolveMipsLocked), or before level 0 is written another way. Every way a draw takes a texture's words
@@ -20679,6 +30408,75 @@ bool ReadRenderTargetLocked(const u8 *device_state, u32 source, u32 &width, u32 
   return read_back;
 }
 
+// Port 618 (f3-nx v1.0.0 / v1.0.1, YottaImoto/F3NX 5c276b60, its draw.cpp; f3_resolve_lock_readback, off): Fallout 3
+// resolves the frame into its "Screenshot RT" texture and locks the texture's surface to read the pixels on the CPU (the
+// save's thumbnail). Renut keeps a resolve on the host, so the CPU read what the memory held before (noise). Here a 2D
+// 32-bit colour resolve destination's texels come back as the guest's pixels, ReadRenderTargetLocked's way
+// (target_readback_cs through the texture's raw view, RawViewSlotLocked: the stored bytes, a guest pixel the average of
+// the host texels it covers at the texture's render scale), each the big-endian word 0xFFRRGGBB, row after row;
+// 'width' and 'height' clamped to it. False when 'texture_va' is no such texture. Submits and waits for the GPU.
+bool ReadResolvedTextureLocked(u32 texture_va, u32 &width, u32 &height, std::vector<u32> &words) {
+  auto &s = State();
+  HostTexture *t = FindHostTextureLocked(texture_va);
+  if (!t || !t->texture || !t->gpu_written || t->dimension != TextureDimension::Tex2D || t->stacked || t->words)
+    return false;
+  if (t->host_format != plume::RenderFormat::R8G8B8A8_UNORM && t->host_format != plume::RenderFormat::B8G8R8A8_UNORM)
+    return false;
+  if (!s.target_readback_pipeline || !Video::EnsureCommandListLocked())
+    return false;
+  SyncBound(s);
+  width = std::min(width, t->width);
+  height = std::min(height, t->height);
+  if (!width || !height)
+    return false;
+  const uint32_t slot = RawViewSlotLocked(*t);
+  if (slot == kInvalidDescriptor)
+    return false;
+  const uint64_t bytes = uint64_t(width) * height * 4;
+  std::unique_ptr<plume::RenderBuffer> output =
+      s.device->createBuffer(plume::RenderBufferDesc::DefaultBuffer(bytes, StorageBufferFlags()));
+  std::unique_ptr<plume::RenderBuffer> readback = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(bytes));
+  std::unique_ptr<plume::RenderDescriptorSet> set = detail::CreateTargetReadbackSet(s);
+  if (!output || !readback || !set)
+    return false;
+  set->setBuffer(0, output.get());
+  TransitionTextureLocked(t, plume::RenderTextureLayout::SHADER_READ);
+  plume::RenderCommandList *cmd = s.command_list;
+  g_bound.framebuffer = nullptr;
+  cmd->barriers(plume::RenderBarrierStage::COMPUTE,
+                plume::RenderBufferBarrier(output.get(), plume::RenderBufferAccess::WRITE));
+  cmd->setComputePipelineLayout(s.target_readback_layout.get());
+  cmd->setPipeline(s.target_readback_pipeline.get());
+  cmd->setComputeDescriptorSet(s.texture_set.get(), 0);
+  cmd->setComputeDescriptorSet(set.get(), 1);
+  TargetReadbackPush push{};
+  push.texture_index = slot;
+  push.width = width;
+  push.height = height;
+  push.scale_numerator = RenderScale::kNumerators[t->scale.code];
+  push.scale_denominator = RenderScale::kDenominators[t->scale.code];
+  cmd->setComputePushConstants(0, &push, 0, sizeof(push));
+  cmd->dispatch((width + 7) / 8, (height + 7) / 8, 1);
+  cmd->barriers(plume::RenderBarrierStage::COPY,
+                plume::RenderBufferBarrier(output.get(), plume::RenderBufferAccess::READ));
+  cmd->copyBufferRegion(plume::RenderBufferReference(readback.get()), plume::RenderBufferReference(output.get()),
+                        bytes);
+  g_bound.pipeline = nullptr;
+  g_bound.layout = false;
+
+  detail::SubmitAndWaitLocked(s);
+  bool read_back = false;
+  if (const auto *data = static_cast<const u32 *>(readback->map())) {
+    words.assign(data, data + size_t(width) * height);
+    readback->unmap();
+    read_back = true;
+  }
+  Video::RetireLocked(std::move(set));
+  Video::RetireLocked(std::move(output));
+  Video::RetireLocked(std::move(readback));
+  return read_back;
+}
+
 bool FrontBufferWrittenLocked(u32 texture_va) {
   const HostTexture *texture = FindHostTextureLocked(texture_va);
   return texture && texture->texture && texture->gpu_written;
@@ -20710,6 +30508,7 @@ PresentImage FrontBufferImageLocked(u32 texture_va, const i32 scaler[4]) {
 }
 
 PresentImage FrontBufferImageLocked(u32 texture_va) {
+  NoteScanOut(texture_va);  // ssasr-nx (2026-12-01, ssasr_scanout_rows_handover)
   PresentImage image;
   HostTexture *texture = FindHostTextureLocked(texture_va);
   if (!texture || !texture->texture || texture->slot == UINT32_MAX)
@@ -20757,5 +30556,65 @@ bool GuestRangeCardsClean(const u8 *data, size_t bytes, uint64_t proven) {
 uint64_t CardsInterval() {
   return g_flush_serial;
 }
+
+// Port 549 (fnxf_xiii-2, 2026-11-10, renut_read_waits_exports; render/read_wait_rule.h): a file read into guest memory
+// first lets the memexports recorded before it write that memory. FF XIII-2 freed memory its kernels wrote (the save
+// menu's cards) and read the next file into it; on the console the kernels were done long before the read, here they
+// ran after it and the picture showed two save cards. Only while memexports are in use (a draw with exports recorded in
+// the last 2 s): the render thread's queue is drained (what the game recorded before the read runs), then the pending
+// exports over the buffer are waited for and written. Called on the reading guest thread (never the render thread,
+// where Drain returns at once anyway).
+namespace {
+struct ReadWaitStats {
+  std::mutex mutex;
+  uint64_t drains = 0, waits = 0;
+  double drain_ms = 0, wait_ms = 0, longest_ms = 0;
+  std::chrono::steady_clock::time_point last_log = std::chrono::steady_clock::now();
+} g_read_wait;
+
+void BeforeGuestFileRead(uint32_t guest_buffer, uint32_t bytes) {
+  static const bool on = REXCVAR_GET(renut_read_waits_exports);
+  const auto t0 = std::chrono::steady_clock::now();
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t0.time_since_epoch()).count();
+  if (!ReadWaitWanted(on, bytes, now_ms, g_export_recorded_ms.load(std::memory_order_relaxed)))
+    return;
+  render_thread::Drain();
+  const auto t1 = std::chrono::steady_clock::now();
+  bool waited = false;
+  {
+    std::lock_guard lock(State().mutex);
+    if (const u32 slots = PendingExportSlots(guest_buffer, bytes)) {
+      WaitForExportsLocked(slots);
+      waited = true;
+    }
+  }
+  const auto t2 = std::chrono::steady_clock::now();
+  const double drain_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  const double wait_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+  std::lock_guard lock(g_read_wait.mutex);
+  ++g_read_wait.drains;
+  g_read_wait.drain_ms += drain_ms;
+  if (waited) {
+    ++g_read_wait.waits;
+    g_read_wait.wait_ms += wait_ms;
+  }
+  g_read_wait.longest_ms = std::max(g_read_wait.longest_ms, drain_ms + wait_ms);
+  if (t2 - g_read_wait.last_log >= std::chrono::seconds(10)) {
+    RGPU_INFO("[readwait] in 10 s: {} file reads drained the render queue ({:.1f} ms), {} waited for memexports over "
+              "their buffer ({:.1f} ms), longest {:.1f} ms (renut_read_waits_exports)",
+              g_read_wait.drains, g_read_wait.drain_ms, g_read_wait.waits, g_read_wait.wait_ms, g_read_wait.longest_ms);
+    g_read_wait.drains = g_read_wait.waits = 0;
+    g_read_wait.drain_ms = g_read_wait.wait_ms = g_read_wait.longest_ms = 0;
+    g_read_wait.last_log = t2;
+  }
+}
+// Installed at start (before the configuration is read, so the key is tested inside: off, a read costs a call and a
+// test).
+struct ReadWaitInstall {
+  ReadWaitInstall() {
+    rex::kernel::xboxkrnl::SetBeforeReadHook(&BeforeGuestFileRead);  // io_hooks.h
+  }
+} g_read_wait_install;
+}  // namespace
 
 } // namespace renut::gpu

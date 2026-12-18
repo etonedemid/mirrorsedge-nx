@@ -5,7 +5,7 @@
 // Each comes back with its own file once it has been moved to Beautiful Katamari's functions (docs/katamari-notes.md).
 
 #include <rex/cvar.h>
-#include <rex/logging.h>
+#include <rex/logging.h>  // pgr3-nx (2026-12-01): renutSetPresentationInterval's line
 #include <rex/platform.h>
 
 #if REX_PLATFORM_SWITCH
@@ -21,8 +21,14 @@
 
 #include "profiler/profiler.h"
 #include "renut_engine/display_sync.h"
+#include "renut_engine/limiter_spin.h"  // port 698
 
 // N&B's XAudio natives (its reverb and sample-rate converter at N&B's addresses).
+// Port 698 (Street12-NX v0.91.0): see renut_engine/limiter_spin.h.
+REXCVAR_DEFINE_BOOL(renut_limiter_spin_hint, false, "Nuts&Bolts/Performance",
+                    "The frame limiter's last 50 us before a release spin on the CPU's yield hint, not 400 us of kernel yields "
+                    "(65,000 syscalls a second at a 30 fps cap). false: as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_native_reverb, false, "Katamari/Not built", "N&B's native XAudio reverb (not in this port)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_native_reverb_verify, false, "Katamari/Not built", "Verify mode of the above (not in this port)")
@@ -65,9 +71,39 @@ void KatamariApplyNoAutoSleep() {
 }
 
 // The frame cap (renut_engine/frameHooks.cpp's limiter, not built here because of its N&B hooks).
-REXCVAR_DEFINE_STRING(frame_cap, "Off", "Katamari/Performance",
-                      "Frame rate cap: Off (the game's own, uncapped as on the Xbox 360) or a number of frames a second")
+// pgr3-nx (2026-12-01, the city runs against the emulated GPU): "Game", the default here, paces as the game's own
+// presentation interval asks (D3DPRESENT_PARAMETERS.PresentationInterval at CreateDevice, d3d/hooks/device.cpp:
+// renutSetPresentationInterval): PGR3 asks for D3DPRESENT_INTERVAL_TWO, 30 fps on the 360, and Renut ignored it, so the
+// game ran at the display's refresh or faster (72-98 game frames a second in a PC race) and its speed motion blur,
+// which follows the camera's movement in a frame, was a half to a third of the console's (Tokyo at 101 mph: none
+// visible; the emulated GPU's reference blurred). Interval 1 or immediate (Geometry Wars, Katamari): as "Off".
+REXCVAR_DEFINE_STRING(frame_cap, "Game", "Katamari/Performance",
+                      "Frame rate cap: Game (the default: the game's own presentation interval, PGR3's 30 fps as on "
+                      "the Xbox 360), Off (no cap: up to the display's refresh; smoother, PGR3's motion blur weaker) or "
+                      "a number of frames a second")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// pgr3-nx (2026-12-01): the game's presentation interval (D3DPRESENT_INTERVAL_*: 1 one refresh, 2 two, 4 three, 8 four,
+// 0x80000000 immediate), set at its CreateDevice; frame_cap "Game" paces 60 / refreshes a second (0: no cap).
+static std::atomic<int> g_game_interval_fps{0};
+void renutSetPresentationInterval(uint32_t interval) {
+  const int fps = interval == 2 ? 30 : interval == 4 ? 20 : interval == 8 ? 15 : 0;
+  // Port 496 (hardened): the first call is always logged (a game asking for one refresh or immediate says so too).
+  static std::atomic<bool> logged{false};
+  if (g_game_interval_fps.exchange(fps, std::memory_order_relaxed) != fps || fps ||
+      !logged.exchange(true, std::memory_order_relaxed))
+    REXLOG_INFO("[renut] the game's presentation interval {:08X}: frame_cap \"Game\" paces {}", interval,
+                fps ? std::to_string(fps) + " frames a second" : std::string("as \"Off\" (the display's refresh)"));
+}
+namespace {
+// frame_cap's value as frames a second; -1 for "Game" (the game's interval, read at each frame).
+int FrameCapSetting() {
+  const std::string &v = REXCVAR_GET(frame_cap);
+  if (v == "Game" || v == "game")
+    return -1;
+  return v.empty() || v == "Off" ? 0 : std::atoi(v.c_str());
+}
+}  // namespace
 
 // katamari-nx (2026-11-02, the user's request: a 30 fps cap in katamari.toml, off by default): renutFrameLimit of
 // renut_engine/frameHooks.cpp, called at the end of the game's Swap (d3d/hooks/device.cpp). With the display's refresh
@@ -76,23 +112,32 @@ REXCVAR_DEFINE_STRING(frame_cap, "Off", "Katamari/Performance",
 // blur-nx (2026-11-18, the game menu): the cap chosen in the menu, from the next frame (-1: frame_cap's, read at start).
 // The key itself stays as read (a string another thread would be writing); the menu writes the player's file.
 static std::atomic<int> g_frame_cap_live{-1};
-void BlurSetFrameCapLive(int fps) { g_frame_cap_live.store(fps < 0 ? 0 : fps, std::memory_order_relaxed); }
+// pgr3-nx (2026-12-01): -2 is "Game" (the game's presentation interval).
+void BlurSetFrameCapLive(int fps) {
+  g_frame_cap_live.store(fps == -2 ? -2 : fps < 0 ? 0 : fps, std::memory_order_relaxed);
+}
 int BlurFrameCapNow() {
   const int live = g_frame_cap_live.load(std::memory_order_relaxed);
   if (live >= 0)
     return live;
-  const std::string &v = REXCVAR_GET(frame_cap);
-  return v.empty() || v == "Off" ? 0 : std::atoi(v.c_str());
+  const int setting = live == -2 ? -1 : FrameCapSetting();
+  return setting < 0 ? g_game_interval_fps.load(std::memory_order_relaxed) : setting;
 }
+
+// Port 742 (blacklight_reswitch; renut_lsfg_low_latency): the rate LSFG holds the game to (30, 25 or 20; 0: none), from
+// lsfg_present.cpp at each frame it shows. A port with a limiter of its own takes this and the line that reads it.
+std::atomic<int> g_renut_lsfg_hold_fps{0};
 
 void renutFrameLimit() {
   using clock = std::chrono::steady_clock;
-  static const int configured = [] {
-    const std::string &v = REXCVAR_GET(frame_cap);
-    return v.empty() || v == "Off" ? 0 : std::atoi(v.c_str());
-  }();
+  static const int configured = FrameCapSetting();
   const int live = g_frame_cap_live.load(std::memory_order_relaxed);
-  const int fps = live >= 0 ? live : configured;
+  int fps = live >= 0 ? live
+            : (live == -2 || configured < 0) ? g_game_interval_fps.load(std::memory_order_relaxed)  // "Game"
+                                             : configured;
+  // Port 742: LSFG's 25 x2 / 20 x2, the game at that rate at most (a lower cap stays).
+  if (const int held = g_renut_lsfg_hold_fps.load(std::memory_order_relaxed); held > 0 && (fps <= 0 || fps > held))
+    fps = held;
   // pacman-nx (2026-11-03, pacman_vblank_display_sync, futari-nx's): with no frame cap the display's refresh starts the
   // game's next frame (display_sync.h). The game's speed follows its frames.
   if (fps <= 0) {
@@ -111,7 +156,8 @@ void renutFrameLimit() {
   const clock::time_point wait_start = clock::now();
   clock::time_point now = wait_start;
   const auto frame = std::chrono::duration_cast<clock::duration>(std::chrono::duration<double>(1.0 / fps));
-  constexpr auto kTail = std::chrono::microseconds(400);
+  const bool spin_hint = renut::limiter::SpinHintOn();  // port 698
+  const auto kTail = renut::limiter::Tail(spin_hint);
   const auto wait_until = [&](clock::time_point target) {
     for (;;) {
       now = clock::now();
@@ -120,7 +166,7 @@ void renutFrameLimit() {
       if (target - now > kTail)
         std::this_thread::sleep_for(target - now - kTail);
       else
-        std::this_thread::yield();
+        renut::limiter::SpinPause(spin_hint);
     }
   };
   bool anchored = false;

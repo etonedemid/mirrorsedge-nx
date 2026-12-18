@@ -11,6 +11,7 @@
 // Must come before banjo_hot_bulk_5.inc (TryCustomOverride is read by that copy's hook); if the tool ever moves
 // 8280D270 to another shard, move this too (the start-up log line below says whether it runs).
 #include "hot/n_8280D270.h"
+#include "hot/n_827306C0.h"
 #include "me/me_verify.h"
 #include "me/mirrorsedge_occlusion.h"
 extern std::atomic<uint64_t> g_banjo_game_frames;
@@ -25,7 +26,55 @@ REXCVAR_DEFINE_INT32(mirrorsedge_query_fixed, -1, "Mirror's Edge",
                      "Test: the sample count every occlusion query returns in GetData (-1 = the ring's own value)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// mirrorsedge-nx (2026-12-01, owner: cop and object glows through closed doors): UE3's depth prepass (sub_827306C0;
+// r3 = the scene renderer) draws only the occluder meshes big enough on screen, and this game issues the occlusion
+// queries (sub_827AD360, per view) right after it, so a glow behind a door, a car or a crate tested visible: their
+// depth comes only in the base pass (where.nro: every query box sat after 70-300 depth-writing draws and before
+// 110-440 more). The engine has the other order too: sub_82731360, after the base pass (sub_8272FBF0), issues them
+// when renderer + 172 is 0. +172 (1 from the constructor sub_8272CDA8) is "use the depth prepass": sub_827306C0 draws
+// the prepass and its queries only when it is set, so clearing it for the whole frame also dropped the prepass
+// (after201: 516 depth-only draws -> 4, the scene's pixels shaded without early depth, docs run 140). So: +172 stays
+// 1 through the prepass, and each view's word at +1656 (sub_827AD360 returns at once while it is set; nothing else in
+// the prepass reads it) is set there, so the prepass draws but issues nothing; then +1656 goes back and +172 to 0,
+// and sub_82731360 issues the queries against the whole opaque depth. The next prepass sets +172 again. The results
+// reach Unreal frames later anyway, so the later issue costs nothing.
+REXCVAR_DEFINE_BOOL(mirrorsedge_occlusion_after_base, true, "Mirror's Edge",
+                    "Occlusion queries issued after the base pass (the whole opaque depth) instead of after the depth "
+                    "prepass (occluders only): glows behind doors, cars and crates then read hidden")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 namespace banjo::hot {
+template <>
+[[gnu::always_inline]] inline bool TryCustomOverride<&n_827306C0::Native>(PPCContext& ctx, uint8_t* base) {
+  static const bool on = REXCVAR_GET(mirrorsedge_occlusion_after_base);
+  const uint32_t renderer = ctx.r3.u32;
+  if (!on || renderer < 0x10000u || renderer > 0xFFFFF000u) return false;
+  auto load32 = [base](uint32_t a) {
+    uint32_t v;
+    std::memcpy(&v, base + a, 4);
+    return __builtin_bswap32(v);
+  };
+  auto store32 = [base](uint32_t a, uint32_t v) {
+    v = __builtin_bswap32(v);
+    std::memcpy(base + a, &v, 4);
+  };
+  const uint32_t views = load32(renderer + 68);
+  const uint32_t count = std::min<uint32_t>(load32(renderer + 72), 8);  // views of a frame (split screen: 2)
+  uint32_t saved[8];
+  const bool views_ok = views >= 0x10000u && views + count * 1936u <= 0xFFFFF000u;
+  store32(renderer + 172, 1);
+  if (views_ok)
+    for (uint32_t i = 0; i < count; ++i) {
+      saved[i] = load32(views + i * 1936u + 1656);
+      store32(views + i * 1936u + 1656, 1);
+    }
+  n_827306C0::Native(ctx, base);
+  if (views_ok)
+    for (uint32_t i = 0; i < count; ++i) store32(views + i * 1936u + 1656, saved[i]);
+  store32(renderer + 172, 0);
+  return true;
+}
+
 template <>
 [[gnu::always_inline]] inline bool TryCustomOverride<&n_8280D270::Native>(PPCContext& ctx, uint8_t* base) {
   static const bool on = REXCVAR_GET(mirrorsedge_query_instant);

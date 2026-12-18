@@ -34,6 +34,7 @@ struct FileShaders {
   std::FILE* principal = nullptr;  // only under `read`
   std::mutex read;              // on-demand reads (Shader::Spirv): one entry at a time
   std::mutex publication;          // held only to publish one entry (never across a read)
+  FilterSpirv filter = nullptr;    // LibraryShaders::Filter: applied to an entry's SPIR-V before it is published
   ~FileShaders() {
     if (principal) std::fclose(principal);
   }
@@ -199,6 +200,7 @@ const char* ReadEntry(std::FILE* f, const Shader& s, std::vector<uint8_t>& tempo
 }
 
 void Publish(FileShaders& a, const Shader& s, std::vector<uint32_t>&& spirv) {
+  if (a.filter && !s.ready.v.load(std::memory_order_acquire)) a.filter(spirv, s.vertices);
   std::lock_guard<std::mutex> l(a.publication);
   if (s.ready.v.load(std::memory_order_relaxed)) return;
   s.spirv_lazy = std::move(spirv);
@@ -296,6 +298,14 @@ void LibraryShaders::Load(const std::filesystem::path& file) {
   f.seekg(0);
   Require(bool(f.read(reinterpret_cast<char*>(data.data()), data.size())), "Incomplete package read");
   Load(data);
+}
+
+void LibraryShaders::Filter(FilterSpirv filter) {
+  if (file_) {
+    file_->filter = filter;
+  } else if (filter) {
+    for (Shader& s : shaders_) filter(s.spirv, s.vertices);
+  }
 }
 
 void LibraryShaders::LoadIndexed(const std::filesystem::path& package,

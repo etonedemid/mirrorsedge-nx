@@ -57,6 +57,12 @@ REXCVAR_DEFINE_DOUBLE(switch_software_keyboard_test, 0.0, "Kernel",
 // XShowMessageBoxUI. The SDK's ImGui dialog for it was never seen on the console (its overlapped never completed: the
 // game held XN_SYS_UI on and took no input), so on the Switch a message box takes the button the game focused, as with
 // headless (the route runs' answer: the creation, the save, the story and the battle went through), and is logged.
+// Port 398 (tekken6-nx v1.0.1): see MessageBoxDialog::DrawScaled.
+REXCVAR_DEFINE_BOOL(xam_message_box_pad, true, "Kernel",
+                    "A system message box's ImGui dialog takes the controller: the game's default button focused with "
+                    "the cursor shown, the left stick moves it, the bottom or right face button or + accepts "
+                    "(tekken6-nx). false: the first button focused, the D-pad only, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(switch_message_box_focused, true, "Kernel",
                     "Switch: a system message box (XamShowMessageBoxUI) is answered at once with the button the game "
                     "focused, as with headless, and logged. false = the SDK's ImGui dialog (never shown on the console)");
@@ -283,16 +289,61 @@ class MessageBoxDialog : public XamDialog {
       if (description_.size()) {
         ImGui::Text("%s", description_.c_str());
       }
-      if (first_draw) {
-        ImGui::SetKeyboardFocusHere();
-      }
-      for (size_t i = 0; i < buttons_.size(); ++i) {
-        if (ImGui::Button(buttons_[i].c_str())) {
-          chosen_button_ = static_cast<uint32_t>(i);
-          ImGui::CloseCurrentPopup();
-          Close();
+      // Port 398 (tekken6-nx v1.0.1, 2026-11-27; xam_message_box_pad): the box answers the controller as the system's
+      // would. The focus went to the first button, not the game's default one, with no cursor drawn, and only one face
+      // button accepted (which one depends on the Xbox 360 layout by position or by letter), so a Switch Lite player
+      // could only choose by touch. With the key on: the game's default button focused and the cursor shown from the
+      // start, the D-pad and the left stick move it (ImGui moves it with the D-pad only; the stick is read here, left or
+      // up the previous button, right or down the next, repeating when held), and either bottom or right face button or
+      // + accepts the button under the cursor. false: as before.
+      static const bool pad = REXCVAR_GET(xam_message_box_pad);
+      if (!pad) {
+        if (first_draw) {
+          ImGui::SetKeyboardFocusHere();
         }
-        ImGui::SameLine();
+        for (size_t i = 0; i < buttons_.size(); ++i) {
+          if (ImGui::Button(buttons_[i].c_str())) {
+            chosen_button_ = static_cast<uint32_t>(i);
+            ImGui::CloseCurrentPopup();
+            Close();
+          }
+          ImGui::SameLine();
+        }
+      } else if (!buttons_.empty()) {
+        if (first_draw) {
+          ImGui::SetNavCursorVisible(true);
+        }
+        const bool accept = ImGui::IsKeyPressed(ImGuiKey_GamepadFaceDown, false) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadStart, false);
+        const int step = (ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight, true) ||
+                          ImGui::IsKeyPressed(ImGuiKey_GamepadLStickDown, true))
+                             ? 1
+                         : (ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft, true) ||
+                            ImGui::IsKeyPressed(ImGuiKey_GamepadLStickUp, true))
+                             ? -1
+                             : 0;
+        const int focus =
+            first_draw ? int(std::min<size_t>(default_button_, buttons_.size() - 1)) : stick_focus_;
+        stick_focus_ = -1;
+        for (size_t i = 0; i < buttons_.size(); ++i) {
+          if (int(i) == focus) {
+            ImGui::SetKeyboardFocusHere();
+          }
+          const bool pressed = ImGui::Button(buttons_[i].c_str());
+          if (step && ImGui::IsItemFocused()) {
+            const int n = int(buttons_.size());
+            stick_focus_ = (int(i) + step + n) % n;
+            ImGui::SetNavCursorVisible(true);
+          }
+          if (pressed || (!first_draw && accept && ImGui::IsItemFocused())) {
+            chosen_button_ = static_cast<uint32_t>(i);
+            ImGui::CloseCurrentPopup();
+            Close();
+            break;
+          }
+          ImGui::SameLine();
+        }
       }
       ImGui::Spacing();
       ImGui::Spacing();
@@ -309,6 +360,7 @@ class MessageBoxDialog : public XamDialog {
   std::vector<std::string> buttons_;
   uint32_t default_button_ = 0;
   uint32_t chosen_button_ = 0;
+  int stick_focus_ = -1;  // port 398: the button the left stick moved the cursor to, focused at the next draw
 };
 
 // https://www.se7ensins.com/forums/threads/working-xshowmessageboxui.844116/

@@ -10,6 +10,11 @@
  */
 
 #include <rex/filesystem/devices/host_path_entry.h>
+
+#include <cctype>
+#include <string>
+#include <utility>
+#include <vector>
 #include <rex/filesystem/devices/host_path_file.h>
 #include "startup_trace.h"
 
@@ -172,6 +177,32 @@ HostPathEntry::~HostPathEntry() {
   }
 }
 
+// Port 693 (Street12-NX v0.91.0, 2026-12-05; GPL-3.0): a game file served from another host file (the app's patched copy
+// of it, made from the game's own: FIFA Street's text with the Switch's names). Set before the VFS is mounted, read when
+// its entries are made (a later call changes only entries made after it). Nothing changes until an app sets one.
+REXCVAR_DEFINE_BOOL(host_file_overrides, true, "Filesystem",
+                    "A game file an app named in SetHostFileOverride is served from the replacement host file (the size "
+                    "of the replacement, a plain file). false: every file is its own, as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+namespace {
+std::vector<std::pair<std::string, std::filesystem::path>>& HostFileOverrides() {
+  static std::vector<std::pair<std::string, std::filesystem::path>> overrides;
+  return overrides;
+}
+}  // namespace
+
+void SetHostFileOverride(const std::string& suffix, const std::filesystem::path& replacement) {
+  // An empty suffix would match every file, an empty replacement none: both refused.
+  if (suffix.empty() || replacement.empty()) {
+    REXFS_WARN("SetHostFileOverride: an empty suffix or replacement; not set");
+    return;
+  }
+  std::string key = suffix;
+  for (char& c : key) c = char(std::tolower(static_cast<unsigned char>(c)));
+  HostFileOverrides().emplace_back(std::move(key), replacement);
+}
+
 HostPathEntry* HostPathEntry::Create(Device* device, Entry* parent,
                                      const std::filesystem::path& full_path,
                                      rex::filesystem::FileInfo file_info, const IndexHint* hint) {
@@ -312,8 +343,29 @@ HostPathEntry* HostPathEntry::Create(Device* device, Entry* parent,
     lz4_size = hint->size;
     name = hint->guest_name;
   }
+  std::filesystem::path host_path = full_path;
+  static const bool overrides_on = REXCVAR_GET(host_file_overrides);
+  if (overrides_on && !HostFileOverrides().empty() && file_info.type == rex::filesystem::FileInfo::Type::kFile) {
+    std::string generic = full_path.generic_string();
+    for (char& c : generic) c = char(std::tolower(static_cast<unsigned char>(c)));
+    for (const auto& [suffix, replacement] : HostFileOverrides()) {
+      rex::filesystem::FileInfo info;
+      if (generic.size() < suffix.size() || generic.compare(generic.size() - suffix.size(), suffix.size(), suffix) != 0)
+        continue;
+      // Audit: a suffix that does not begin with '/' must start at a path component ("locale.big" is not "xlocale.big").
+      if (suffix.front() != '/' && generic.size() > suffix.size() && generic[generic.size() - suffix.size() - 1] != '/')
+        continue;
+      if (!rex::filesystem::GetInfo(replacement, &info))
+        continue;
+      host_path = replacement;
+      file_info.total_size = info.total_size;
+      lz4_blocks = xmo = xmop = opus_pcm = sfd_hevc = false;
+      REXFS_INFO("{} is served from {}", rex::path_to_utf8(full_path), rex::path_to_utf8(replacement));
+      break;
+    }
+  }
   auto path = rex::string::utf8_join_guest_paths(parent->path(), name);
-  auto entry = new HostPathEntry(device, parent, path, full_path);
+  auto entry = new HostPathEntry(device, parent, path, host_path);
   entry->lz4_blocks_ = lz4_blocks;
   entry->xmo_ = xmo;
   entry->xmop_ = xmop;
@@ -463,11 +515,20 @@ bool HostPathEntry::Truncate() {
     return true;
   }
 #endif
-  auto file = rex::filesystem::OpenFile(host_path_, "wb");
-  if (!file) {
-    return false;
+  auto file_handle = rex::filesystem::FileHandle::OpenExisting(
+      host_path_, FileAccess::kGenericWrite,
+      static_cast<HostPathDevice*>(device_)->allow_share_delete());
+  if (file_handle) {
+    if (!file_handle->SetLength(0)) {
+      return false;
+    }
+  } else {
+    auto file = rex::filesystem::OpenFile(host_path_, "wb");
+    if (!file) {
+      return false;
+    }
+    fclose(file);
   }
-  fclose(file);
   size_ = 0;
   allocation_size_ = 0;
   return true;
@@ -503,11 +564,16 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
   if (entry->attributes() & kFileAttributeDirectory) {
     // Delete entire directory and contents.
     auto removed = std::filesystem::remove_all(full_path, ec);
-    return removed >= 1 && removed != static_cast<std::uintmax_t>(-1);
+    if (removed < 1 || removed == static_cast<std::uintmax_t>(-1)) {
+      return false;
+    }
   } else {
     // Delete file.
-    return !std::filesystem::is_directory(full_path, ec) && std::filesystem::remove(full_path, ec);
+    if (std::filesystem::is_directory(full_path, ec) || !std::filesystem::remove(full_path, ec)) {
+      return false;
+    }
   }
+  return std::filesystem::status(full_path, ec).type() == std::filesystem::file_type::not_found;
 }
 
 X_STATUS HostPathEntry::RenameEntryInternal(const std::vector<std::string_view>& path_parts) {
@@ -573,10 +639,24 @@ bool HostPathEntry::SetAttributes(uint64_t attributes) {
   return true;
 }
 
+// Port 548 (fnxf_xiii-2, 2026-11-18): the timestamps of an entry made from a quick listing (ListFilesQuick), from the
+// disk; a stat that fails leaves them 0, as the quick listing gave them.
+void HostPathEntry::LoadTimes() {
+  times_pending_ = false;
+  rex::filesystem::FileInfo info{};
+  if (rex::filesystem::GetInfo(host_path_, &info)) {
+    create_timestamp_ = info.create_timestamp;
+    access_timestamp_ = info.access_timestamp;
+    write_timestamp_ = info.write_timestamp;
+  }
+}
+
 bool HostPathEntry::SetCreateTimestamp(uint64_t timestamp) {
   if (device_->is_read_only()) {
     return false;
   }
+  if (times_pending_)
+    LoadTimes();  // port 548: the others from the disk first
   create_timestamp_ = timestamp;
   return true;
 }
@@ -585,6 +665,8 @@ bool HostPathEntry::SetAccessTimestamp(uint64_t timestamp) {
   if (device_->is_read_only()) {
     return false;
   }
+  if (times_pending_)
+    LoadTimes();  // port 548
   access_timestamp_ = timestamp;
   return true;
 }
@@ -593,6 +675,8 @@ bool HostPathEntry::SetWriteTimestamp(uint64_t timestamp) {
   if (device_->is_read_only()) {
     return false;
   }
+  if (times_pending_)
+    LoadTimes();  // port 548
   write_timestamp_ = timestamp;
   return true;
 }

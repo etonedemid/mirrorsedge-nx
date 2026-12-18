@@ -1,0 +1,49 @@
+# Prefetch rules (tools/prefetch_ahead.py), found by tools/prefetch_tune.py on a trace of this game.
+822773A4 list 1500 1508 1738 1632 1676 304f 368f 256f 1788f 208f    # : without it +3.98 % of the cycles
+82265D50 lines 1856 1920 1952 2146    # : without it +1.60 % of the cycles
+827987E4 array 24 40    # : without it +1.54 % of the cycles
+82268BFC lines 3390f 3400f 1936f 1904f    # : without it +0.91 % of the cycles
+82247424 lines 7070 7088f 5632f 6980f 7020f 6928f    # : without it +0.90 % of the cycles
+82656F44 array 8 0 68    # sub_8265A358 lwz r11,12(r31): without it +0.81 % of the cycles
+8227A298 lines 456 396    # : without it +0.64 % of the cycles
+8227A298 ahead 1840f    # : without it +0.55 % of the cycles
+82277300 ahead 64    # : without it +0.47 % of the cycles
+8227A2E8 ahead 512f    # : without it +0.33 % of the cycles
+82288400 ahead 512f    # : without it +0.32 % of the cycles
+82790F38 array 20 28    # : without it +0.32 % of the cycles
+82268734 lines 780    # : without it +0.17 % of the cycles
+827A5C34 ahead 256    # sub_827A5B00 lwz r10,24(r4): without it +0.14 % of the cycles
+8278B2D0 ahead 192    # : without it +0.13 % of the cycles
+827A5B38 array 4 8    # : without it +0.12 % of the cycles
+82790F38 via 12 28 12    # : without it +0.11 % of the cycles
+82659D34 array 4 0 16    # : without it +0.10 % of the cycles
+82656F44 via 4 12 28f 36f    # sub_8265A358 lwz r11,12(r31): without it +0.10 % of the cycles
+8278B2F4 ahead 64    # sub_8278B2B8 lwz r10,0(r30): without it +0.09 % of the cycles
+827815B4 ahead 256    # sub_82781560 lwz r11,8(r3): without it +0.08 % of the cycles
+827382EC array 8 36    # : without it +0.08 % of the cycles
+822203D4 lines 272 464 512    # : without it +0.08 % of the cycles
+827A5C28 lines 12 96    # sub_827A5B00 lwz r4,0(r31): without it +0.08 % of the cycles
+8224724C lines 772    # : without it +0.07 % of the cycles
+827A5C34 ahead 128    # sub_827A5B00 lwz r10,24(r4): without it +0.07 % of the cycles
+827A5B38 ahead 256    # : without it +0.07 % of the cycles
+827A5B44 ahead 256    # sub_827A5B00 lhz r10,8(r30): without it +0.06 % of the cycles
+827A5B1C ahead 64    # sub_827A5B00 lwz r11,8(r22): without it +0.06 % of the cycles
+8221F644 ahead -64    # : without it +0.06 % of the cycles
+82659D38 ahead 64    # : without it +0.06 % of the cycles
+827A5B1C ahead -64    # sub_827A5B00 lwz r11,8(r22): without it +0.06 % of the cycles
+82656F4C ahead 128    # : without it +0.06 % of the cycles
+82268738 ahead 384f    # : without it +0.05 % of the cycles
+8276E7FC ahead 256    # : without it +0.05 % of the cycles
+82721EBC ahead -64    # sub_82721E88 lwz r11,96(r23): without it +0.05 % of the cycles
+8277F874 array 8 12    # : without it +0.04 % of the cycles
+82286440 lines 4f 64f 224f    # sub_82286440 lwz r11,1784(r3): without it +0.04 % of the cycles
+827205BC lines 68    # : without it +0.04 % of the cycles
+8271F418 ahead 192    # sub_8271F358 lhz r9,-2(r11): without it +0.04 % of the cycles
+8278B2F4 ahead 256    # sub_8278B2B8 lwz r10,0(r30): without it +0.04 % of the cycles
+8221F55C array 4 24    # : without it +0.03 % of the cycles
+827382F0 ahead 64    # sub_82738260 lwz r27,20(r29): without it +0.03 % of the cycles
+827797F4 array 64 8    # : without it +0.03 % of the cycles
+822746B0 lines 100f 0f 32f    # sub_82274698 lwz r31,1788(r30): without it +0.02 % of the cycles
+827382EC via 4 36 8    # : without it +0.02 % of the cycles
+8271F384 ahead 256    # sub_8271F358 lwz r30,8(r29): without it +0.02 % of the cycles
+827A5B44 ahead 128    # sub_827A5B00 lhz r10,8(r30): without it +0.01 % of the cycles

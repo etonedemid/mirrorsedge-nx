@@ -1,1 +1,1131 @@
-# katamari-nx: indirect call promotions (none until a PC census of this game)
+# katamari-nx: indirect call promotions. renut-ultimate (2026-12-09, game-code ideas 62 and 74; docs/game-code-ideas.md).
+# Idea 62: from a PC census of Beautiful Katamari (240 s from boot: title, menus, attract). Idea 74: merged with the
+# censuses of the build that has those promotions (b1attract: 600 s of title and attract demos, 361 million indirect
+# calls; b1verify, b1census, b1census2: boot and menus), which see only the calls the guards do not catch: every old
+# promotion stays, a site the new censuses show gets their targets after its own (three at most; 21 added), and 700
+# sites only they show are added (tail sites from 1000 included, game-code idea 63). tools/indirect_calls.py --promote
+# turns each into a guarded direct call; the guard compares the target, so the list only has to be good, not complete.
+# Idea 112 (2026-12-10): the census of pass 3's build (b3census, 300 s of attract demos, 34 million calls the guards
+# missed) at a 90 percent bar for two or three targets (tools/indirect_promotions.py --min-single 90): 10 sites added,
+# 7 targets added to old sites (their guards catch 28.9 percent of those calls).
+# <function> <site> <target> [<target2> [<target3>]]   # where it comes from
+82210500 0 824B0540   # idea 74 census (misses of the promoted build): 106931, 90.40 %
+82210500 1 823D0130   # idea 74 census (misses of the promoted build): 106931, 100.00 %
+82210630 0 82492B98   # idea 74 census (misses of the promoted build): 14368, 100.00 %
+822107C8 1000 82491C20   # idea 74 census (misses of the promoted build): 279409, 100.00 %
+822107E0 1000 82492B00   # idea 74 census (misses of the promoted build): 754254, 100.00 %
+822107F8 1000 82491B48   # idea 74 census (misses of the promoted build): 495061, 100.00 %
+82210810 1000 82491B48   # idea 74 census (misses of the promoted build): 470567, 100.00 %
+82210828 0 82491B48   # idea 62: 754613, 100.00 %
+82210828 1 82492B00   # idea 62: 754613, 100.00 %
+82210888 1000 82490C90   # idea 74 census (misses of the promoted build): 1596532, 100.00 %
+822108A0 1000 82491FC8   # idea 74 census (misses of the promoted build): 121358, 100.00 %
+822108B8 1000 82491EC0   # idea 74 census (misses of the promoted build): 120555, 100.00 %
+822108D0 1000 82491170   # idea 74 census (misses of the promoted build): 12925, 100.00 %
+822108F8 1000 82491840   # idea 74 census (misses of the promoted build): 29761, 100.00 %
+82210920 1000 82490E38   # idea 74 census (misses of the promoted build): 10893, 100.00 %
+82210938 0 82490E38   # idea 62: 5731533, 100.00 %
+82210938 1 82490EF8   # idea 62: 5731533, 100.00 %
+82210938 2 82491840   # idea 62: 5731533, 100.00 %
+82210A70 1000 824912C8   # idea 74 census (misses of the promoted build): 1753165, 100.00 %
+82210AA0 1000 82491A30   # idea 74 census (misses of the promoted build): 2407182, 100.00 %
+82210B10 0 824AFB38   # idea 62: 7743332, 100.00 %
+82210B48 1000 82490E38   # idea 74 census (misses of the promoted build): 2080376, 100.00 %
+82210B68 1000 82490E38   # idea 74 census (misses of the promoted build): 112221, 100.00 %
+82210B88 1000 82490E38   # idea 74 census (misses of the promoted build): 153677, 100.00 %
+82210BA8 1000 824910D0   # idea 74 census (misses of the promoted build): 1703891, 100.00 %
+82210BC8 1000 82490EF8   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82210BF0 1000 82490EF8   # idea 74 census (misses of the promoted build): 281883, 100.00 %
+82210C18 1000 82490EF8   # idea 74 census (misses of the promoted build): 157728, 100.00 %
+822118F0 0 824AFB38   # idea 62: 786368, 100.00 %
+822118F0 1 82721B60   # idea 62: 786368, 100.00 %
+822119C8 0 824AFB38   # idea 74 census (misses of the promoted build): 33282, 100.00 %
+822119C8 1 82721AD0   # idea 74 census (misses of the promoted build): 33282, 100.00 %
+82211E30 0 824AFB68   # idea 74 census (misses of the promoted build): 6423, 100.00 %
+82211E30 2 824AFB80   # idea 74 census (misses of the promoted build): 6423, 100.00 %
+822124A8 1 82493858   # idea 62: 788415, 100.00 %
+822124A8 2 82490E38   # idea 62: 763284, 100.00 %
+822125D0 0 82493C20   # idea 62: 6171499, 100.00 %
+82212918 1000 82212A40   # idea 74 census (misses of the promoted build): 113524, 100.00 %
+82212CD0 1000 82212CF8   # idea 74 census (misses of the promoted build): 6909954, 100.00 %
+82212FC8 0 82491E30   # idea 62: 763284, 100.00 %
+82213058 0 82212D88   # idea 62: 763285, 100.00 %
+82213118 0 82492098   # idea 62: 488708, 100.00 %
+822131A8 0 82212D88   # idea 62: 488708, 100.00 %
+822132F0 0 824AFAF0   # idea 62: 763285, 100.00 %
+822132F0 1 824AFAD8   # idea 62: 763285, 100.00 %
+82213730 0 82493FA8   # idea 62: 763284, 100.00 %
+82213730 1 82490E38   # idea 62: 763284, 100.00 %
+82213730 2 82490DA0   # idea 62: 763284, 100.00 %
+82213730 3 8249F098   # idea 62: 763284, 100.00 %
+82213730 4 824AFB38   # idea 62: 763284, 100.00 %
+82213730 5 82492B98   # idea 62: 763284, 100.00 %
+82213730 6 824912C8   # idea 62: 763284, 100.00 %
+82213730 7 82490C90   # idea 62: 763284, 100.00 %
+82213730 8 82490E38   # idea 62: 763284, 100.00 %
+82213730 9 824910D0   # idea 62: 763284, 100.00 %
+82213730 10 82722010   # idea 62: 763284, 100.00 %
+82213730 11 82722170   # idea 62: 763284, 100.00 %
+82213730 12 82721E88   # idea 62: 763284, 100.00 %
+82213730 13 82490E38   # idea 62: 763284, 100.00 %
+82213730 14 82490EF8   # idea 62: 763284, 100.00 %
+82213730 15 82491840   # idea 62: 763284, 100.00 %
+82213730 16 82491B48   # idea 62: 763284, 100.00 %
+82213730 17 82492B00   # idea 62: 763284, 100.00 %
+82213730 18 82491C20   # idea 62: 763284, 100.00 %
+82213730 19 82490CF8   # idea 62: 763284, 100.00 %
+82213730 20 82490C90   # idea 62: 763284, 100.00 %
+82213A90 0 82493FF8   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 1 8249F098   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 2 824AFB38   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 3 82492B98   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 4 82722010   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 5 82722170   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 6 82721E88   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 7 824912C8   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 8 82490C90   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 9 82490E38   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 10 824910D0   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 11 82490E38   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 12 82491B48   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 13 82492B00   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 14 82491C20   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 15 82490CF8   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213A90 16 82490C90   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+82213DA8 0 824AFAF0   # idea 62: 763285, 100.00 %
+82213DA8 1 824AFAD8   # idea 62: 763285, 100.00 %
+82213DA8 2 824AFAC0   # idea 62: 763285, 100.00 %
+822186D0 0 82662AF0   # idea 62: 3034017, 100.00 %
+822186D0 1 82661DC8   # idea 62: 3034017, 100.00 %
+8221AA48 0 824AFAF0   # idea 74 census (misses of the promoted build): 16843, 100.00 %
+8221AA48 1 824AFAD8   # idea 74 census (misses of the promoted build): 16843, 100.00 %
+8221AA48 2 824AFAF0   # idea 74 census (misses of the promoted build): 16843, 100.00 %
+8221AA48 3 824AFAD8   # idea 74 census (misses of the promoted build): 16843, 100.00 %
+8221F4F8 0 8278B2B8   # idea 62: 2515396, 100.00 %
+8221FDF0 0 82795148   # idea 74 census (misses of the promoted build): 82992, 100.00 %
+8221FDF0 1 82795148   # idea 74 census (misses of the promoted build): 82992, 100.00 %
+8221FDF0 2 82795148   # idea 74 census (misses of the promoted build): 82992, 100.00 %
+8221FDF0 3 82795148   # idea 74 census (misses of the promoted build): 13568, 100.00 %
+8221FDF0 4 82795148   # idea 74 census (misses of the promoted build): 13568, 100.00 %
+82220388 0 82654630   # idea 62: 2343562, 100.00 %
+822204E8 0 826533F8   # idea 62: 565700, 100.00 %
+822204E8 1 82654FD0   # idea 62: 565700, 100.00 %
+82220E98 0 824903C0   # idea 74 census (misses of the promoted build): 145169, 100.00 %
+82221268 1000 8277F8E8   # idea 74 census (misses of the promoted build): 6856, 100.00 %
+82221CB0 0 8276B8B8   # idea 62: 458339, 100.00 %
+82221CB0 1 82798C08   # idea 62: 458339, 100.00 %
+82221CB0 2 827771B8   # idea 62: 458339, 100.00 %
+82221CB0 3 8279AF40   # idea 62: 458339, 100.00 %
+82223598 0 82653DA0   # idea 74 census (misses of the promoted build): 8493, 100.00 %
+82223598 1 8265A358   # idea 74 census (misses of the promoted build): 8493, 100.00 %
+822236B8 1 82774590   # idea 74 census (misses of the promoted build): 15830, 100.00 %
+82223AD8 1 82774590   # idea 74 census (misses of the promoted build): 7438, 100.00 %
+82223D08 0 8279B668   # idea 74 census (misses of the promoted build): 183717, 100.00 %
+82223D08 1 8279B658   # idea 74 census (misses of the promoted build): 183717, 100.00 %
+82223F58 0 82491B48   # idea 62: 402400, 100.00 %
+82223F58 1 82492B00   # idea 62: 402400, 100.00 %
+82223F58 2 82746438   # idea 62: 402400, 100.00 %
+82223F58 3 824912C8   # idea 62: 402400, 100.00 %
+82223F58 4 82656DF8   # idea 62: 402400, 100.00 %
+82224158 0 82799648   # idea 62: 402399, 100.00 %
+822241D8 0 8277BC70   # idea 62: 402401, 100.00 %
+822241D8 1 827771B8   # idea 62: 402401, 100.00 %
+822241D8 2 8279AF40   # idea 62: 402401, 100.00 %
+822241D8 3 8277B408   # idea 62: 402401, 100.00 %
+82226A90 0 824AFAD8   # idea 74 census (misses of the promoted build): 248255, 100.00 %
+82226A90 1 824AFAF0   # idea 74 census (misses of the promoted build): 248255, 100.00 %
+82227800 0 8249C960   # idea 62: 763285, 100.00 %
+82227800 1 82227940   # idea 62: 763285, 100.00 %
+822290E8 0 82490CF8   # idea 62: 5391461, 100.00 %
+82229570 0 8265A358 82651C20 82659D00   # idea 62: 3530517, 99.53 %; idea 74 census (misses of the promoted build): 34012, 100.00 %
+8222BB38 0 82493C20   # idea 74 census (misses of the promoted build): 12755, 100.00 %
+8222BC68 0 82490CF8   # idea 74 census (misses of the promoted build): 12755, 100.00 %
+8222C390 0 82490C90   # idea 74 census (misses of the promoted build): 25180, 100.00 %
+8222C390 1 82490CF8   # idea 74 census (misses of the promoted build): 25180, 100.00 %
+82235228 0 822A6868   # idea 74 census (misses of the promoted build): 16216, 100.00 %
+82239C90 1000 8223B568 8223A418 8223B690   # idea 74 census (misses of the promoted build): 16208, 100.00 %
+82239CB0 0 82239E70 8223B4E0   # idea 74 census (misses of the promoted build): 28435, 100.00 %
+82239D20 1000 82239C90   # idea 74 census (misses of the promoted build): 16208, 100.00 %
+8223A418 0 8223A9C8   # idea 74 census (misses of the promoted build): 6074, 100.00 %
+8223A418 1 8223A638   # idea 74 census (misses of the promoted build): 6074, 100.00 %
+8223A418 2 8223A6F8   # idea 74 census (misses of the promoted build): 6074, 100.00 %
+8223B568 0 8223A6F8   # idea 74 census (misses of the promoted build): 6083, 100.00 %
+8223B568 1 8223A9C8   # idea 74 census (misses of the promoted build): 6083, 100.00 %
+8223B690 0 8223A9C8   # idea 74 census (misses of the promoted build): 4051, 100.00 %
+8223B690 1 8223A638   # idea 74 census (misses of the promoted build): 4051, 100.00 %
+822496D0 1000 82420EB0   # idea 74 census (misses of the promoted build): 16104, 98.24 %
+82249730 1000 82420EB8   # idea 74 census (misses of the promoted build): 16104, 98.24 %
+82249790 1000 82420EC0   # idea 74 census (misses of the promoted build): 16104, 98.24 %
+822497F0 1000 82420EC8   # idea 74 census (misses of the promoted build): 16104, 98.24 %
+82249850 0 82420E88   # idea 74 census (misses of the promoted build): 32104, 98.23 %
+8224ABC8 0 82421390   # idea 74 census (misses of the promoted build): 13812, 97.97 %
+8224AD18 0 82421390   # idea 74 census (misses of the promoted build): 13812, 97.97 %
+8224E9E0 0 82338978   # idea 74 census (misses of the promoted build): 16248, 100.00 %
+82265E90 0 82267658   # idea 74 census (misses of the promoted build): 447394, 100.00 %
+82266060 0 82267658   # idea 74 census (misses of the promoted build): 450344, 100.00 %
+82266060 2 82267658   # idea 62: 541687, 99.99 %
+82266060 3 82267658   # idea 62: 470110, 99.99 %
+8226B978 0 8226B970 8226B918   # idea 62: 18010218, 99.96 %; idea 74 census (misses of the promoted build): 13137, 100.00 %
+8226B978 1 8249C780 8226B948   # idea 62: 51903640, 99.90 %; idea 74 census (misses of the promoted build): 93644, 100.00 %
+8226B978 2 8226B970 8226B918   # idea 62: 51903640, 99.95 %; idea 74 census (misses of the promoted build): 42468, 100.00 %
+8226B978 3 8226B970   # idea 62: 3829168, 99.97 %
+82275268 1001 8227DBB8 8227E548   # idea 74 census (misses of the promoted build): 7535, 100.00 %
+82275268 1002 822752F0   # idea 74 census (misses of the promoted build): 40029165, 93.83 %
+82275338 1000 82277968   # idea 74 census (misses of the promoted build): 225545, 100.00 %
+82275540 0 82277850   # idea 74 census (misses of the promoted build): 26083, 95.10 %
+822763B0 1 82275178 8248CC70   # idea 74 census (misses of the promoted build): 95446, 100.00 %
+822772C0 0 82277E70   # idea 62: 21040651, 99.97 %
+82283A28 0 82281F18 822821A0   # idea 74 census (misses of the promoted build): 15130, 99.97 %
+822948B8 0 82212C28   # idea 74 census (misses of the promoted build): 142392, 100.00 %
+822948B8 1 82212C30   # idea 74 census (misses of the promoted build): 142392, 100.00 %
+822948B8 2 82212C38   # idea 74 census (misses of the promoted build): 142392, 100.00 %
+82294978 0 82490E38   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 1 82490EF8   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 2 82491840   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 3 82491B48   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 4 82492B00   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 5 82491C20   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 6 82490E38   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 7 824910D0   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82294978 8 82491A30   # idea 74 census (misses of the promoted build): 67392, 100.00 %
+82295EC8 0 82212C40   # idea 62: 4120676, 100.00 %
+822A87A0 0 82421390   # idea 74 census (misses of the promoted build): 16617, 100.00 %
+822A87A0 1 82421390   # idea 74 census (misses of the promoted build): 16570, 100.00 %
+822A87A0 2 82421390   # idea 74 census (misses of the promoted build): 16570, 100.00 %
+822A87A0 3 82421390   # idea 74 census (misses of the promoted build): 6408, 100.00 %
+822A87A0 4 82421390   # idea 74 census (misses of the promoted build): 10162, 100.00 %
+822AA3E8 0 822AA5C8 822AA8F8 822AA828   # idea 74 census (misses of the promoted build): 162080, 100.00 %
+822ABCC8 1000 822ABE68 822ABD68   # idea 74 census (misses of the promoted build): 16248, 100.00 %
+822AE650 0 822ABCC8   # idea 74 census (misses of the promoted build): 16248, 100.00 %
+822D05E0 0 822D0640   # idea 74 census (misses of the promoted build): 12670, 100.00 %
+822D05E0 1 822D06B0   # idea 74 census (misses of the promoted build): 12670, 100.00 %
+822E2BB0 0 82722340   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2BB0 1 82722340   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2BB0 2 82722340   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2C20 0 82722340   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2C20 1 82722340   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2C20 2 82722340   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2C98 0 8249F098   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2C98 1 82492B98   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2C98 2 82722010   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2C98 3 82722170   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2C98 4 82721E88   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2DB0 0 8249F098   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2DB0 1 82492B98   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2DB0 2 82722010   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2DB0 3 82722170   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2DB0 4 82721E88   # idea 74 census (misses of the promoted build): 17006, 100.00 %
+822E2EC8 0 8249F098   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2EC8 1 82492B98   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2EC8 2 82722010   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2EC8 3 82722170   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822E2EC8 4 82721E88   # idea 74 census (misses of the promoted build): 34012, 100.00 %
+822FDA58 0 82421390   # idea 74 census (misses of the promoted build): 15964, 100.00 %
+822FDA58 1 82421390   # idea 74 census (misses of the promoted build): 15964, 100.00 %
+822FDA58 2 82421390   # idea 74 census (misses of the promoted build): 15964, 100.00 %
+822FDA58 3 82421390   # idea 74 census (misses of the promoted build): 15964, 100.00 %
+822FDE30 0 82421400   # idea 74 census (misses of the promoted build): 15964, 100.00 %
+823092F0 1000 82220A40 82221480   # idea 74 census (misses of the promoted build): 40882, 99.91 %
+8230AB58 0 82997420 82338978   # idea 74 census (misses of the promoted build): 8578, 100.00 %
+823127A8 1000 8248CC70   # idea 74 census (misses of the promoted build): 117517, 100.00 %
+823127C0 1000 823183F0 823184A8   # idea 74 census (misses of the promoted build): 110118, 100.00 %
+82312A20 0 82320808 82320690 823206D0   # idea 74 census (misses of the promoted build): 42369, 99.75 %
+82312BA0 0 823206D0   # idea 74 census (misses of the promoted build): 9472, 98.70 %
+82317068 0 8233C9C0   # idea 74 census (misses of the promoted build): 1511863, 100.00 %
+82318170 0 824AFAD8   # idea 74 census (misses of the promoted build): 92069, 100.00 %
+82318170 1 824AFAF0   # idea 74 census (misses of the promoted build): 92069, 100.00 %
+8231B250 0 8230EF20   # idea 74 census (misses of the promoted build): 106695, 100.00 %
+8231B250 1 8230EF20   # idea 74 census (misses of the promoted build): 10822, 100.00 %
+8231B458 0 8230EF20   # idea 74 census (misses of the promoted build): 106695, 100.00 %
+8231B458 1 8230EF20   # idea 74 census (misses of the promoted build): 10822, 100.00 %
+8231D1C0 0 82338518   # idea 74 census (misses of the promoted build): 8983, 100.00 %
+8231D4B0 0 824A5450   # idea 74 census (misses of the promoted build): 7327, 100.00 %
+8231E678 0 824A53F0   # idea 74 census (misses of the promoted build): 9843, 100.00 %
+82320600 0 8230EC60   # idea 74 census (misses of the promoted build): 45920, 100.00 %
+823206D0 0 8230EC60   # idea 62: 565000, 100.00 %
+82320808 0 8230EC60   # idea 74 census (misses of the promoted build): 41037, 100.00 %
+82320A08 0 8230EC60   # idea 74 census (misses of the promoted build): 25219, 100.00 %
+82320A08 1 823209B0   # idea 74 census (misses of the promoted build): 25210, 100.00 %
+82323508 0 823F0638   # idea 62: 565010, 100.00 %
+82334F40 0 82338978 8234B978   # idea 74 census (misses of the promoted build): 17619, 100.00 %
+823354E0 0 82335368   # idea 74 census (misses of the promoted build): 19333, 100.00 %
+823354E0 1 82338978   # idea 74 census (misses of the promoted build): 19333, 90.56 %
+823354E0 2 82338978   # idea 74 census (misses of the promoted build): 19312, 96.84 %
+823354E0 3 82338978   # idea 74 census (misses of the promoted build): 19312, 96.84 %
+823354E0 4 82338978 82349C40   # idea 74 census (misses of the promoted build): 19312, 100.00 %
+823354E0 5 82338978   # idea 74 census (misses of the promoted build): 19309, 96.84 %
+823354E0 6 82338978   # idea 74 census (misses of the promoted build): 19309, 96.84 %
+823354E0 7 82338978   # idea 74 census (misses of the promoted build): 19309, 96.84 %
+823354E0 8 82338978   # idea 74 census (misses of the promoted build): 19309, 96.84 %
+823354E0 9 82338978   # idea 74 census (misses of the promoted build): 19309, 96.84 %
+823354E0 10 82338978   # idea 74 census (misses of the promoted build): 19309, 100.00 %
+82335BD8 0 82349D18   # idea 74 census (misses of the promoted build): 3306, 99.85 %
+82335BD8 1 82338978   # idea 74 census (misses of the promoted build): 3306, 100.00 %
+82335BD8 2 82338978   # idea 74 census (misses of the promoted build): 3306, 100.00 %
+82335BD8 3 82349C40   # idea 74 census (misses of the promoted build): 3306, 99.85 %
+82335BD8 4 82338978   # idea 74 census (misses of the promoted build): 3292, 100.00 %
+82335BD8 5 82338978   # idea 74 census (misses of the promoted build): 3292, 100.00 %
+82336CC8 0 82338978 8234C0E8   # idea 74 census (misses of the promoted build): 8972, 100.00 %
+82338788 0 823665D0   # idea 74 census (misses of the promoted build): 8972, 100.00 %
+823528E8 0 82352578   # idea 74 census (misses of the promoted build): 4015, 100.00 %
+82356B50 0 823568E0   # idea 74 census (misses of the promoted build): 35844, 100.00 %
+82356BC8 0 8248CC70 82356948   # idea 74 census (misses of the promoted build): 53766, 100.00 %
+82381D60 0 82382A20 82389E18   # idea 74 census (misses of the promoted build): 5578, 100.00 %
+82387228 0 82389CF0 823898F0 82389A58   # idea 74 census (misses of the promoted build): 37944, 100.00 %
+823CBF90 0 823CFB80 823CFC48 823CFA38   # idea 74 census (misses of the promoted build): 708744, 100.00 %
+823CC970 0 824AFAF0   # idea 74 census (misses of the promoted build): 5874, 100.00 %
+823CC970 1 824AFAD8   # idea 74 census (misses of the promoted build): 5874, 100.00 %
+823CD390 0 823CDA68   # idea 74 census (misses of the promoted build): 53832, 100.00 %
+823CE568 0 823CDA68   # idea 74 census (misses of the promoted build): 35888, 100.00 %
+823CF1A0 0 823CFB80   # idea 74 census (misses of the promoted build): 44910, 100.00 %
+823D0130 1000 82300308   # idea 74 census (misses of the promoted build): 111211, 96.15 %
+823D2770 0 823D3808   # idea 74 census (misses of the promoted build): 8972, 99.02 %
+823D2770 1 823D3808   # idea 74 census (misses of the promoted build): 8972, 99.02 %
+823D2770 2 823D3560   # idea 74 census (misses of the promoted build): 8972, 99.02 %
+823D2770 3 8234E078   # idea 74 census (misses of the promoted build): 8972, 100.00 %
+823D2770 4 823D3808   # idea 74 census (misses of the promoted build): 8972, 99.02 %
+823D2770 5 823D3808   # idea 74 census (misses of the promoted build): 8972, 99.02 %
+823D3560 0 823D34A0   # idea 74 census (misses of the promoted build): 8884, 100.00 %
+823DF708 0 82350F98   # idea 74 census (misses of the promoted build): 157299, 85.56 %
+823DFAA0 0 82421390   # idea 74 census (misses of the promoted build): 9091, 100.00 %
+823DFB38 0 82420EA0   # idea 74 census (misses of the promoted build): 10873, 100.00 %
+823DFB38 1 82420EA8   # idea 74 census (misses of the promoted build): 10873, 100.00 %
+823DFD00 0 82420E88   # idea 74 census (misses of the promoted build): 10873, 100.00 %
+823DFD00 1 82420E88   # idea 74 census (misses of the promoted build): 10873, 100.00 %
+823DFD00 2 82420E88   # idea 74 census (misses of the promoted build): 10873, 100.00 %
+823DFD00 3 82420E88   # idea 74 census (misses of the promoted build): 10873, 100.00 %
+823E1010 0 82421390   # idea 62: 979468, 100.00 %
+823E1D88 0 82421390   # idea 62: 424687, 100.00 %
+823E1D88 1 82421390   # idea 62: 424687, 100.00 %
+823E1D88 2 82421390   # idea 62: 424687, 100.00 %
+823E1D88 3 82421390   # idea 62: 424687, 100.00 %
+823E4AB8 0 82421390   # idea 74 census (misses of the promoted build): 18273, 100.00 %
+823E4AB8 1 82421390   # idea 74 census (misses of the promoted build): 18229, 100.00 %
+823E6858 0 824213B0   # idea 74 census (misses of the promoted build): 18274, 100.00 %
+823E6858 1 824213B0   # idea 74 census (misses of the promoted build): 18054, 100.00 %
+823E6E08 1000 823E6E08 8298C8E0   # idea 74 census (misses of the promoted build): 4354, 100.00 %
+823EDD18 0 823EEA30   # idea 74 census (misses of the promoted build): 8758, 99.25 %
+823EF630 0 823EFB90 823EF758 823EFA88   # idea 74 census (misses of the promoted build): 3879, 100.00 %
+8241CAC0 0 824AFAC0   # idea 62: 424687, 100.00 %
+8241CFC0 0 82422070   # idea 62: 763284, 100.00 %
+8241CFC0 1 824AFB68   # idea 62: 763284, 100.00 %
+8241CFC0 2 824AFB80   # idea 62: 763284, 100.00 %
+8241CFC0 4 824AFA30   # idea 62: 763284, 100.00 %
+8241EEB8 0 8241EDD0   # idea 62: 763285, 100.00 %
+8241F700 1 82421400   # idea 62: 3053144, 100.00 %
+8241F700 2 82994380   # idea 62: 3053144, 100.00 %
+8241F700 3 82994380   # idea 62: 3053144, 100.00 %
+8241F8B8 0 82420F60   # idea 62: 6106288, 100.00 %
+824219B8 0 82422070   # idea 62: 763285, 100.00 %
+82422630 0 824AFA90   # idea 62: 763321, 100.00 %
+82422630 1 824AFAA8   # idea 62: 763320, 100.00 %
+82425EC8 1 82424538   # idea 74 census (misses of the promoted build): 3836, 100.00 %
+82425EC8 2 82423B80   # idea 74 census (misses of the promoted build): 3836, 100.00 %
+82426620 0 82426DD8   # idea 74 census (misses of the promoted build): 223044, 100.00 %
+82426DD8 0 82427C58   # idea 74 census (misses of the promoted build): 37608, 99.25 %
+82426DD8 1 82426988   # idea 74 census (misses of the promoted build): 37608, 98.82 %
+82426DD8 2 82427560   # idea 74 census (misses of the promoted build): 37575, 99.69 %
+82426DD8 3 8248CC70   # idea 74 census (misses of the promoted build): 37558, 99.32 %
+82426DD8 4 82426F08   # idea 74 census (misses of the promoted build): 37558, 98.95 %
+82426DD8 5 82426FB8   # idea 74 census (misses of the promoted build): 37944, 98.86 %
+8245AD38 0 82639290   # idea 62: 763285, 100.00 %
+8245AD38 1 82639208   # idea 62: 3053140, 100.00 %
+8245D2D8 0 822A7300   # idea 74 census (misses of the promoted build): 76736, 100.00 %
+8245D2D8 1 822A7300   # idea 74 census (misses of the promoted build): 76736, 100.00 %
+8245D2D8 2 822A7300   # idea 74 census (misses of the promoted build): 76736, 100.00 %
+8245D2D8 3 822A7300   # idea 74 census (misses of the promoted build): 76736, 100.00 %
+824902D8 1000 8279AB60   # idea 74 census (misses of the promoted build): 211446, 100.00 %
+82490C90 0 822186D0   # idea 62: 3034017, 100.00 %
+82490DA0 1000 824940F0   # idea 74 census (misses of the promoted build): 95215, 100.00 %
+82490DD0 0 82773628   # idea 62: 13519757, 100.00 %
+82490E38 0 82773628   # idea 62: 17548239, 100.00 %
+82490E38 1 82721680 82721420 82721A78   # idea 62: 17548239, 100.00 %
+82490EF8 0 82773628   # idea 62: 8169456, 100.00 %
+82490EF8 1 82721B10   # idea 62: 786368, 100.00 %
+82490EF8 2 827216E0   # idea 62: 856236, 100.00 %
+82490EF8 4 82721478   # idea 62: 6526852, 100.00 %
+82490EF8 5 827214C8   # idea 62: 6526852, 100.00 %
+824910D0 0 82773628   # idea 62: 7273942, 100.00 %
+824910D0 1 82721730   # idea 62: 7273942, 100.00 %
+82491170 0 82773628   # idea 74 census (misses of the promoted build): 12925, 100.00 %
+82491170 5 82721420   # idea 74 census (misses of the promoted build): 12755, 100.00 %
+82491170 6 82721478   # idea 74 census (misses of the promoted build): 12755, 100.00 %
+824912C8 0 82773628   # idea 62: 8840668, 100.00 %
+824912C8 1 8271EDE0   # idea 62: 8840668, 100.00 %
+82491840 0 82773628   # idea 62: 6976005, 100.00 %
+82491840 1 827217C8   # idea 62: 6976005, 100.00 %
+82491840 2 82721820   # idea 62: 6976005, 100.00 %
+82491840 3 82721870   # idea 74 census (misses of the promoted build): 13751, 100.00 %
+82491840 4 82721870   # idea 62: 771661, 100.00 %
+82491840 5 82721870   # idea 62: 6197099, 100.00 %
+82491A30 0 82773628   # idea 62: 9466659, 100.00 %
+82491A30 3 827215B0   # idea 62: 471209, 100.00 %
+82491A30 4 82721620   # idea 62: 471209, 100.00 %
+82491A30 5 827215B0   # idea 62: 8995450, 100.00 %
+82491B48 0 82773628   # idea 62: 4177661, 100.00 %
+82491B48 1 82720FC0   # idea 62: 4177661, 100.00 %
+82491C20 0 82773628   # idea 62: 2520998, 100.00 %
+82491C20 1 82720FC0   # idea 62: 2520998, 100.00 %
+82491C20 2 82773628   # idea 62: 2520998, 100.00 %
+82491C20 3 82746438   # idea 62: 2520998, 100.00 %
+82491DB0 0 82773628   # idea 62: 763284, 100.00 %
+82491DB0 1 8271E9F0   # idea 62: 763284, 100.00 %
+82491DF0 0 82773628   # idea 62: 763284, 100.00 %
+82491DF0 1 8271EAF0   # idea 62: 763284, 100.00 %
+82491E30 0 824B3A18   # idea 62: 763284, 100.00 %
+82491E30 1 82773628   # idea 62: 763284, 100.00 %
+82491E30 2 82212D88   # idea 62: 763284, 100.00 %
+82491E30 3 8270F820   # idea 62: 763284, 100.00 %
+82491EC0 0 82773628   # idea 62: 776422, 100.00 %
+82491EC0 1 8270F890   # idea 62: 776422, 100.00 %
+82491FC8 1 82211F10   # idea 74 census (misses of the promoted build): 121358, 100.00 %
+82491FC8 2 82211F18   # idea 74 census (misses of the promoted build): 121358, 100.00 %
+82491FC8 3 82773628   # idea 74 census (misses of the promoted build): 121358, 100.00 %
+82491FC8 4 8271F010   # idea 74 census (misses of the promoted build): 121358, 100.00 %
+82492098 0 82773628   # idea 62: 488708, 100.00 %
+82492098 1 824B3A18   # idea 62: 488708, 100.00 %
+82492098 2 82212D88   # idea 62: 488708, 100.00 %
+82492098 3 82654630   # idea 62: 488708, 100.00 %
+82492098 4 826506F8   # idea 62: 488708, 100.00 %
+82492210 0 82773628   # idea 62: 763284, 100.00 %
+82492210 1 82211F00   # idea 62: 763284, 100.00 %
+82492210 2 82212D88   # idea 62: 763284, 100.00 %
+82492210 3 8270F820   # idea 62: 763284, 100.00 %
+82492210 4 82211F10   # idea 62: 763284, 100.00 %
+82492210 5 8270F890   # idea 62: 763284, 100.00 %
+82492210 6 82211F18   # idea 62: 763284, 100.00 %
+82492210 8 8271F010   # idea 62: 763284, 100.00 %
+82492B00 0 82773628   # idea 62: 3910336, 100.00 %
+82492B00 1 82720FC0   # idea 62: 3910336, 100.00 %
+82492B00 2 82773628   # idea 62: 3910336, 100.00 %
+82492B00 3 82746438   # idea 62: 3910336, 100.00 %
+82492B98 0 82773628   # idea 62: 1691841, 100.00 %
+82492B98 1 8249F0A8 8249FDB8   # idea 62: 1266650, 100.00 %
+82492B98 2 82651598   # idea 62: 1266650, 100.00 %
+82492B98 4 82654250   # idea 62: 1266650, 100.00 %
+82492B98 6 82715C80   # idea 62: 1266650, 100.00 %
+82492B98 7 8265A358   # idea 62: 1266650, 100.00 %
+82492B98 8 82722340   # idea 62: 1266650, 100.00 %
+82493798 0 82773628   # idea 62: 3064438, 100.00 %
+82493858 0 82493FF8   # idea 62: 788415, 100.00 %
+82493C20 0 82773628   # idea 62: 6620652, 100.00 %
+82493C20 1 82662AF0   # idea 62: 1214251, 100.00 %
+82493C20 2 82661DC8   # idea 62: 1214251, 100.00 %
+82493C20 3 82773628   # idea 62: 6620652, 100.00 %
+82493C20 4 82720570   # idea 62: 6620652, 100.00 %
+82493C20 5 8274F128   # idea 62: 6620652, 100.00 %
+82493EF8 0 824AFB38   # idea 62: 3064437, 100.00 %
+82493F38 0 82773628   # idea 62: 3064438, 100.00 %
+824942D8 0 824AFB38   # idea 62: 3064438, 100.00 %
+82496140 0 82773628   # idea 62: 763287, 100.00 %
+82496140 1 82736DA8   # idea 62: 763287, 100.00 %
+82496140 2 8271EDE0   # idea 62: 763287, 100.00 %
+82496140 3 827163B0   # idea 62: 763287, 100.00 %
+824962B0 0 824942D8   # idea 62: 3064438, 100.00 %
+82496318 0 82493EF8   # idea 62: 3064437, 100.00 %
+82496648 0 82773628   # idea 62: 796792, 100.00 %
+82496648 1 8271EDE0   # idea 62: 796792, 100.00 %
+82496648 2 827163B0   # idea 62: 796792, 100.00 %
+82496F90 1000 82211EC0   # idea 74 census (misses of the promoted build): 570983, 100.00 %
+82496FA8 1000 82211ED0   # idea 74 census (misses of the promoted build): 570922, 100.00 %
+82497E30 0 827207D8   # idea 62: 9654685, 100.00 %
+82497EC8 0 82720850   # idea 62: 8766121, 100.00 %
+82497F68 0 824AFB38   # idea 74 census (misses of the promoted build): 9383, 100.00 %
+82497F68 1 827480A0   # idea 74 census (misses of the promoted build): 9383, 100.00 %
+8249FDB8 1000 8249F0A8   # idea 74 census (misses of the promoted build): 283034, 100.00 %
+824A0BD0 0 824A53F0   # idea 74 census (misses of the promoted build): 6750, 100.00 %
+824A4398 5 824AFB38   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+824A4398 6 824AFB68   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+824A4398 7 824AFB80   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+824A53F0 1000 826735E8   # idea 74 census (misses of the promoted build): 25850, 100.00 %
+824A5408 1000 82673608   # idea 74 census (misses of the promoted build): 6092, 100.00 %
+824A5450 1000 826FB530   # idea 74 census (misses of the promoted build): 22326, 100.00 %
+824A7248 0 824A9030 824A9008   # idea 74 census (misses of the promoted build): 10146, 100.00 %
+824A7248 1 824A8CF8 824A8A58   # idea 74 census (misses of the promoted build): 10146, 100.00 %
+824A77D0 2 824A91C0   # idea 74 census (misses of the promoted build): 5151, 100.00 %
+824A77D0 3 824A8D80   # idea 74 census (misses of the promoted build): 5151, 100.00 %
+824AA490 0 827025F0   # idea 62: 763284, 100.00 %
+824AA490 1 82677260   # idea 62: 763284, 100.00 %
+824AC010 1 824B9358 824B97F0 824B7020   # idea 62: 7554011, 99.78 %; idea 74 census (misses of the promoted build): 294535, 100.00 %
+824AC1D0 0 824AB7F0   # idea 62: 5804867, 100.00 %
+824AC298 0 824AB7F0   # idea 62: 5804867, 100.00 %
+824AC298 1 824AB800   # idea 62: 5804867, 100.00 %
+824AC328 0 824ABF58 824ABE30   # idea 62: 1749144, 100.00 %
+824AC748 0 824B9640 824B91E8 824B7C70   # idea 62: 5804867, 99.70 %; idea 74 census (misses of the promoted build): 367964, 100.00 %
+824AC748 1 824BA850 824B9558 824B8F80   # idea 62: 5804867, 99.70 %; idea 74 census (misses of the promoted build): 367964, 100.00 %
+824AC748 2 824B9970 824B9480 824B8AA0   # idea 62: 5804867, 99.70 %; idea 74 census (misses of the promoted build): 367964, 100.00 %
+824ACC60 0 82212CD0   # idea 62: 532883, 100.00 %
+824ACEF8 0 82490CF8   # idea 62: 442440, 100.00 %
+824ACEF8 1 82493C20   # idea 62: 442440, 100.00 %
+824AE530 0 82491B48   # idea 62: 442440, 100.00 %
+824AE530 1 82492B00   # idea 62: 426149, 100.00 %
+824AE530 2 82492B00   # idea 74 census (misses of the promoted build): 294535, 100.00 %
+824AE530 3 82491C20   # idea 62: 442440, 100.00 %
+824AE530 4 82492B98   # idea 62: 425191, 100.00 %
+824AE530 5 82491840   # idea 62: 442440, 100.00 %
+824AE530 6 82492B98   # idea 62: 425191, 100.00 %
+824AE808 0 82490E38   # idea 62: 3968692, 100.00 %
+824AE808 1 824910D0   # idea 62: 3968692, 100.00 %
+824AE808 2 82491A30   # idea 62: 3968692, 100.00 %
+824AE808 3 82490C90   # idea 62: 3968692, 100.00 %
+824AE808 4 824AE530   # idea 62: 442440, 100.00 %
+824AE808 5 82490C90   # idea 62: 3968692, 100.00 %
+824AFA30 0 82490D00   # idea 62: 763284, 100.00 %
+824AFA30 1 824B1E68   # idea 62: 763284, 100.00 %
+824AFA90 1000 824B1918   # idea 74 census (misses of the promoted build): 95503, 100.00 %
+824AFAA8 1000 824B18D8   # idea 74 census (misses of the promoted build): 95502, 100.00 %
+824AFAC0 1000 824B1A90   # idea 74 census (misses of the promoted build): 101613, 100.00 %
+824AFAD8 1000 82496F90   # idea 74 census (misses of the promoted build): 570983, 100.00 %
+824AFAF0 1000 82496FA8   # idea 74 census (misses of the promoted build): 570922, 100.00 %
+824AFB38 1000 82490D00   # idea 74 census (misses of the promoted build): 8365384, 100.00 %
+824AFB68 1000 824936E8   # idea 74 census (misses of the promoted build): 391658, 100.00 %
+824AFB80 1000 82493700   # idea 74 census (misses of the promoted build): 391654, 100.00 %
+824B0388 0 824AFB68   # idea 62: 763284, 100.00 %
+824B0388 1 824AFB38   # idea 62: 763284, 100.00 %
+824B0388 2 82491DF0   # idea 62: 763284, 100.00 %
+824B0388 3 824AFB80   # idea 62: 763283, 100.00 %
+824B0A18 0 824AFB68   # idea 62: 763284, 100.00 %
+824B0A18 1 82210630 824A4930   # idea 62: 1187971, 100.00 %
+824B0A18 2 824AFB80   # idea 62: 763284, 100.00 %
+824B0C70 0 824B18D8   # idea 62: 763284, 100.00 %
+824B0C70 1 824B18D8   # idea 62: 763284, 100.00 %
+824B1918 0 824B18D8   # idea 62: 763320, 100.00 %
+824B19C8 0 824AFFA0   # idea 62: 1187972, 100.00 %
+824B1DD8 0 824AFB68   # idea 62: 763284, 100.00 %
+824B1DD8 1 824AFB38   # idea 62: 763284, 100.00 %
+824B1DD8 2 82491DB0   # idea 62: 763284, 100.00 %
+824B1DD8 3 824AFB80   # idea 62: 763284, 100.00 %
+824B23F0 0 824AFF20   # idea 62: 763283, 100.00 %
+824B32D0 0 824A8A68   # idea 74 census (misses of the promoted build): 4201, 100.00 %
+824B32D0 1 824A9018   # idea 74 census (misses of the promoted build): 4995, 100.00 %
+824B3A18 0 82212918   # idea 62: 1251992, 100.00 %
+824B6EA8 0 82212CD0   # idea 74 census (misses of the promoted build): 293716, 100.00 %
+824B7020 0 82997420 82338978   # idea 62: 540410, 100.00 %; idea 74 census (misses of the promoted build): 11574, 100.00 %
+824B7020 1 82997420   # idea 62: 540410, 100.00 %
+824B7178 0 824AB7E0   # idea 74 census (misses of the promoted build): 73429, 100.00 %
+824B7C70 0 82212CD0   # idea 74 census (misses of the promoted build): 174402, 100.00 %
+824B7C70 1 82212CD0   # idea 74 census (misses of the promoted build): 174402, 100.00 %
+824B7E18 0 8255A328   # idea 74 census (misses of the promoted build): 174402, 100.00 %
+824B7E18 1 8255A328   # idea 74 census (misses of the promoted build): 174402, 100.00 %
+824B8AA0 0 824AB7E0   # idea 74 census (misses of the promoted build): 174402, 100.00 %
+824B91E8 1000 82212CD0   # idea 74 census (misses of the promoted build): 720891, 100.00 %
+824B9358 0 8298FD78 82338978   # idea 62: 3868307, 100.00 %
+824B9358 1 8298FD78   # idea 62: 3868307, 100.00 %
+824B9640 0 82212CD0   # idea 62: 12411624, 100.00 %
+824B97F0 0 825587A8 82338978   # idea 62: 3129003, 99.79 %; idea 74 census (misses of the promoted build): 7700, 100.00 %
+824B97F0 1 825587A8   # idea 62: 3129003, 100.00 %
+824B9970 0 824AB7E0   # idea 62: 3102906, 100.00 %
+824B9970 1 824A0CB0   # idea 62: 3102906, 100.00 %
+824B9970 2 824A0CC0   # idea 62: 3102906, 100.00 %
+824BBFD8 0 82212CD0   # idea 74 census (misses of the promoted build): 120133, 100.00 %
+824BBFD8 1 82212CD0   # idea 74 census (misses of the promoted build): 120133, 100.00 %
+824BC140 0 824ABF30   # idea 74 census (misses of the promoted build): 120133, 100.00 %
+824BC140 1 824ABF30   # idea 74 census (misses of the promoted build): 120133, 100.00 %
+824BC2F8 0 824AB7E0   # idea 74 census (misses of the promoted build): 120133, 100.00 %
+824CC018 0 824B3038   # idea 74 census (misses of the promoted build): 10146, 100.00 %
+8252D938 0 825044A8   # idea 62: 424686, 100.00 %
+8252DAD0 0 82533F50   # idea 62: 362933, 100.00 %
+8252DB28 0 825314C8   # idea 74 census (misses of the promoted build): 75256, 100.00 %
+8252DBD8 0 82540768 8253DDB8   # idea 74 census (misses of the promoted build): 4595, 100.00 %
+8252DDF8 0 825316C0   # idea 62: 787599, 100.00 %
+8252DE70 0 8253E240   # idea 62: 362913, 100.00 %
+8252E9F8 0 82534508 825324D8   # idea 74 census (misses of the promoted build): 1405468, 100.00 %
+8252F410 0 82533278   # idea 74 census (misses of the promoted build): 359461, 100.00 %
+82530CC8 1000 82530DE0   # idea 74 census (misses of the promoted build): 4472, 100.00 %
+82530DE0 1000 82539EB0 8253A1C8   # idea 74 census (misses of the promoted build): 4472, 99.55 %
+825314C8 0 82540780   # idea 74 census (misses of the promoted build): 75256, 100.00 %
+825315D0 1 82540780   # idea 74 census (misses of the promoted build): 740821, 100.00 %
+825316C0 1000 8253E148   # idea 74 census (misses of the promoted build): 194184, 96.70 %
+82533030 0 82538E20   # idea 74 census (misses of the promoted build): 359461, 100.00 %
+82533738 0 82533820   # idea 74 census (misses of the promoted build): 13809, 100.00 %
+82533E30 0 82997420 825044A8   # idea 74 census (misses of the promoted build): 4363, 100.00 %
+82533E30 2 82539408   # idea 74 census (misses of the promoted build): 4363, 100.00 %
+82533EF0 0 82997420 82530CE8   # idea 74 census (misses of the promoted build): 4201, 100.00 %
+82533F50 0 82539790   # idea 62: 701537, 100.00 %
+82534150 0 828BB0D0   # idea 74 census (misses of the promoted build): 1649700, 100.00 %
+82534150 1 82539A88   # idea 74 census (misses of the promoted build): 1649700, 100.00 %
+82534508 0 828BB0D0 825315B0   # idea 74 census (misses of the promoted build): 1764929, 100.00 %
+82534508 2 825315D0 82534150 82533030   # idea 74 census (misses of the promoted build): 1764907, 100.00 %
+825347A0 0 82539188 8253DF28   # idea 74 census (misses of the promoted build): 4472, 99.55 %
+82538DC0 0 823D0130 82533840   # idea 74 census (misses of the promoted build): 5661, 100.00 %
+82538E20 0 82538C40   # idea 74 census (misses of the promoted build): 359461, 100.00 %
+8253AA98 0 825545E0 827E36D0   # idea 74 census (misses of the promoted build): 3897, 100.00 %
+8253D0B0 0 8253A638   # idea 74 census (misses of the promoted build): 5301, 100.00 %
+8253D0B0 1 8253A638   # idea 74 census (misses of the promoted build): 4587, 100.00 %
+8253D9E8 0 8253A638   # idea 74 census (misses of the promoted build): 5283, 100.00 %
+82542848 0 8254B9A8 825504F0 82550418   # idea 74 census (misses of the promoted build): 2049599, 70.14 %; idea 112 census (pass 3, 90 percent bar): 148162, 100.00 %
+82552908 1000 825607C0   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82552A80 0 825612C0   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82552AE8 1000 825613D8   # idea 74 census (misses of the promoted build): 6396, 100.00 %
+82553860 0 82559FC0   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+82554458 0 82559F98   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+82554458 1 82553860   # idea 74 census (misses of the promoted build): 9504, 100.00 %
+82555908 0 82559F98   # idea 74 census (misses of the promoted build): 6426, 100.00 %
+82555908 1 82556E80   # idea 74 census (misses of the promoted build): 6426, 100.00 %
+82556E80 0 82559FC0   # idea 74 census (misses of the promoted build): 6426, 100.00 %
+82556F90 0 825589E0   # idea 74 census (misses of the promoted build): 5700, 100.00 %
+82556F90 1 825561E8   # idea 74 census (misses of the promoted build): 5700, 100.00 %
+82556F90 2 825561E8   # idea 74 census (misses of the promoted build): 5700, 100.00 %
+82557FD8 0 82559F98   # idea 62: 424687, 100.00 %
+82558090 1 82559F98   # idea 74 census (misses of the promoted build): 4179, 100.00 %
+82558180 0 82558338   # idea 74 census (misses of the promoted build): 7371, 100.00 %
+825589C8 1000 82558850   # idea 74 census (misses of the promoted build): 27371, 100.00 %
+8255FF68 0 82559F98   # idea 74 census (misses of the promoted build): 13675, 100.00 %
+8255FFB8 0 82559F98   # idea 74 census (misses of the promoted build): 6426, 100.00 %
+825607C0 1000 82562B80   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+825612C0 0 8255A038   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+825612C0 1 82561A20   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+825612C0 2 82561A28   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+825612C0 3 8255A0A8   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+825612C0 4 82557DE0   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+825613D8 0 82557FD8   # idea 62: 424686, 100.00 %
+825613D8 1 82559FC0   # idea 62: 424686, 100.00 %
+82561DA0 4 8255A038   # idea 74 census (misses of the promoted build): 6410, 100.00 %
+82561DA0 14 82561A38   # idea 74 census (misses of the promoted build): 6410, 100.00 %
+82562088 4 8255A038   # idea 74 census (misses of the promoted build): 6408, 100.00 %
+82562088 16 82561A40   # idea 74 census (misses of the promoted build): 6407, 100.00 %
+82562B80 0 82561A28   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 1 82561A28   # idea 74 census (misses of the promoted build): 4171, 100.00 %
+82562B80 15 82561A40   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 16 82561A78   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 17 82558090   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 20 8255A208   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 21 82558870   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 27 82559FC0   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 28 82559FC0   # idea 74 census (misses of the promoted build): 4175, 100.00 %
+82562B80 29 825589E0   # idea 74 census (misses of the promoted build): 4174, 100.00 %
+82562B80 30 825589C8   # idea 74 census (misses of the promoted build): 4174, 100.00 %
+82562B80 36 82558180   # idea 74 census (misses of the promoted build): 4174, 100.00 %
+82562B80 37 82561A30   # idea 74 census (misses of the promoted build): 4174, 100.00 %
+82562B80 38 825589E0   # idea 74 census (misses of the promoted build): 4174, 100.00 %
+82562B80 43 82561A30   # idea 74 census (misses of the promoted build): 4174, 100.00 %
+825637D8 5 82559FC0   # idea 74 census (misses of the promoted build): 9615, 98.80 %
+825637D8 6 82561A38   # idea 74 census (misses of the promoted build): 9615, 100.00 %
+825637D8 13 82561A48   # idea 74 census (misses of the promoted build): 9611, 100.00 %
+825637D8 14 8255A038   # idea 74 census (misses of the promoted build): 9611, 100.00 %
+825637D8 15 8255A208   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+825637D8 16 82558870   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+825637D8 17 82554458   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+825637D8 18 825589C8   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+825637D8 19 82554948   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+825637D8 20 825618F0 8255A0A8   # idea 74 census (misses of the promoted build): 9500, 100.00 %
+825637D8 21 825589C8   # idea 74 census (misses of the promoted build): 6295, 100.00 %
+825637D8 22 8255A0A8   # idea 74 census (misses of the promoted build): 6295, 100.00 %
+825649B0 0 8255B1E8 82578B78   # idea 74 census (misses of the promoted build): 21969, 100.00 %
+82565550 0 82338978   # idea 74 census (misses of the promoted build): 10419, 100.00 %
+82565A90 0 8257F118   # idea 74 census (misses of the promoted build): 6909, 100.00 %
+82565A90 1 8257EF38   # idea 74 census (misses of the promoted build): 117419, 100.00 %
+8256BB48 0 8256BC90   # idea 74 census (misses of the promoted build): 20085, 100.00 %
+8256C210 0 8256F278   # idea 74 census (misses of the promoted build): 24746, 100.00 %
+8256EEE8 0 82592E50 825933D0 82592A18   # idea 74 census (misses of the promoted build): 26895, 100.00 %
+8256EEE8 1 82592E50 82592A18   # idea 62: 3889076, 100.00 %
+8256F278 0 825934D8   # idea 74 census (misses of the promoted build): 4692, 100.00 %
+8256F278 1 825934D8   # idea 74 census (misses of the promoted build): 7635, 100.00 %
+8256F278 2 8259BC10   # idea 74 census (misses of the promoted build): 7611, 100.00 %
+82573C38 0 8257F320   # idea 74 census (misses of the promoted build): 35140, 100.00 %
+82573D18 0 8257F320   # idea 74 census (misses of the promoted build): 6854, 100.00 %
+82573E90 0 8257F320   # idea 74 census (misses of the promoted build): 20025, 100.00 %
+82577930 0 8257F318   # idea 74 census (misses of the promoted build): 4091, 100.00 %
+82577930 1 8257F4A0   # idea 74 census (misses of the promoted build): 4091, 100.00 %
+82577D08 0 8257F318   # idea 74 census (misses of the promoted build): 4091, 100.00 %
+82578188 1 8257F318   # idea 74 census (misses of the promoted build): 7884, 100.00 %
+8257AE90 0 8257F318   # idea 74 census (misses of the promoted build): 7884, 100.00 %
+8257AE90 2 8257F4A0   # idea 74 census (misses of the promoted build): 7555, 100.00 %
+8257B2F0 0 8257F4A0   # idea 74 census (misses of the promoted build): 4029, 100.00 %
+8257B2F0 2 8257F318   # idea 74 census (misses of the promoted build): 7555, 100.00 %
+8257B2F0 3 8257EDD8   # idea 74 census (misses of the promoted build): 3487, 100.00 %
+8257B2F0 4 8257F4A0   # idea 74 census (misses of the promoted build): 3487, 100.00 %
+8257B2F0 5 8257EDD8   # idea 74 census (misses of the promoted build): 4068, 100.00 %
+8257B2F0 6 8257F4A0   # idea 74 census (misses of the promoted build): 4068, 100.00 %
+8257E6A8 0 82566AD8   # idea 74 census (misses of the promoted build): 122778, 100.00 %
+8257E7C8 0 82566AD8   # idea 74 census (misses of the promoted build): 4911, 100.00 %
+8257F258 0 82566D10   # idea 74 census (misses of the promoted build): 127838, 100.00 %
+82581BD0 0 82571D08   # idea 74 census (misses of the promoted build): 5700, 100.00 %
+82581BD0 1 8259AC60   # idea 74 census (misses of the promoted build): 5700, 100.00 %
+82586290 0 8248CC70   # idea 74 census (misses of the promoted build): 24728, 100.00 %
+82586CC8 0 8248CC70   # idea 74 census (misses of the promoted build): 19339, 100.00 %
+825933D0 0 82592E50   # idea 74 census (misses of the promoted build): 7547, 100.00 %
+825945C0 0 82565A90   # idea 74 census (misses of the promoted build): 117127, 100.00 %
+8259BC10 0 8259B5F0   # idea 74 census (misses of the promoted build): 7611, 100.00 %
+8263C8B0 0 82637B68   # idea 74 census (misses of the promoted build): 817116, 100.00 %
+8264D128 0 8270FFF0   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D128 1 82654E30   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D128 2 8270FFF8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D128 3 826569A8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D228 0 8270FFE8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D228 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D440 0 82656600   # idea 74 census (misses of the promoted build): 4620, 100.00 %
+8264D4A0 0 82730EE0   # idea 74 census (misses of the promoted build): 219119, 100.00 %
+8264D508 0 82710068   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D508 1 82654E30   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D508 2 82710070   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D508 3 82656100   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D890 0 82710060   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D890 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264D9E8 0 8270F8A8   # idea 62: 459301, 100.00 %
+8264D9E8 1 8270F898   # idea 62: 459301, 100.00 %
+8264D9E8 2 8270F880   # idea 62: 459301, 100.00 %
+8264DB38 0 82710000   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264DB38 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264DD18 0 82733008   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264DE98 0 82710008   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264DF10 0 82710030   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264DF10 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264DF10 2 82710038   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264DF10 3 82656100   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264E238 0 82656040   # idea 74 census (misses of the promoted build): 4036, 100.00 %
+8264E2C8 0 82710048   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264E2C8 1 82654E30   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264E3C0 0 82710040   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264E3C0 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264E4C8 0 82710050   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264E4C8 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264EAB0 1000 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264EC18 0 82733008   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264EC18 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264ED48 0 8270C7A8   # idea 62: 3107500, 100.00 %
+8264EF98 0 82716380   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264F2A0 0 8270FDE8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264F2A0 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264FB68 0 82733008   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264FDC0 1000 8271C188   # idea 74 census (misses of the promoted build): 24332, 100.00 %
+8264FE60 0 82710660   # idea 74 census (misses of the promoted build): 19908, 100.00 %
+8264FE60 1 82710630   # idea 74 census (misses of the promoted build): 19908, 100.00 %
+8264FE60 2 82710648   # idea 74 census (misses of the promoted build): 19908, 100.00 %
+8264FF10 0 82721080   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8264FF10 1 82654FD0   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650148 0 82733008   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+826501A0 1000 8270C708   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+826501D0 0 82725718   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650280 0 826549E0   # idea 74 census (misses of the promoted build): 4036, 100.00 %
+82650378 0 82710058   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650378 1 82654E30   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650478 0 82721080   # idea 62: 459301, 100.00 %
+82650478 1 82654FD0   # idea 62: 459301, 100.00 %
+826505F8 0 8270F478   # idea 74 census (misses of the promoted build): 15484, 100.00 %
+826505F8 1 8270F478   # idea 74 census (misses of the promoted build): 15484, 100.00 %
+826505F8 2 8271E740   # idea 74 census (misses of the promoted build): 15484, 100.00 %
+826505F8 3 8271E780   # idea 74 census (misses of the promoted build): 15484, 100.00 %
+826505F8 4 8271E760   # idea 74 census (misses of the promoted build): 15484, 100.00 %
+826505F8 5 8271E7A0   # idea 74 census (misses of the promoted build): 15484, 100.00 %
+826505F8 6 8271E7E0   # idea 74 census (misses of the promoted build): 15484, 100.00 %
+82650758 0 8270FE18   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650898 1000 827163B0   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650988 0 82716420   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650B00 0 8264D650   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650B00 1 82654E30   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82650EF8 0 82654258   # idea 74 census (misses of the promoted build): 4036, 100.00 %
+82651038 0 82710098   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82651038 1 82654E30   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82651038 2 827100A0   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82651038 3 82656100   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+826511B0 0 82710090   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+826511B0 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+826512A8 1000 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82651470 0 827163B0   # idea 74 census (misses of the promoted build): 19908, 100.00 %
+826515F0 0 82653C50   # idea 74 census (misses of the promoted build): 16804, 100.00 %
+82651650 0 82733008   # idea 74 census (misses of the promoted build): 39816, 100.00 %
+82651840 0 82653B00   # idea 74 census (misses of the promoted build): 16804, 100.00 %
+82651C80 0 82710730   # idea 74 census (misses of the promoted build): 19908, 100.00 %
+82651C80 1 826550B8   # idea 74 census (misses of the promoted build): 19908, 100.00 %
+82651ED8 0 82655C40 8265E4E8 826550C0   # idea 74 census (misses of the promoted build): 531948, 100.00 %
+82651FD0 0 82721080   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82651FD0 1 82654FD0   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82652498 0 82725768   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82652498 1 826550B8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+826525B0 0 8264D650   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82652618 0 8270F7E8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82652820 0 826569C0   # idea 74 census (misses of the promoted build): 18969, 100.00 %
+82652DF8 0 82655C60 8265E508 826550E0   # idea 74 census (misses of the promoted build): 643692, 100.00 %
+826569D0 0 82735BD0   # idea 74 census (misses of the promoted build): 8693, 100.00 %
+82658328 0 826558A0   # idea 74 census (misses of the promoted build): 18817, 100.00 %
+826583E8 0 82720570   # idea 62: 3714947, 100.00 %
+826583E8 1 82725768   # idea 62: 3714947, 100.00 %
+82658E08 0 82725670   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 1 8264F600   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 2 82725698   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 3 8264F450   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 4 827256C0   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 5 8264F528   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 6 827256E8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 7 8264F6D8   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 8 82725710   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82658E08 9 82655F68   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+82659D00 0 82659C40 82650BE8   # idea 62: 6607331, 99.87 %; idea 74 census (misses of the promoted build): 17006, 100.00 %
+82659DF8 0 82650DB0   # idea 74 census (misses of the promoted build): 112617, 99.98 %
+8265A000 0 82653D80   # idea 74 census (misses of the promoted build): 13097, 100.00 %
+8265A0A8 0 8274E200   # idea 74 census (misses of the promoted build): 8673, 100.00 %
+8265A288 0 827329B0   # idea 74 census (misses of the promoted build): 8144, 100.00 %
+8265A2F0 1000 826599C8   # idea 74 census (misses of the promoted build): 9508, 100.00 %
+8265A358 0 8265A0A8   # idea 74 census (misses of the promoted build): 8673, 100.00 %
+8265A728 1 826621C0   # idea 74 census (misses of the promoted build): 8595, 100.00 %
+8265AE58 0 826569B0   # idea 74 census (misses of the promoted build): 18969, 100.00 %
+8266AAB0 0 826505F8   # idea 74 census (misses of the promoted build): 11060, 100.00 %
+8266AB90 0 82662DB0   # idea 62: 411255, 100.00 %
+8266C668 0 8270C878   # idea 74 census (misses of the promoted build): 30256, 100.00 %
+8266C668 1 8270C878   # idea 74 census (misses of the promoted build): 6524, 100.00 %
+8266DE60 1000 826735E8   # idea 74 census (misses of the promoted build): 290129, 100.00 %
+8266ED40 1000 8264F918   # idea 74 census (misses of the promoted build): 4424, 100.00 %
+8266ED50 0 826735E8   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+8266FCD0 0 8267DEC8   # idea 74 census (misses of the promoted build): 75279, 79.80 %
+8266FDC0 1 8267DEC8   # idea 74 census (misses of the promoted build): 10416, 75.88 %
+8266FDC0 2 82697F00   # idea 74 census (misses of the promoted build): 10416, 100.00 %
+8266FF40 0 82670370 82758A48 826CF4D0   # idea 62: 1663071, 99.88 %; idea 74 census (misses of the promoted build): 7989, 100.00 %
+82670808 1 827163B0 826A0F38 82690310   # idea 62: 11775620, 99.84 %; idea 74 census (misses of the promoted build): 66282, 100.00 %; idea 112 census (pass 3, 90 percent bar): 9228, 91.33 %
+82670808 2 827163B0 82671478   # idea 62: 1944060, 100.00 %
+826708A0 0 82784478   # idea 74 census (misses of the promoted build): 4768, 100.00 %
+826708A0 1 8266FDA8 826A1138   # idea 74 census (misses of the promoted build): 133504, 100.00 %
+826708A0 2 827163B0   # idea 74 census (misses of the promoted build): 4768, 100.00 %
+82670970 1 82733008 82671CE8 82672D00   # idea 62: 11775620, 99.86 %; idea 74 census (misses of the promoted build): 57245, 100.00 %
+82670A60 0 827163B0 826A7C78   # idea 62: 2196922, 99.72 %; idea 74 census (misses of the promoted build): 22015, 99.96 %
+82670AF0 1 827163B0 826A1088 82671C98   # idea 62: 13935212, 99.99 %; idea 74 census (misses of the promoted build): 7861, 100.00 %
+82670C30 3 826700B0   # idea 74 census (misses of the promoted build): 8764, 86.99 %
+82671438 1000 826A0378   # idea 74 census (misses of the promoted build): 594268, 100.00 %
+82671450 1000 827163B0   # idea 74 census (misses of the promoted build): 1251161, 84.89 %
+82671848 1000 82697F00   # idea 74 census (misses of the promoted build): 3648, 100.00 %
+82671C98 0 8267DEC8 82671688   # idea 62: 8608163, 99.98 %; idea 74 census (misses of the promoted build): 9037, 100.00 %
+82671CF0 3 82676EF0   # idea 74 census (misses of the promoted build): 5904, 100.00 %
+82672278 0 826839E0   # idea 74 census (misses of the promoted build): 22011, 100.00 %
+82672410 0 82689A40   # idea 62: 108241672, 100.00 %
+826735E8 1000 826D2620   # idea 74 census (misses of the promoted build): 10418981, 100.00 %
+82673608 1000 826D2620   # idea 74 census (misses of the promoted build): 131435, 100.00 %
+82673628 0 826D2620   # idea 74 census (misses of the promoted build): 18933, 100.00 %
+82673720 1000 826D2620   # idea 74 census (misses of the promoted build): 59107, 100.00 %
+82673738 1000 826D2620   # idea 74 census (misses of the promoted build): 2692844, 100.00 %
+82678CE8 0 826ADA70   # idea 62: 26943863, 100.00 %
+82678E00 0 826ADA70   # idea 62: 26943866, 100.00 %
+8267FD18 0 8266DF60   # idea 74 census (misses of the promoted build): 44026, 100.00 %
+8267FDF8 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+82680BA8 0 8266DF60   # idea 74 census (misses of the promoted build): 25943, 100.00 %
+82680CE0 0 82670370 82758A48   # idea 74 census (misses of the promoted build): 140328, 100.00 %
+82680CE0 1 826C3728   # idea 74 census (misses of the promoted build): 576184, 100.00 %
+82681300 0 82685520 8266E3A0   # idea 62: 50821633, 100.00 %
+82681410 1000 82678E00   # idea 74 census (misses of the promoted build): 24372561, 100.00 %
+82681478 0 82678CE8   # idea 62: 11519305, 100.00 %
+82682AA8 0 8267DEC8   # idea 74 census (misses of the promoted build): 31896, 79.82 %
+82682F68 1 827163B0 82671C98   # idea 62: 16259673, 100.00 %
+82689A40 0 82678260   # idea 62: 109025467, 100.00 %
+82689AB0 0 82689A40   # idea 62: 763284, 100.00 %
+8268AED0 0 826A0378 82715C80   # idea 62: 469463, 100.00 %
+8268AED0 1 82690A98 827163B0   # idea 62: 469463, 100.00 %
+8268AF98 0 826A0378 82715C80   # idea 62: 872096, 100.00 %
+8268CBB8 0 8265A728   # idea 74 census (misses of the promoted build): 6891, 100.00 %
+8268CFD0 0 82715C80   # idea 74 census (misses of the promoted build): 369309, 100.00 %
+8268CFD0 1 827163B0   # idea 74 census (misses of the promoted build): 369309, 100.00 %
+8268CFD0 4 82715C80   # idea 74 census (misses of the promoted build): 369309, 100.00 %
+8268CFD0 5 82680CE0   # idea 74 census (misses of the promoted build): 369309, 98.13 %
+8268D1D8 0 826A0378 82715C80   # idea 62: 469463, 100.00 %
+8268D1D8 1 82698910 827163B0   # idea 62: 469463, 100.00 %
+8268D290 0 826A0378 82715C80   # idea 62: 469463, 100.00 %
+8268D290 1 82671450 827163B0   # idea 62: 469463, 100.00 %
+8268D360 0 826A0378 82715C80   # idea 62: 469463, 100.00 %
+8268D360 1 827163B0 82680BA8   # idea 62: 469463, 100.00 %
+8268DA10 0 826FB530   # idea 62: 2511701, 100.00 %
+8268F528 0 82697650   # idea 74 census (misses of the promoted build): 13285, 100.00 %
+826907A8 1 8266E3D8   # idea 62: 578949, 100.00 %
+82690858 0 826735E8   # idea 74 census (misses of the promoted build): 9391, 100.00 %
+82690938 0 82673720   # idea 74 census (misses of the promoted build): 57512, 100.00 %
+82691718 0 82678E00   # idea 74 census (misses of the promoted build): 171628, 100.00 %
+82691718 1 82678CE8   # idea 74 census (misses of the promoted build): 171628, 100.00 %
+82696960 0 8266ED50   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+82696A18 0 826FB530   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+82696BE0 1 82673608   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+82696CC8 0 82673858   # idea 74 census (misses of the promoted build): 40132, 100.00 %
+82696CC8 1 826735E8   # idea 74 census (misses of the promoted build): 4064, 100.00 %
+82697650 0 82697650   # idea 74 census (misses of the promoted build): 121907, 100.00 %
+82697730 1 82697650   # idea 74 census (misses of the promoted build): 44018, 100.00 %
+82697E28 0 8267DEC8   # idea 74 census (misses of the promoted build): 26472, 77.94 %
+82697E28 1 82673858   # idea 74 census (misses of the promoted build): 16300, 100.00 %
+82697E28 3 82673628   # idea 74 census (misses of the promoted build): 10212, 100.00 %
+82697F58 5 826735E8   # idea 62: 578949, 100.00 %
+826981A8 1 8266E3D8   # idea 62: 1944060, 100.00 %
+826981A8 2 827163B0   # idea 62: 1944060, 99.22 %
+826981A8 3 827163B0   # idea 62: 1944060, 96.92 %
+826982E8 1 827163B0 82671478   # idea 62: 578949, 100.00 %
+826982E8 2 827163B0 826A0460   # idea 62: 578949, 76.07 %; idea 112 census (pass 3, 90 percent bar): 57838, 72.88 %
+826982E8 3 827163B0   # idea 62: 578949, 97.08 %
+82698548 5 827163B0   # idea 62: 2196922, 95.56 %
+82698548 6 827163B0   # idea 62: 2196922, 82.68 %
+82698548 8 826FB530   # idea 62: 2196922, 100.00 %
+8269A360 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+8269A600 0 82697650   # idea 62: 2437421, 100.00 %
+8269A600 1 826735E8   # idea 62: 2437421, 100.00 %
+8269AC40 2 82697650   # idea 74 census (misses of the promoted build): 10677, 100.00 %
+8269AC40 5 826735E8   # idea 62: 1944060, 100.00 %
+8269FB78 0 82673858   # idea 62: 358531, 100.00 %
+8269FFF0 2 82673858   # idea 74 census (misses of the promoted build): 700303, 100.00 %
+8269FFF0 3 82673738   # idea 62: 884428, 100.00 %
+826A0258 0 82697650   # idea 74 census (misses of the promoted build): 9876, 100.00 %
+826A0A58 0 82671688   # idea 74 census (misses of the promoted build): 7861, 100.00 %
+826A0F38 0 82697730   # idea 74 census (misses of the promoted build): 44018, 100.00 %
+826A1088 0 8267DEC8   # idea 62: 2852517, 100.00 %
+826A14F0 0 82678E00   # idea 62: 15353683, 100.00 %
+826A14F0 1 82678CE8   # idea 62: 15353683, 100.00 %
+826A6260 0 826FB530   # idea 74 census (misses of the promoted build): 154837, 100.00 %
+826A6D10 0 8266DF50   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826A75D0 0 827163B0   # idea 62: 361722, 100.00 %
+826A75D0 1 82689A40   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826A75D0 6 826A0378   # idea 62: 361722, 100.00 %
+826A75D0 7 826C1260   # idea 62: 361722, 100.00 %
+826A75D0 8 82689A40   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826A7980 0 826FB530   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826A7C78 0 826A0418 827163B0   # idea 62: 469463, 100.00 %
+826A7DE8 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826A7DE8 1 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826A8288 0 8267DEC8   # idea 74 census (misses of the promoted build): 297139, 87.34 %
+826A8288 3 826735E8   # idea 74 census (misses of the promoted build): 279640, 100.00 %
+826A8288 4 82673608   # idea 74 census (misses of the promoted build): 82778, 100.00 %
+826A88E0 0 826FB530   # idea 62: 647267, 100.00 %
+826AFB10 0 82670370   # idea 74 census (misses of the promoted build): 957393, 100.00 %
+826B2808 3 82701B38   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8990 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8990 1 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8990 2 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8990 3 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8AD0 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8AD0 1 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8AD0 2 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8AD0 3 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8AD0 4 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826B8AD0 5 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826C05A8 0 82670370   # idea 62: 572741, 100.00 %
+826C0620 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826C0620 1 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826C0940 0 82670370   # idea 74 census (misses of the promoted build): 362418, 100.00 %
+826C0EF8 1 82670370   # idea 62: 578949, 100.00 %
+826C0EF8 2 8266FF00   # idea 62: 2505028, 100.00 %
+826C0EF8 3 827163B0 826A0F38 82672C48   # idea 62: 1979025, 99.82 %; idea 74 census (misses of the promoted build): 13196, 100.00 %
+826C0EF8 4 8266FDA8 82683218 826B2F48   # idea 62: 1950869, 99.55 %; idea 74 census (misses of the promoted build): 27109, 100.00 %
+826C0EF8 5 82670370   # idea 62: 578949, 100.00 %
+826C0EF8 6 827163B0 8270E000   # idea 62: 578949, 99.39 %; idea 74 census (misses of the promoted build): 13196, 100.00 %
+826C1260 0 8267FE68   # idea 62: 361722, 100.00 %
+826C1260 1 8267FE68   # idea 62: 361722, 100.00 %
+826C1260 2 826C0828   # idea 62: 361722, 100.00 %
+826C12E8 0 82670370   # idea 62: 398598, 100.00 %
+826C1388 1 82670370   # idea 62: 406516, 100.00 %
+826C3478 0 82670370   # idea 74 census (misses of the promoted build): 823090, 100.00 %
+826C7C58 0 82697650   # idea 62: 1021869, 100.00 %
+826CF4D0 0 82670370   # idea 74 census (misses of the promoted build): 7989, 100.00 %
+826D2620 4 82681410   # idea 62: 11521717, 100.00 %
+826D2620 25 82681478   # idea 62: 11521399, 100.00 %
+826D8440 0 826A0378 82715C80   # idea 62: 469463, 100.00 %
+826D8440 1 826A9228 826A8288 8268CBB8   # idea 62: 469463, 99.54 %; idea 74 census (misses of the promoted build): 6891, 100.00 %
+826D88E8 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D88E8 1 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D88E8 2 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D88E8 3 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D8C68 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D8C68 1 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D8C68 2 826735E8   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D8C68 3 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826D8C68 5 82697B58   # idea 62: 464283, 100.00 %
+826D8C68 7 826FB530   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826E12F0 1 82671468 8266DF40   # idea 74 census (misses of the promoted build): 823042, 72.20 %; idea 112 census (pass 3, 90 percent bar): 30959, 97.77 %
+826E9E38 0 8266DF60   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826E9E38 1 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826F6560 0 82670370   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+826F6560 1 82670370   # idea 74 census (misses of the promoted build): 905710, 100.00 %
+826FB530 1 826D2620   # idea 62: 5440828, 100.00 %
+826FD428 1 82680F68   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+82701958 0 8266DF60   # idea 74 census (misses of the promoted build): 16358, 100.00 %
+82701958 1 82670370   # idea 74 census (misses of the promoted build): 16358, 100.00 %
+82701958 2 82673608   # idea 74 census (misses of the promoted build): 16358, 100.00 %
+82701958 3 8266DF60   # idea 74 census (misses of the promoted build): 16358, 100.00 %
+82701958 4 82670370   # idea 74 census (misses of the promoted build): 16358, 100.00 %
+82701958 5 826FB530   # idea 74 census (misses of the promoted build): 16358, 100.00 %
+82701B38 0 82689A40   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+82701B38 1 8268D360   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+82701B38 2 826D9FC0   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+827025F0 0 827163B0   # idea 62: 763284, 100.00 %
+8270FC18 0 82720550   # idea 74 census (misses of the promoted build): 18879, 100.00 %
+8270FC60 0 82738158   # idea 74 census (misses of the promoted build): 18879, 100.00 %
+82710598 0 82721E88   # idea 62: 5436508, 100.00 %
+82710598 1 82722010   # idea 62: 5436508, 100.00 %
+82710598 2 82722170   # idea 62: 5436508, 100.00 %
+82710598 3 82732600   # idea 62: 5436508, 100.00 %
+82711108 0 82758AA0 8264D6E8 8267DEC8   # idea 74 census (misses of the promoted build): 18394, 100.00 %
+82711108 3 8275DA70   # idea 74 census (misses of the promoted build): 8396, 100.00 %
+82711108 4 8275DA70   # idea 74 census (misses of the promoted build): 8396, 100.00 %
+8271C188 1000 8271E970   # idea 74 census (misses of the promoted build): 30968, 100.00 %
+8271C5E8 0 82758AA0 8264D6E8 8267DEC8   # idea 74 census (misses of the promoted build): 12158902, 100.00 %
+8271C5E8 1 82654EB8 8267DE88 8264D650   # idea 74 census (misses of the promoted build): 12158904, 100.00 %
+8271C738 2 82773620   # idea 62: 9654685, 100.00 %
+8271C738 3 82773620   # idea 62: 9654685, 100.00 %
+8271D490 0 828036D0   # idea 74 census (misses of the promoted build): 7500, 100.00 %
+8271D490 1 828082F0   # idea 74 census (misses of the promoted build): 32483, 100.00 %
+8271D490 3 828038A8   # idea 74 census (misses of the promoted build): 32483, 100.00 %
+8271D808 0 82807C70   # idea 74 census (misses of the promoted build): 3750, 100.00 %
+8271E970 1000 8272D2D0   # idea 74 census (misses of the promoted build): 30968, 100.00 %
+8271E9F0 0 82733008   # idea 62: 763284, 100.00 %
+8271E9F0 1 82689AB0   # idea 62: 763284, 100.00 %
+8271E9F0 2 8271E5A0   # idea 62: 763284, 100.00 %
+8271E9F0 3 8271EDE0   # idea 62: 763284, 100.00 %
+8271F470 0 82720580   # idea 62: 7191305, 100.00 %
+8271F470 1 82773620   # idea 62: 6620652, 100.00 %
+8271F658 0 82720580   # idea 62: 3144294, 100.00 %
+8271F838 0 82720580   # idea 62: 10335599, 100.00 %
+8271FE80 0 82678E00   # idea 74 census (misses of the promoted build): 13280, 100.00 %
+8271FE80 1 82678CE8   # idea 74 census (misses of the promoted build): 13280, 100.00 %
+8271FE80 2 82730F38   # idea 74 census (misses of the promoted build): 13280, 100.00 %
+82720108 2 82730FC0   # idea 74 census (misses of the promoted build): 13913, 100.00 %
+827201C0 0 82758AA0 8264D6E8 8267DEC8   # idea 74 census (misses of the promoted build): 19487, 100.00 %
+82720550 1000 82738158   # idea 74 census (misses of the promoted build): 18879, 100.00 %
+82721D50 1000 82755280   # idea 74 census (misses of the promoted build): 8673, 100.00 %
+82721D68 0 82710580   # idea 62: 5439851, 100.00 %
+82721E88 0 82710580   # idea 62: 2540679, 100.00 %
+82722010 0 82710580   # idea 62: 2540679, 100.00 %
+82722170 0 82710580   # idea 62: 2540679, 100.00 %
+82722340 0 82710580   # idea 62: 5010342, 100.00 %
+8272E170 0 82673628   # idea 74 census (misses of the promoted build): 8693, 100.00 %
+8272F3C8 0 8272F188   # idea 62: 771661, 100.00 %
+8272FDD0 0 82720580   # idea 62: 10335599, 100.00 %
+8272FDD0 2 82720580   # idea 62: 10335599, 100.00 %
+8272FDD0 3 82720580   # idea 62: 4306081, 100.00 %
+8272FDD0 4 82720580   # idea 62: 4306081, 100.00 %
+82730F40 0 82670370   # idea 74 census (misses of the promoted build): 13913, 100.00 %
+82730FC0 0 82678E00   # idea 74 census (misses of the promoted build): 13913, 100.00 %
+82730FC0 1 82678CE8   # idea 74 census (misses of the promoted build): 13913, 100.00 %
+82731070 0 82758AA0 8264D6E8 8267DEC8   # idea 74 census (misses of the promoted build): 19487, 100.00 %
+82731AA0 0 82678E00   # idea 74 census (misses of the promoted build): 19498, 100.00 %
+82731AA0 1 82678CE8   # idea 74 census (misses of the promoted build): 19498, 100.00 %
+82732600 0 82721D50   # idea 74 census (misses of the promoted build): 8673, 100.00 %
+827329B0 0 82732870   # idea 74 census (misses of the promoted build): 8144, 100.00 %
+82735C00 0 8271E5A0   # idea 62: 763288, 100.00 %
+82735C00 1 8271EDE0   # idea 62: 763288, 100.00 %
+82735CE0 0 8271E5A0   # idea 62: 796792, 100.00 %
+82735CE0 1 8271EDE0   # idea 62: 796792, 100.00 %
+82738158 0 82678E00   # idea 74 census (misses of the promoted build): 9756, 100.00 %
+82738158 1 82678CE8   # idea 74 census (misses of the promoted build): 9756, 100.00 %
+82738158 2 82773620   # idea 74 census (misses of the promoted build): 37758, 100.00 %
+82738260 1 82730E20   # idea 62: 1592122, 100.00 %
+827446E8 0 82807C70   # idea 74 census (misses of the promoted build): 3750, 100.00 %
+82746B70 0 82721080   # idea 62: 5335387, 100.00 %
+82746B70 1 82721080   # idea 62: 5335387, 100.00 %
+82746D50 0 8271F350   # idea 74 census (misses of the promoted build): 10115, 100.00 %
+82746D50 1 827480A0   # idea 74 census (misses of the promoted build): 10115, 100.00 %
+82746D50 2 82720580   # idea 62: 10335599, 100.00 %
+82746D50 3 827163B0   # idea 62: 10335599, 100.00 %
+82747048 0 82725768   # idea 74 census (misses of the promoted build): 9391, 100.00 %
+82747048 1 82773620   # idea 74 census (misses of the promoted build): 9383, 100.00 %
+82747048 2 82731B40   # idea 74 census (misses of the promoted build): 9383, 100.00 %
+827480A0 0 82747048   # idea 74 census (misses of the promoted build): 19498, 100.00 %
+8274F128 4 827205A8   # idea 62: 3144294, 100.00 %
+8274F128 5 8271F470   # idea 62: 7191305, 100.00 %
+8274F128 6 8271F658   # idea 62: 3144294, 100.00 %
+82758A48 0 82670370   # idea 74 census (misses of the promoted build): 437065, 100.00 %
+82762540 0 827572B8   # idea 74 census (misses of the promoted build): 3576, 100.00 %
+82762540 1 82757940   # idea 74 census (misses of the promoted build): 3576, 100.00 %
+8276BA78 1000 827B2128   # idea 74 census (misses of the promoted build): 874549, 100.00 %
+8276C990 1000 8278A7C8   # idea 74 census (misses of the promoted build): 4611995, 100.00 %
+8276C9A8 1000 8278A910   # idea 74 census (misses of the promoted build): 1267354, 100.00 %
+8276D310 0 8277D348   # idea 74 census (misses of the promoted build): 83520, 100.00 %
+8276DA68 0 8267DE88   # idea 74 census (misses of the promoted build): 44225, 100.00 %
+8276DA68 1 8248FE80   # idea 74 census (misses of the promoted build): 44225, 100.00 %
+8276DA68 2 8248FE80   # idea 74 census (misses of the promoted build): 44225, 100.00 %
+8276DF88 0 8276ECC8   # idea 74 census (misses of the promoted build): 4447, 100.00 %
+827793B0 0 8221F498 82798360   # idea 62: 469196, 97.69 %; idea 74 census (misses of the promoted build): 18249, 100.00 %
+827793B0 1 824903A0   # idea 62: 443291, 100.00 %
+827793B0 2 82490398   # idea 62: 433645, 100.00 %
+827793B0 3 824903D8   # idea 62: 433645, 100.00 %
+827793B0 4 824903C0   # idea 62: 433645, 100.00 %
+827793B0 5 8277F678   # idea 62: 459550, 100.00 %
+82779640 1 82774590   # idea 74 census (misses of the promoted build): 60075, 100.00 %
+827797C8 0 8277BBC0   # idea 62: 5624325, 100.00 %
+827797C8 1 8277BC00   # idea 62: 1191702, 100.00 %
+82779B20 0 82774590   # idea 74 census (misses of the promoted build): 3485, 100.00 %
+82779B20 2 82799318   # idea 74 census (misses of the promoted build): 3914, 100.00 %
+82779D28 0 824903A8   # idea 74 census (misses of the promoted build): 3485, 100.00 %
+8277B408 0 827A3710   # idea 62: 402401, 100.00 %
+8277BBC0 1000 8276C990   # idea 74 census (misses of the promoted build): 4611995, 100.00 %
+8277BC00 1000 8276C9A8   # idea 74 census (misses of the promoted build): 1267354, 100.00 %
+8277BFC8 0 827A0600   # idea 74 census (misses of the promoted build): 126586, 100.00 %
+8277C030 0 8278ED28   # idea 74 census (misses of the promoted build): 148147, 100.00 %
+8277D0D0 0 82733008   # idea 74 census (misses of the promoted build): 91134, 100.00 %
+8277D0D0 1 8248FE80   # idea 74 census (misses of the promoted build): 91134, 97.57 %
+8277F678 0 82774590   # idea 62: 459550, 100.00 %
+8277F678 1 827770F0   # idea 74 census (misses of the promoted build): 80604, 100.00 %
+8277F678 2 824902D8   # idea 74 census (misses of the promoted build): 80604, 100.00 %
+8277F678 3 827596B0   # idea 62: 5994379, 100.00 %
+8277F678 4 827596B0   # idea 62: 5687956, 100.00 %
+827809A8 1000 8276ED40   # idea 74 census (misses of the promoted build): 6220, 100.00 %
+82781130 0 824903C0   # idea 62: 371179, 100.00 %
+82781130 1 824903D8   # idea 62: 371179, 100.00 %
+82787880 0 827572B8   # idea 74 census (misses of the promoted build): 3576, 100.00 %
+8278A7C8 0 8276EFE8   # idea 62: 357346, 100.00 %
+8278A910 0 8276EFE8   # idea 74 census (misses of the promoted build): 103885, 100.00 %
+8278ADF8 0 826735E8   # idea 74 census (misses of the promoted build): 6567, 100.00 %
+8278B190 0 827A5B00 8276BA78 8279AFA8 827A5D58   # idea 62: 1892116, 71.44 %; idea 112 census (pass 3, 90 percent bar): 22121, 99.91 %; idea 128 census (pass 5, 90 percent bar, misses): 133586, 98.58 %
+8278B2B8 0 827572B8   # idea 62: 5312198, 100.00 %
+8278B2B8 1 827572B8   # idea 62: 5312198, 100.00 %
+8278B6F0 1 8278ECF8   # idea 74 census (misses of the promoted build): 27964, 100.00 %
+82790ED8 0 82655D98   # idea 62: 861219, 100.00 %
+82790ED8 1 82655D98   # idea 62: 861219, 100.00 %
+82790ED8 2 82655D98   # idea 62: 861219, 100.00 %
+82790ED8 3 82655D98   # idea 62: 861219, 100.00 %
+82790ED8 4 82655D98   # idea 62: 861219, 100.00 %
+82790ED8 5 82655D98   # idea 62: 861219, 100.00 %
+82790ED8 6 82655D98   # idea 62: 861219, 100.00 %
+82798360 0 827770F0   # idea 62: 469196, 100.00 %
+82798360 1 82774590   # idea 62: 469196, 100.00 %
+82798360 2 8277BA98   # idea 62: 419383, 100.00 %
+82798360 3 8277BAF0   # idea 62: 419383, 100.00 %
+82798360 4 8277BA98   # idea 62: 605227, 100.00 %
+82798360 5 8277BAF0   # idea 62: 605227, 100.00 %
+82798360 6 8277BA98   # idea 62: 519303, 100.00 %
+82798360 7 8277BAF0   # idea 62: 519303, 100.00 %
+82798360 8 82490398   # idea 62: 459305, 100.00 %
+82798C08 0 827987A8   # idea 62: 861219, 100.00 %
+82798C08 1 82790ED8   # idea 62: 861219, 100.00 %
+8279AE78 0 822219F8   # idea 62: 916678, 100.00 %
+8279AF40 0 8279EB28 827A04C8   # idea 62: 860740, 100.00 %
+8279AF40 1 827A5890 827A83A8   # idea 62: 860740, 100.00 %
+8279E9D8 0 82654FD0   # idea 62: 860740, 100.00 %
+8279EB28 0 8264D9E8   # idea 62: 458339, 100.00 %
+8279EB28 1 82650478 82654FD0   # idea 62: 860740, 100.00 %
+8279EB28 2 82777070   # idea 62: 860740, 100.00 %
+8279EB28 3 827770F0   # idea 62: 860740, 100.00 %
+8279F0B0 0 827770F0   # idea 74 census (misses of the promoted build): 123013, 100.00 %
+8279F0B0 1 824902D8   # idea 74 census (misses of the promoted build): 123013, 100.00 %
+8279F0B0 3 8278B2B8 827A5B00 827A5D58   # idea 62: 2686221, 99.00 %; idea 74 census (misses of the promoted build): 153811, 99.59 %
+8279F300 0 827770F0   # idea 74 census (misses of the promoted build): 88433, 100.00 %
+8279F300 1 824902D8   # idea 74 census (misses of the promoted build): 88433, 100.00 %
+8279F300 2 82651AC0   # idea 74 census (misses of the promoted build): 88433, 100.00 %
+8279F300 3 82654FD0   # idea 74 census (misses of the promoted build): 88433, 100.00 %
+8279FA18 0 82654FD0   # idea 74 census (misses of the promoted build): 127743, 100.00 %
+827A0600 0 8278ECF8   # idea 74 census (misses of the promoted build): 126586, 100.00 %
+827A5890 0 827770D8   # idea 62: 860740, 100.00 %
+827A5B00 0 8278B2B8 827A5D58 827A5B00 827A6B68 8279AFA8   # idea 62: 9366399, 74.64 %; idea 74 census (misses of the promoted build): 4818362, 79.97 %; idea 112 census (pass 3, 90 percent bar): 10936, 98.98 %; idea 128 census (pass 5, 90 percent bar, misses): 60669, 98.94 %
+827A6A30 0 827770F0   # idea 74 census (misses of the promoted build): 183717, 100.00 %
+827A6A30 1 8276DA30   # idea 74 census (misses of the promoted build): 183717, 100.00 %
+827A6A30 2 82777070   # idea 74 census (misses of the promoted build): 183717, 100.00 %
+827A6A30 3 827770D8   # idea 74 census (misses of the promoted build): 183717, 100.00 %
+827AF7A8 0 82774590   # idea 74 census (misses of the promoted build): 60075, 100.00 %
+827AF7A8 1 827745C8   # idea 74 census (misses of the promoted build): 953396, 100.00 %
+827AFE30 0 82774590   # idea 74 census (misses of the promoted build): 4863, 100.00 %
+827AFE30 2 827A0360   # idea 74 census (misses of the promoted build): 4863, 100.00 %
+827AFE30 3 82689A40   # idea 74 census (misses of the promoted build): 4863, 100.00 %
+827B1248 0 8266AB90   # idea 74 census (misses of the promoted build): 223412, 100.00 %
+827B1248 1 8264D650   # idea 74 census (misses of the promoted build): 223412, 82.18 %
+827B1248 2 8266AB90   # idea 62: 362674, 100.00 %
+827B2128 0 824903C0   # idea 62: 803613, 100.00 %
+827BE3E8 0 827B8EB0   # idea 74 census (misses of the promoted build): 22134, 100.00 %
+827BE3E8 1 8275D7B0   # idea 74 census (misses of the promoted build): 22134, 100.00 %
+827BE3E8 2 8275D7B0   # idea 74 census (misses of the promoted build): 22134, 100.00 %
+827BE3E8 3 827C0220   # idea 74 census (misses of the promoted build): 22134, 100.00 %
+827BE3E8 4 82670340   # idea 74 census (misses of the promoted build): 22134, 100.00 %
+827E7E98 0 827F32D8   # idea 62: 2463940, 100.00 %
+827F1A80 0 827F00E0   # idea 74 census (misses of the promoted build): 22007, 100.00 %
+827F32D8 0 827EF470   # idea 74 census (misses of the promoted build): 397985, 100.00 %
+822763B0 0 822764F0 82275338   # idea 112 census (pass 3, 90 percent bar): 27970, 97.14 %
+82288400 1000 82288430 82288470   # idea 112 census (pass 3, 90 percent bar): 272000, 99.78 %
+82492B98 3 82997420 8298FD50   # idea 112 census (pass 3, 90 percent bar): 24592, 96.58 %
+82492B98 5 82997420 8294D480   # idea 112 census (pass 3, 90 percent bar): 24592, 96.58 %
+824AC010 0 8298FD78 825587A8 82997420 824ABF30 82338978   # idea 112 census (pass 3, 90 percent bar): 66375, 92.86 %; idea 128 census (pass 5, 90 percent bar, misses): 26161, 100.00 %
+824AC328 1 824B9558 824AB858   # idea 112 census (pass 3, 90 percent bar): 20498, 95.51 %
+8266FF00 0 8266FF40 826C1388 826C3728 826C0940   # idea 112 census (pass 3, 90 percent bar): 1199915, 94.09 %; idea 128 census (pass 5, 90 percent bar, misses): 188547, 100.00 %
+82670970 2 8266FDA8 82683218 827163B0 826B2F48 826A1138   # idea 112 census (pass 3, 90 percent bar): 4716605, 96.68 %; idea 128 census (pass 5, 90 percent bar, misses): 379834, 94.59 %
+82670A60 2 827163B0 826A1030 826A88E0 826B2FA0   # idea 112 census (pass 3, 90 percent bar): 3673017, 93.76 %; idea 128 census (pass 5, 90 percent bar, misses): 827745, 97.09 %
+8279AFA8 0 827A6740 8278B2B8 827A5B00 8279FA18 827A5D58   # idea 112 census (pass 3, 90 percent bar): 17929, 96.32 %; idea 128 census (pass 5, 90 percent bar, misses): 73461, 100.00 %
+
+826982E8 0 827163B0 82730F40 827266C0   # idea 128 census (pass 5, 90 percent bar): 32813, 94.54 %
+827E6A38 0 8238B860 8245DDD8   # idea 128 census (pass 5, 90 percent bar): 385986, 90.65 %

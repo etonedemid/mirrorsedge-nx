@@ -904,7 +904,11 @@ ConstantFolding::tryCollapseChainedMULs(Instruction *mul2,
             mul2->def(0).replace(mul1->getDef(0), false);
             mul1->saturate = mul2->saturate;
          } else
-         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {
+         // Port 521 (lp3-nx's uam patch 9, 2026-11-27, chained-MUL postFactor): mul1's own postFactor, from an earlier
+         // "b = mul a, imm; d = mul b, c" fold below, is part of the product. Upstream checked f alone and overwrote that
+         // postFactor with e, losing a power of two (Lost Planet 3's DOF downsample PS 3A34F86A69F1CAB5: rgb x4). The
+         // combined exponent is checked now; out of +-3 there is no fold and mul2 stays. tools/tests/uam_chained_mul_test.py.
+         if (prog->getTarget()->isPostMultiplySupported(OP_MUL, f * exp2f(mul1->postFactor), e)) {
             // c = mul a, b
             // d = mul c, imm   -> d = mul_x_imm a, b
             mul1->postFactor = e;
@@ -930,7 +934,8 @@ ConstantFolding::tryCollapseChainedMULs(Instruction *mul2,
       if (insn->op == OP_MUL && insn->dType == TYPE_F32)
          if (!insn->src(s2).mod && !insn->src(t2).getImmediate(imm1))
             mul2 = insn;
-      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f, e)) {
+      // Port 521 (lp3-nx's uam patch 9): likewise the consumer's own postFactor (from an earlier fold into it).
+      if (mul2 && prog->getTarget()->isPostMultiplySupported(OP_MUL, f * exp2f(mul2->postFactor), e)) {
          mul2->postFactor = e;
          mul2->setSrc(s2, mul1->src(t));
          if (f < 0)
@@ -1339,6 +1344,13 @@ ConstantFolding::opnd(Instruction *i, ImmediateValue &imm0, int s)
          assert(!isFloatType(si->dType));
          ccZ = reverseCondCode(ccZ);
       }
+      // Uam patch 10 (wwe2k14-nx, its 67cdf629, 2026-11-06; base port 535): an origin SET_AND / SET_OR / SET_XOR (the
+      // compare combined with a predicate) folds only when the test keeps its result (bool > 0, bool != 0). Inverting
+      // just its condition is not its inverse (!(a && p) is !a || !p), and bool >= 0 is true, not "cond && p". It
+      // turned !(0 < c && c <= 0.5) into c > 0.5: WWE 2K14's font vertex shader (D4FEAC17) set its colour-fill flag
+      // for c = 0 and drew text as white blocks.
+      if (si->op != OP_SET && ccZ != CC_GT && ccZ != CC_NE)
+         return false;
       switch (ccZ) {
       case CC_LT: cc = CC_FL; break; // bool < 0 -- this is never true
       case CC_GE: cc = CC_TR; break; // bool >= 0 -- this is always true
@@ -1871,8 +1883,11 @@ AlgebraicOpt::tryADDToMADOrSAD(Instruction *add, operation toOp)
    if (src->getUniqueInsn() && src->getUniqueInsn()->bb != add->bb)
       return false;
 
+   // Base port 612 (uam patch 14): a zero-wins (dnz) MUL fuses too on Maxwell, whose FFMA has the same FMZ mode (the MAD
+   // keeps dnz, and drops the ADD's ftz: FMZ flushes denormals as well, and the two in one field is no encoding). Older
+   // chips keep the MUL and the ADD apart, as before.
    if (src->getInsn()->saturate || src->getInsn()->postFactor ||
-       src->getInsn()->dnz || src->getInsn()->precise)
+       (src->getInsn()->dnz && prog->getTarget()->getChipset() < NVISA_GM107_CHIPSET) || src->getInsn()->precise)
       return false;
 
    if (toOp == OP_SAD) {
@@ -1898,6 +1913,8 @@ AlgebraicOpt::tryADDToMADOrSAD(Instruction *add, operation toOp)
    add->op = toOp;
    add->subOp = src->getInsn()->subOp; // potentially mul-high
    add->dnz = src->getInsn()->dnz;
+   if (add->dnz)
+      add->ftz = 0;  // base port 612 (uam patch 14): FMZ in its place
    add->dType = src->getInsn()->dType; // sign matters for imad hi
    add->sType = src->getInsn()->sType;
 
@@ -5448,6 +5465,17 @@ struct BanjoLiveness
    std::vector<BasicBlock *> blocks;
    std::vector<std::vector<uint8_t>> liveIn, liveOut;
    size_t n = 0;
+   // pgr3-nx (2026-12-01): false when the function is too big for the tables (build allocated nothing): the passes
+   // that use them (GlobalSink, Remat; flags 65536 and 262144) leave it as it is. Both only move or copy instructions,
+   // so a shader compiles to the same results without them.
+   bool ok = false;
+
+   // pgr3-nx (2026-12-01): the tables are two of blocks x values bytes, and every pass of the fixed point scanned and
+   // copied whole rows. A blown-up shader (Project Gotham Racing 3's ps_96ACDB44E6073A72: 647 KB of GLSL, a switch whose
+   // fall-throughs SPIRV-Cross had duplicated) asked for gigabytes: on the Switch the allocation failed and uam wrote
+   // through a null pointer (Ryujinx: an invalid access at 0 under BanjoLiveness::build, the game gone at a race's load);
+   // on the PC uam died. At most kCells (16 Mi) cells a table, 32 MB for the two: about 4,000 values in 4,000 blocks.
+   static constexpr size_t kCells = size_t(16) << 20;
 
    static bool gpr(Value *v) { return v && v->asLValue() && v->reg.file == FILE_GPR; }
    static unsigned words(const Value *v) { return (v->reg.size + 3) / 4; }
@@ -5458,16 +5486,25 @@ struct BanjoLiveness
       n = f->allLValues.getSize();
       for (IteratorRef it = f->cfg.iteratorCFG(); !it->end(); it->next())
          blocks.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
+      static const bool stats = getenv("UAM_LIVENESS_STATS") != nullptr;  // the PC tool only
+      if (stats)
+         fprintf(stderr, "banjo liveness: %zu blocks x %zu values = %zu cells%s\n", blocks.size(), n,
+                 blocks.size() * n, blocks.size() && n > kCells / blocks.size() ? " (over the budget: skipped)" : "");
+      if (blocks.empty() || n > kCells / blocks.size())
+         return;  // ok stays false
       std::unordered_map<BasicBlock *, size_t> index;
       for (size_t b = 0; b < blocks.size(); ++b)
          index[blocks[b]] = b;
       liveIn.assign(blocks.size(), std::vector<uint8_t>(n, 0));
       liveOut.assign(blocks.size(), std::vector<uint8_t>(n, 0));
+      ok = true;
+      // pgr3-nx: the two rows of the block at hand, made once (each pass made and dropped two rows a block).
+      std::vector<uint8_t> out(n, 0), in(n, 0);
       for (bool changed = true; changed;) {
          changed = false;
          for (size_t b = blocks.size(); b-- > 0;) {
             BasicBlock *bb = blocks[b];
-            std::vector<uint8_t> out(n, 0);
+            std::fill(out.begin(), out.end(), 0);
             for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next()) {
                BasicBlock *s = BasicBlock::get(ei.getNode());
                auto f2 = index.find(s);
@@ -5488,7 +5525,7 @@ struct BanjoLiveness
                      out[p->getSrc(mine)->id] = 1;
                }
             }
-            std::vector<uint8_t> in = out;
+            std::copy(out.begin(), out.end(), in.begin());
             for (Instruction *i = bb->getExit(); i; i = i->prev) {
                if (i->op == OP_PHI) {
                   if (gpr(i->getDef(0)))
@@ -5544,7 +5581,7 @@ GlobalSink::run(Function *fn)
    BanjoLiveness L;
    L.build(fn);
    const size_t nb = L.blocks.size();
-   if (nb < 2)
+   if (nb < 2 || !L.ok)  // pgr3-nx: over the tables' budget: the function stays as it is
       return true;
    std::unordered_map<BasicBlock *, size_t> index;
    for (size_t b = 0; b < nb; ++b)
@@ -5705,6 +5742,8 @@ Remat::run(Function *fn)
 {
    BanjoLiveness L;
    L.build(fn);
+   if (!L.ok)  // pgr3-nx: over the tables' budget: no copies made
+      return true;
    std::unordered_map<BasicBlock *, size_t> index;
    for (size_t b = 0; b < L.blocks.size(); ++b)
       index[L.blocks[b]] = b;
@@ -5902,6 +5941,8 @@ banjoPressureDump(Function *fn)
 {
    BanjoLiveness L;
    L.build(fn);
+   if (!L.ok)  // pgr3-nx: over the tables' budget
+      return;
    unsigned best = 0;
    size_t bestB = 0;
    Instruction *bestI = nullptr;
@@ -5960,6 +6001,342 @@ banjoPressureDump(Function *fn)
          return false;                          \
       BANJO_LDG_AFTER(n)                        \
    }
+
+// Port 539, pgr3-nx (2026-12-03, the user: "25 shader optimisations go"): select arms. The translator's predicated Xenos
+// instructions are selects on one condition in a row (`a1 = c ? f(a0) : a0; a2 = c ? g(a1) : a1`, the world shader's
+// specular: a dozen selects a pixel). A select S on (c, cc) whose operand is another select on the same (c, cc) takes
+// that select's operand of the same side; and a value read only where (c, cc) holds (its every use is the true operand
+// of such a select, or an instruction itself read only there), or only where it does not, takes the matching operand of
+// any select on (c, cc) it reads. Each pixel's written values are the same: a value changes only in pixels that never
+// read it. Only arithmetic (no texture, derivative, interpolation, memory or flow instruction: a fetch's coordinates in
+// one pixel decide its neighbours' level of detail), no predicated instruction, no operand with a modifier on the select's
+// side. On by default; banjo flag 33554432 turns it off. Exact (tools/shader_equiv.py, every console variant).
+namespace {
+bool selArmOp(operation op)
+{
+   switch (op) {
+   case OP_ADD: case OP_SUB: case OP_MUL: case OP_MAD: case OP_FMA: case OP_MIN: case OP_MAX: case OP_ABS:
+   case OP_NEG: case OP_SAT: case OP_NOT: case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR:
+   case OP_RCP: case OP_RSQ: case OP_LG2: case OP_EX2: case OP_PREEX2: case OP_PRESIN: case OP_SIN: case OP_COS:
+   case OP_SQRT: case OP_FLOOR: case OP_CEIL: case OP_TRUNC: case OP_CVT: case OP_SET: case OP_SLCT: case OP_MOV:
+   case OP_EXTBF: case OP_INSBF: case OP_PERMT: case OP_POPCNT:
+      return true;
+   default:
+      return false;
+   }
+}
+
+bool selArmKeyed(const Instruction *i)
+{
+   return i && i->op == OP_SLCT && i->asCmp() && i->predSrc < 0 && i->srcExists(2) && !i->src(2).mod;
+}
+
+bool selArmSameKey(const Instruction *a, const Instruction *b)
+{
+   return selArmKeyed(a) && selArmKeyed(b) && a->getSrc(2) == b->getSrc(2) &&
+          a->asCmp()->setCond == b->asCmp()->setCond && a->sType == b->sType && a->dType == b->dType;
+}
+
+int selArmSrcIndex(const Instruction *j, const ValueRef *ref)
+{
+   for (int s = 0; j->srcExists(s); ++s)
+      if (&j->src(s) == ref)
+         return s;
+   return -1;
+}
+}  // namespace
+
+class SelectArms : public Pass
+{
+private:
+   virtual bool visit(Function *);
+public:
+   unsigned folded = 0;
+};
+
+// Port 539, pgr3-nx (2026-12-03): a select whose condition is a constant (an immediate, or a register a mov of one gave: the
+// output trim's and the bound fetches' conditions that folded only after the selects were made) is a mov of the side it
+// picks: dst = (src2 cc 0) ? src0 : src1, as nv50_ir_from_tgsi.cpp's CMP / UCMP make it. Exact. Banjo flag 67108864 off.
+static bool constSelectValue(Value *v, uint32_t &out)
+{
+   if (!v)
+      return false;
+   if (v->reg.file == FILE_IMMEDIATE) {
+      out = v->reg.data.u32;
+      return true;
+   }
+   Instruction *d = v->getUniqueInsn();
+   if (d && d->op == OP_MOV && d->predSrc < 0 && d->srcExists(0) && !d->srcExists(1) && !d->src(0).mod &&
+       d->getSrc(0)->reg.file == FILE_IMMEDIATE && typeSizeof(d->dType) == 4) {
+      out = d->getSrc(0)->reg.data.u32;
+      return true;
+   }
+   return false;
+}
+
+static int constSelectCompare(CondCode cc, DataType ty, uint32_t bits)
+{
+   bool lt, eq, gt, unord = false;
+   if (ty == TYPE_F32) {
+      float f;
+      memcpy(&f, &bits, 4);
+      if (f != f) {
+         unord = true;
+         lt = eq = gt = false;
+      } else {
+         lt = f < 0.0f;
+         eq = f == 0.0f;
+         gt = f > 0.0f;
+      }
+   } else if (ty == TYPE_S32) {
+      const int32_t s = int32_t(bits);
+      lt = s < 0;
+      eq = s == 0;
+      gt = s > 0;
+   } else if (ty == TYPE_U32) {
+      lt = false;
+      eq = bits == 0;
+      gt = bits != 0;
+   } else {
+      return -1;
+   }
+   switch (cc) {
+   case CC_LT: return lt;
+   case CC_LE: return lt || eq;
+   case CC_GT: return gt;
+   case CC_GE: return gt || eq;
+   case CC_EQ: return eq;
+   case CC_NE: return !unord && !eq;
+   case CC_LTU: return lt || unord;
+   case CC_LEU: return lt || eq || unord;
+   case CC_GTU: return gt || unord;
+   case CC_GEU: return gt || eq || unord;
+   case CC_EQU: return eq || unord;
+   case CC_NEU: return !eq;
+   default: return -1;
+   }
+}
+
+static unsigned constSelects(Function *fn)
+{
+   unsigned folded = 0;
+   for (ArrayList::Iterator bi = fn->allBBlocks.iterator(); !bi.end(); bi.next()) {
+      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(bi.get()));
+      for (Instruction *i = bb->getEntry(); i; i = i->next) {
+         if (i->op != OP_SLCT || !i->asCmp() || i->predSrc >= 0 || !i->srcExists(2) || i->src(2).mod)
+            continue;
+         uint32_t c;
+         if (!constSelectValue(i->getSrc(2), c))
+            continue;
+         const int taken = constSelectCompare(i->asCmp()->setCond, i->sType, c);
+         if (taken < 0)
+            continue;
+         const int side = taken ? 0 : 1;
+         if (i->src(side).mod)
+            continue;
+         static const bool dbg = getenv("UAM_CONSTSEL_DEBUG") != NULL;  // the PC tool
+         if (dbg) {
+            fprintf(stderr, "CONSTSEL side %d: d %d/%d s %d c=%08x src0 file %d src1 file %d def file %d size %d bb %d\n",
+                    side, int(i->dType), int(i->defExists(1)), int(i->sType), c, int(i->getSrc(0)->reg.file),
+                    int(i->getSrc(1)->reg.file), int(i->getDef(0)->reg.file), int(i->getDef(0)->reg.size),
+                    i->bb ? i->bb->getId() : -1);
+            fflush(stderr);
+         }
+         // Its readers take the picked value (an immediate through a mov of its own: not every operand slot takes one);
+         // the select, read by nothing now, goes in the next DeadCodeElim. (Not turned into a mov in place: a
+         // CmpInstruction released as a plain one corrupted the instruction pools.)
+         Value *v = i->getSrc(side);
+         if (!i->defExists(0) || i->defExists(1) || i->getDef(0)->reg.file != FILE_GPR)
+            continue;
+         if (v->reg.file == FILE_GPR) {
+            i->def(0).replace(i->src(side), false);
+         } else {
+            BuildUtil bld(fn->getProgram());
+            bld.setPosition(i, false);
+            LValue *t = bld.getSSA(typeSizeof(i->dType));
+            bld.mkMov(t, v, i->dType);
+            i->def(0).replace(ValueRef(t), false);
+         }
+         ++folded;
+      }
+   }
+   return folded;
+}
+
+// Port 539, pgr3-nx (2026-12-03): the alpha test's discard (a predicated OP_DISCARD) moved up to just after its predicate is
+// made, in its block, so a pixel it kills skips the arithmetic between (the 3D shaders compute the alpha early and test
+// it after the colour). Only when nothing it would cross, and nothing after it to the program's end, is a texture,
+// derivative, interpolation, memory, export or flow instruction: a killed pixel's later values feed only its own
+// discarded output (a quad's neighbours read none of them), so every written pixel is the same. Banjo flag 134217728
+// turns it off.
+static unsigned earlyDiscards(Function *fn)
+{
+   unsigned moved = 0;
+   std::vector<BasicBlock *> bbs;
+   for (ArrayList::Iterator bi = fn->allBBlocks.iterator(); !bi.end(); bi.next())
+      bbs.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(bi.get())));
+   auto unsafe = [](const Instruction *i) {
+      if (i->asTex() || i->asFlow())
+         return true;
+      switch (i->op) {
+      case OP_QUADOP: case OP_QUADON: case OP_QUADPOP: case OP_DFDX: case OP_DFDY: case OP_LINTERP: case OP_PINTERP:
+      case OP_LOAD: case OP_STORE: case OP_EXPORT: case OP_VFETCH: case OP_PFETCH: case OP_EMIT: case OP_RESTART:
+      case OP_ATOM: case OP_SUSTB: case OP_SUSTP: case OP_SULDB: case OP_SULDP: case OP_SUREDB: case OP_SUREDP:
+      case OP_RDSV: case OP_WRSV: case OP_SHFL: case OP_VOTE: case OP_BAR: case OP_MEMBAR: case OP_DISCARD:
+         return true;
+      default:
+         return false;
+      }
+   };
+   // Nothing after (in any block after this one in the function's order) may read a neighbour or have an effect.
+   for (size_t b = 0; b < bbs.size(); ++b) {
+      for (Instruction *i = bbs[b]->getEntry(); i; i = i->next) {
+         if (i->op != OP_DISCARD || i->predSrc < 0)
+            continue;
+         Value *p = i->getPredicate();
+         Instruction *def = p ? p->getUniqueInsn() : NULL;
+         if (!def || def->bb != i->bb)
+            continue;
+         bool ok = true;
+         for (Instruction *j = i->next; j && ok; j = j->next)
+            if (unsafe(j) && j->op != OP_DISCARD)
+               ok = false;
+         // the blocks reachable from this one (its successors, theirs, ...)
+         std::vector<BasicBlock *> work;
+         std::unordered_set<BasicBlock *> seen;
+         for (Graph::EdgeIterator ei = i->bb->cfg.outgoing(); !ei.end(); ei.next())
+            work.push_back(BasicBlock::get(ei.getNode()));
+         while (!work.empty() && ok) {
+            BasicBlock *nb = work.back();
+            work.pop_back();
+            if (!nb || nb == i->bb || !seen.insert(nb).second)
+               continue;
+            for (Instruction *j = nb->getEntry(); j && ok; j = j->next)
+               if (unsafe(j) && j->op != OP_DISCARD && j->op != OP_BRA && j->op != OP_JOIN && j->op != OP_JOINAT &&
+                   j->op != OP_EXIT)
+                  ok = false;
+            for (Graph::EdgeIterator ei = nb->cfg.outgoing(); !ei.end(); ei.next())
+               work.push_back(BasicBlock::get(ei.getNode()));
+         }
+         if (!ok)
+            continue;
+         Instruction *after = def;  // the discard goes right after the predicate's definition
+         bool cross_ok = true;
+         unsigned crossed = 0;
+         for (Instruction *j = def->next; j && j != i; j = j->next, ++crossed)
+            if (unsafe(j) || j->op == OP_PHI)
+               cross_ok = false;
+         if (!cross_ok || crossed == 0)
+            continue;
+         Instruction *next_i = i->next;
+         i->bb->remove(i);
+         after->bb->insertAfter(after, i);
+         ++moved;
+         i = next_i ? next_i->prev : NULL;
+         if (!i)
+            break;
+      }
+   }
+   return moved;
+}
+
+bool
+SelectArms::visit(Function *fn)
+{
+   if (!(banjoFlags & 134217728))
+      folded += earlyDiscards(fn);
+   if (!(banjoFlags & 67108864))
+      folded += constSelects(fn);
+   std::vector<Instruction *> all;
+   for (ArrayList::Iterator bi = fn->allBBlocks.iterator(); !bi.end(); bi.next()) {
+      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(bi.get()));
+      // Not in a function with a loop: the checks (tools/nvir_equiv.py) run none, so none is changed.
+      for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next())
+         if (ei.getType() == Graph::Edge::BACK)
+            return true;
+      for (Instruction *i = bb->getEntry(); i; i = i->next)
+         all.push_back(i);
+   }
+   // guard[I]: (the select whose key I is read under, the side: 0 true, 1 false)
+   std::unordered_map<Instruction *, std::pair<Instruction *, int> > guard;
+   bool changed = true;
+   for (int round = 0; changed && round < 64; ++round) {
+      changed = false;
+      for (Instruction *i : all) {
+         if (guard.count(i) || !selArmOp(i->op) || i->predSrc >= 0 || i->fixed || !i->defExists(0) ||
+             i->defExists(1) || i->getDef(0)->reg.file != FILE_GPR || i->getDef(0)->uses.empty())
+            continue;
+         Instruction *key = NULL;
+         int side = -1;
+         bool ok = true;
+         for (ValueRef *ref : i->getDef(0)->uses) {
+            Instruction *j = ref->getInsn();
+            Instruction *k = NULL;
+            int sd = -1;
+            if (!j) {
+               ok = false;
+            } else if (selArmKeyed(j)) {
+               const int s = selArmSrcIndex(j, ref);
+               if (s == 0 || s == 1) {
+                  k = j;
+                  sd = s;
+               } else {
+                  ok = false;
+               }
+            } else {
+               auto g = guard.find(j);
+               if (g != guard.end()) {
+                  k = g->second.first;
+                  sd = g->second.second;
+               } else {
+                  ok = false;
+               }
+            }
+            if (!ok)
+               break;
+            if (!key) {
+               key = k;
+               side = sd;
+            } else if (!selArmSameKey(key, k) || side != sd) {
+               ok = false;
+               break;
+            }
+         }
+         if (ok && key) {
+            guard[i] = std::make_pair(key, side);
+            changed = true;
+         }
+      }
+   }
+   for (Instruction *i : all) {
+      if (!selArmOp(i->op) || i->predSrc >= 0)
+         continue;
+      auto g = guard.find(i);
+      for (int s = 0; i->srcExists(s); ++s) {
+         Instruction *key = NULL;
+         int side = -1;
+         if (selArmKeyed(i) && (s == 0 || s == 1)) {  // a select's own sides: its key
+            key = i;
+            side = s;
+         } else if (g != guard.end()) {  // anything else read only on one side of a key
+            key = g->second.first;
+            side = g->second.second;
+         }
+         if (!key)
+            continue;
+         Value *v = i->getSrc(s);
+         Instruction *d = v ? v->getUniqueInsn() : NULL;
+         if (!d || d == i || !selArmSameKey(key, d) || d->src(side).mod)
+            continue;
+         Value *arm = d->getSrc(side);
+         if (!arm || arm == v)
+            continue;
+         i->setSrc(s, arm);
+         ++folded;
+      }
+   }
+   return true;
+}
 
 bool
 Program::optimizeSSA(int level)
@@ -6025,6 +6402,14 @@ Program::optimizeSSA(int level)
       if (dump)
          fprintf(stderr, "REMAT %u\n", remat.cloned);
    }
+   if (level >= 2 && !(banjoFlags & 33554432)) {  // Port 539, pgr3-nx (2026-12-03): select arms (on unless the flag is set)
+      SelectArms arms;
+      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
+         arms.run(reinterpret_cast<Function *>(fi.get()));
+      static const bool stats = getenv("UAM_SELARMS_STATS") != nullptr;  // the PC tool
+      if (stats)
+         fprintf(stderr, "SELARMS %u\n", arms.folded);
+   }
    RUN_PASS(0, DeadCodeElim, buryAll);
    static const bool verify = getenv("UAM_VERIFY") != nullptr;  // port 163 (fnxf_xiii): the PC tool's checks
    if (verify)
@@ -6043,7 +6428,13 @@ Program::optimizePostRA(int level)
 {
    RUN_PASS(2, FlatteningPass, run);
    RUN_PASS(2, PostRaLoadPropagation, run);
-   RUN_PASS(2, PostRADualIssue, run);
+   // Port 567 (fnv-nx, CypherNoodle/FNV-NX at e9e53ce; banjo flag 268435456, OFF by default): on Maxwell the pass is
+   // skipped. Its pairs are for dual issue, which this uam's GM107 emitter never does (wwhd patch 7, kDualIssue false),
+   // and its search still stalled on Fallout: New Vegas's largest pixel shaders. Not exact: the pass also moves an
+   // independent instruction between two others, so the code's order (not its result) changes, and that order may
+   // have hidden some latency; a port with compile stalls tries it on the console.
+   if (!(banjoFlags & 268435456u) || getTarget()->getChipset() < NVISA_GM107_CHIPSET)
+      RUN_PASS(2, PostRADualIssue, run);
 
    return true;
 }

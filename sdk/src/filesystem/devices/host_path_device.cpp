@@ -296,7 +296,13 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
 }
 
 void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
-  auto child_infos = rex::filesystem::ListFiles(parent_entry->host_path());
+  // Port 548 (fnxf_xiii-2, 2026-11-18, its save menu: ~185 ms to mount each save's folder of 129 files): a writable
+  // device (a save or profile container) is listed quickly (names, types and sizes in one directory read; each entry's
+  // timestamps from the disk when they are first asked for); the game's own read-only files keep the full listing (and
+  // their index).
+  const bool quick = !read_only_;
+  auto child_infos = quick ? rex::filesystem::ListFilesQuick(parent_entry->host_path())
+                           : rex::filesystem::ListFiles(parent_entry->host_path());
   // rr6-nx (2026-11-21): children in AnswerRank's order, so Entry::GetChild finds a re-encoded file before
   // NAME.lz4b of the same game name (the VFS index keeps this order).
   std::stable_sort(child_infos.begin(), child_infos.end(), [](const auto& a, const auto& b) {
@@ -305,6 +311,8 @@ void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
   for (auto& child_info : child_infos) {
     auto child = HostPathEntry::Create(this, parent_entry,
                                        parent_entry->host_path() / child_info.name, child_info);
+    if (quick && child && !child_info.write_timestamp)
+      child->MarkTimesPending();  // port 548: no times in a quick listing
     parent_entry->children_.push_back(std::unique_ptr<Entry>(child));
     g_inputs_in_tree.fetch_add(1, std::memory_order_relaxed);
 

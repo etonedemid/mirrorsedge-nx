@@ -151,6 +151,16 @@ uint32_t RexSwitchCurrentThreadId(void);
 void RexSwitchSetCurrentThreadPriority(int priority);
 /* Same, but reports whether the kernel really accepted it. Use it when that must be checked. */
 bool RexSwitchSetCurrentThreadPriorityOk(int priority);
+/* gears-nx (2026-11-20): the current thread's core mask (bits 0-3), 0 when the kernel does not say. */
+unsigned RexSwitchCurrentThreadCoreMask(void);
+/* gears-nx (2026-11-20): the current thread's kernel handle (0 if unknown) and priority (-1 if unknown), and another
+ * thread's priority set by its handle (whether the kernel accepted it). */
+unsigned RexSwitchCurrentThreadHandle(void);
+int RexSwitchCurrentThreadPriority(void);
+bool RexSwitchSetThreadPriorityOf(unsigned handle, int priority);
+/* gears-nx (2026-11-20): the current thread's cores, any of the process's (core 3 too, unlike
+ * RexSwitchSetCurrentThreadMask); its priority is left alone. Whether the kernel accepted it. */
+bool RexSwitchSetCurrentThreadCores(int preferred, unsigned mask);
 
 /*
  * Preferred core of the current thread, without touching its mask (not an exclusive affinity: the
@@ -214,6 +224,22 @@ bool RexSwitchMoveCurrentThreadToSystemCore(int priority);
 // system core kept in it (svcSetThreadCoreMask's wrap takes the system core out of a mask of several cores); the
 // process's cores only. False when nothing of the mask is the process's or the call fails.
 bool RexSwitchSetCurrentThreadCoresWithSystem(int preferred, unsigned mask);
+/*
+ * Port 758 (NFSMW-Renut, StevensND, 2026-12-09 and 12-10): a heavy game thread moved to the system core. Pinned there
+ * alone it waits for its turn behind the system's threads, the audio and Renut's command stage (NFSMW's core 3 was
+ * free 0.5 % of the time and its main thread stood without work 16-22 % of the slow windows); with every core allowed
+ * and the system core preferred, the kernel moves it to a free one: 25.0 -> 27.7 fps there. This call does that for the
+ * calling thread and notes it (below). False: no system core, or the kernel refused.
+ */
+bool RexSwitchShareSystemCore(void);
+/* The same for another thread, by its kernel handle: the system core alone first, which moves it there (a preferred core
+ * does not: the kernel leaves a thread where it is while its mask has that core), then every core with that one preferred. */
+bool RexSwitchShareSystemCoreOf(unsigned handle, unsigned mask);
+/* That thread's kernel handle, for switch_perf.cpp's gap (switch_overlay_core_gap_ms); 0: none. Forgotten when the
+ * thread is closed. A port that pins its thread by other means can note it itself. */
+void RexSwitchNoteSystemCoreThread(unsigned handle);
+void RexSwitchForgetSystemCoreThread(unsigned handle);
+unsigned RexSwitchSystemCoreThread(void);
 /* banjo-nx (2026-10-27): running under the forwarder banjo_forwarder_program_id names, writes the four-core NPDM to
  * sdmc:/atmosphere/contents/<id>/exefs/main.npdm when it is missing or different (Atmosphere's ExeFS file replacement;
  * it takes effect at the forwarder's next launch). 0 nothing to do, 1 already in place, 2 written, -1 failed.

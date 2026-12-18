@@ -1,6 +1,7 @@
 #include "profiler/switch_stall_watch.h"
 #include "profiler/switch_cpu_profiler.h"
 
+#include <rex/kernel/guest_block_hook.h> // game-code batch 4, idea 256
 #include <rex/system/wait_registry.h>
 
 #include <switch.h>
@@ -208,6 +209,7 @@ namespace
         snprintf(line, sizeof(line), "[stall]   guest waits blocked now: %zu; file reads so far %llu (%.1f MB), the last %.1f s ago\n",
             n, (unsigned long long)wr::FileReads(), double(wr::FileReadBytes()) / 1e6, sinceReadS);
         out += line;
+        out += wr::DescribeCritSecWaits();  // Port 678 (prototype-nx, 2026-11-28): the blocked critical sections and owners
         for (size_t i = 0; i < n; i++)
         {
             const wr::WaitView& w = g_waitViews[i];
@@ -243,6 +245,35 @@ namespace
                 out += line;
             }
 
+            // Port 592 (Theft4-NX U45): an event inside a guest RTL_CRITICAL_SECTION (RtlEnterCriticalSection's slow
+            // path waits on it): the section's words and its owner by name (a thread that has blocked once is known).
+            if (w.object_type == 2 /* Event */ && w.object_host != nullptr)
+            {
+                const wr::CritSecView cs = wr::ReadCriticalSection(w.object_guest, w.object_host);
+                if (cs.read && cs.fits)
+                {
+                    char ownerName[64];
+                    snprintf(ownerName, sizeof(ownerName), "not known: it has not blocked since the watchdog started");
+                    const uint32_t host = wr::HostThreadOfKthread(cs.owner);
+                    for (size_t t = 0; host != 0 && t < threadCount; t++)
+                    {
+                        if (g_captures[t].handle == host)
+                        {
+                            snprintf(ownerName, sizeof(ownerName), "%.47s", g_captures[t].name);
+                            break;
+                        }
+                    }
+                    snprintf(line, sizeof(line), "; at 0x%08x, a critical section: lock count %d, recursion %d, owner "
+                        "KTHREAD 0x%08x (%s)", w.object_guest, cs.lock_count, cs.recursion, cs.owner, ownerName);
+                    out += line;
+                }
+                else if (cs.read && cs.lock_count == -1 && cs.owner == 0)
+                {
+                    snprintf(line, sizeof(line), "; at 0x%08x, a critical section free now", w.object_guest);
+                    out += line;
+                }
+            }
+
             const wr::SignalView s = wr::FindSignal(w.handle);
             if (!s.seen)
                 out += "; never set or released (since the watchdog started)";
@@ -254,6 +285,16 @@ namespace
                     snprintf(line, sizeof(line), "; set or released %u times, the last %.1f s ago, %s", s.sets,
                         nowNs > s.last_set_ns ? double(nowNs - s.last_set_ns) / 1e9 : 0.0,
                         after ? "AFTER the wait began (missed, or another waiter took it)" : "before the wait began");
+                    out += line;
+                    // Port 678 (prototype-nx, 2026-11-28): who released it last, and from where in the game
+                    char by[64] = "?";
+                    for (size_t t = 0; t < threadCount; t++)
+                        if (g_captures[t].handle == s.last_set_thread && s.last_set_thread != 0)
+                        {
+                            snprintf(by, sizeof(by), "%.47s", g_captures[t].name);
+                            break;
+                        }
+                    snprintf(line, sizeof(line), " (the last by %s, guest LR 0x%08x)", by, s.last_set_lr);
                     out += line;
                 }
                 else
@@ -518,6 +559,7 @@ void os::switch_stall_watch::Start(double seconds, double quiet_seconds, bool wa
     g_waits = waits;
     g_quietTicks = quiet_seconds > 0.0 ? armNsToTicks(uint64_t(quiet_seconds * 1e9)) : 0;
     rex::system::waitreg::g_on.store(waits, std::memory_order_relaxed);
+    rex::kernel::SetWaitGate(rex::kernel::kWaitGateNotes, waits); // game-code batch 4, idea 256
     rex::system::waitreg::g_reads_on.store(g_quietTicks != 0 || waits, std::memory_order_relaxed);
     if (const char* dir = RexSwitchLogDir(); dir != nullptr && dir[0] != '\0')
     {

@@ -2,6 +2,9 @@
  * @file    gpu/render/textures.cpp
  */
 #include "renut_engine/gpu/render/textures.h"
+#include "renut_engine/gpu/render/resolved_va_table.h"  // port 618
+#include "renut_engine/gpu/render/untile_row.h"  // port 530
+#include <rex/latched_switch.h>  // port 459
 #include "renut_engine/gpu/stage_census.h"  // blur-nx (2026-11-17, the Renut audit's census)
 #include "renut_engine/gpu/host_batch.h"  // blur-nx (2026-11-18, the Renut host batch)
 
@@ -32,8 +35,109 @@
 #include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/render/graphics_options.h"
 #include "renut_engine/gpu/backend/video.h"
+#include <rex/cvar.h>
+#if defined(PLUME_DEKO3D)
+#include <plume_deko3d.h>  // port 506: Deko3DReleaseEmptyImageChunks, Deko3DRegionGiveBack
+#endif
+
+// Port 397 (Fable 2 NX, 2026-11-26): a lock-driven texture's hash checked at every check, not only while watched (the 8
+// frames after an unlock) or when a verify is due. Fable 2's video decoder locks and unlocks a video's luma plane once
+// as it starts, then writes it without a lock: outside the watched frames the plane kept the end of the fade-in until
+// the next verify (12 to 36 frames on the Switch), and the two planes the video alternates flickered. CheckedHash
+// costs little while the store cards prove the pages unwritten (the base's default); a port without them may turn it
+// off.
+// Port 476 (2026-12-01; the idea from Thorhax's usf4-nx, usf4_renut_static_linear_textures, its
+// docs/deko3d-renderer-usf4.md section 6, measured on the console: 11.3 GB hashed every 10 s down to 0.7 GB, the render
+// thread 6.4 -> 2.8 ms a frame). On by default at the user's word (2026-12-01: "try and make most of them on by
+// default please"). See RefreshLinearLocked.
+// Port 614 (f3-nx v1.0.2, YottaImoto/F3NX 5c276b60, its textures.cpp of 2026-12-07): a depth resolve destination read
+// as 8_8_8_8 through its own address (the device's fetch constant giving another format than its header: Fallout 3
+// resolves its depth into a D24FS8 texture and its blur and depth of field read it as 8_8_8_8). Its words are what the
+// read wants (DepthWordsSource), as for another header over that memory; but at the same address the resolve destination
+// was dropped for "a fetch of other data" with its words, and the read got guest memory the resolve never wrote (the birth
+// scene's people blurred like the background, see-through). Now the read takes a slot of its own (address | 2), made
+// from the words by a copy (not the words' view: FNV-NX's console GPU stalled right after the first such read through
+// it, its 456df7cd), and the resolve destination stays. Exact: the 360 reads the memory the resolve wrote. false: the
+// destination dropped and the read made from guest memory, as before.
+REXCVAR_DEFINE_BOOL(f3_depth_resolve_own_address_read, true, "Renut",
+                    "A depth resolve destination read as 8_8_8_8 through its own address gets a texture of its own made "
+                    "from the resolve's words, and the destination stays (f3-nx). false: the destination dropped and "
+                    "the read made from guest memory, which the resolve never wrote")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 628 (nier-nx 5b4f501f, 2026-12-08): a 2D colour resolve destination whose texture has mipmaps gets the texture's
+// levels, and a resolve into a level lands in that level (render/draw.cpp CopyResolveIntoLevelLocked). NieR's
+// luminance pyramid (512x512, levels 0-8, each drawn from the level above and resolved into its own) had one level: the
+// resolves into the others were dropped and each small level's draw read level 0's whole image (the exposure jumped,
+// the scene flickered). Only with banjo_renut_host_mips off (that key gives a destination host levels of its own, at
+// scales above 1x, rebuilt after every resolve). false: one level, as before.
+REXCVAR_DEFINE_BOOL(nier_resolve_dest_levels, true, "Renut",
+                    "A 2D colour resolve destination whose texture has mipmaps gets the texture's levels, so a resolve "
+                    "into a level lands in it (with banjo_renut_host_mips off; nier-nx). false: one level, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(renut_static_linear_textures, true, "Renut",
+                    "A linear (CPU-written) texture whose whole guest data hashed the same at 60 checks in a row is "
+                    "checked by its sampled hash (its ends and eight spans) each frame and by its whole hash every "
+                    "16th frame (staggered by address); any change found sends it back to the whole hash every "
+                    "frame. Only in a build without store cards (with them, unchanged pages are not hashed at all). "
+                    "Not exact: a CPU write the samples miss shows up to 16 frames late (a glyph atlas, a decal "
+                    "map); false = the whole hash every frame, as before");
+REXCVAR_DEFINE_BOOL(renut_lock_textures_always_checked, true, "Banjo/Renut",
+                    "A texture the CPU locked is hash-checked at every bind, not only in the 8 frames after an unlock "
+                    "(Fable 2 NX: video planes written without a lock flickered). Cheap with the store cards on. false: "
+                    "only while watched or when a verify is due, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 395 (Gears-NX, 2026-11-20): see the upload's direct path (Vulkan only).
+REXCVAR_DEFINE_BOOL(renut_vulkan_upload_rows, true, "Banjo/Renut",
+                    "PC, Vulkan: a texture upload whose bytes need no conversion goes through the row buffer, not swapped "
+                    "in place in the staging (write-combined there: Gears-NX's uploads 41-142 ms, under 5 after). "
+                    "false: in place, as before. deko3d is not affected")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 407 (2026-11-30; Fable 2 NX, github.com/Ad0ky/Fable-2-Recomp Fable2NX c9217e51, its fix of 2026-11-14 for the
+// logo's flashes): textures.h NoteTextureLockRange.
+REXCVAR_DEFINE_BOOL(renut_lock_whole_hash, true, "Renut",
+                    "A tiled texture whose guest memory a CPU lock overlapped since its last check is hashed whole, "
+                    "not by its sampled ends and probes (which can miss a new video frame that differs in few texels: "
+                    "Fable 2 NX's logo). false: the sampled hash, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Port 418 (sleeping-dogs-nx): textures.cpp SwizzleMapping's two-component formats.
+REXCVAR_DEFINE_BOOL(renut_two_component_swizzle, true, "Renut",
+                    "A two-component texture (8_8, 16_16, 16_16_FLOAT, 32_32_FLOAT, DXN) fetched in Z or W reads its "
+                    "second component there, as the Xbox 360 does (RGGG). false: 0 and 1 from the host view, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 482 (2026-12-02; sleeping-dogs-nx v1.0.5, 13ecffb8, its Dynamic Resolution texture flicker fix). Exact: a cache
+// answer is reused only for the ratio it was made at.
+REXCVAR_DEFINE_BOOL(sd_renut_scale_ratio_keys, true, "Renut",
+                    "The sampler and viewport caches are keyed on a scale code's ratio as well as the code: dynamic "
+                    "resolution gives codes 4 and 6 new ratios at run time, and a resolve destination's sampler "
+                    "(its LOD range log2 of the ratio) made at the old one was reused, flickering ground textures in "
+                    "Sleeping Dogs. false: the code alone, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace renut::gpu {
+
+// Port 482: sd_renut_scale_ratio_keys, latched.
+bool ScaleRatioKeysOn() {
+  static std::atomic<int8_t> on_latch{0};
+  return ::rex::LatchedFlag(on_latch, [] { return bool(REXCVAR_GET(sd_renut_scale_ratio_keys)); });
+}
+
+// Port 407: renut_lock_whole_hash, latched.
+inline bool LockWholeHash() {
+  static std::atomic<int8_t> on_latch{0};  // port 459: latched without a guard
+  const bool on = ::rex::LatchedFlag(on_latch, [&] { return bool(REXCVAR_GET(renut_lock_whole_hash)); });
+  return on;
+}
+
+// Port 397: renut_lock_textures_always_checked, latched.
+inline bool LockTexturesAlwaysChecked() {
+  static std::atomic<int8_t> on_latch{0};  // port 459: latched without a guard
+  const bool on = ::rex::LatchedFlag(on_latch, [&] { return bool(REXCVAR_GET(renut_lock_textures_always_checked)); });
+  return on;
+}
 
 // sasrt-nx (2026-11-21, sasrt_resolve_remake_carry; port 257): render/draw.cpp, a resolve destination's content drawn
 // into the texture made again for it.
@@ -110,6 +214,24 @@ REXCVAR_DEFINE_INT32(sasrt_resolve_remake_carry, 1, "SASRT/Graphics",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 uint64_t g_resolve_carried = 0, g_resolve_carry_failed = 0;
 std::unordered_map<uint64_t, uint32_t> g_samplers;  // sampler key -> slot
+// Port 482 (sd_renut_scale_ratio_keys): the samplers of a scaled LOD (Factor() > 1: maxLOD is log2 of the ratio) by
+// their key and the ratio; g_samplers keeps the others, so a code whose ratio fell to 1 or below never gets one of
+// these. g_scaled_any: the first such slot of each key, the answer when the table is full (what the code alone gave).
+struct ScaledSamplerKey {
+  uint64_t bits = 0, ratio = 0;
+  bool operator==(const ScaledSamplerKey &) const = default;
+};
+struct ScaledSamplerKeyHash {
+  size_t operator()(const ScaledSamplerKey &k) const noexcept {
+    uint64_t h = k.bits ^ (k.ratio * 0x9E3779B97F4A7C15ull);
+    h ^= h >> 30;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 27;
+    return size_t(h);
+  }
+};
+std::unordered_map<ScaledSamplerKey, uint32_t, ScaledSamplerKeyHash> g_scaled_samplers;
+std::unordered_map<uint64_t, uint32_t> g_scaled_any;
 std::vector<std::unique_ptr<plume::RenderSampler>> g_sampler_objects;
 uint64_t g_frame = 1;
 
@@ -271,19 +393,45 @@ bool SingleComponent(plume::RenderFormat format) {
   }
 }
 
+// Port 418 (2026-11-30; sleeping-dogs-nx v1.0.3, github.com/BanhMi93P/sleeping-dogs-nx 85306b04; the user: closer to the
+// 360, on by default): host formats with two components. The Xenos fetches their second component in Z and W as well
+// (RGGG, as Xenia's tables have k_8_8, k_16_16, k_16_16_FLOAT, k_32_32_FLOAT and DXN); a host view gives 0 and 1 there.
+bool TwoComponent(plume::RenderFormat format) {
+  using F = plume::RenderFormat;
+  switch (format) {
+  case F::R8G8_UNORM:
+  case F::R8G8_SNORM:
+  case F::R16G16_UNORM:
+  case F::R16G16_SNORM:
+  case F::R16G16_FLOAT:
+  case F::R32G32_FLOAT:
+  case F::BC5_UNORM:
+  case F::BC5_SNORM:
+    return true;
+  default:
+    return false;
+  }
+}
+
 // The view mapping of a fetch constant swizzle: which stored component each
 // shader component reads (0-3 XYZW, 4 zero, 5 one), with X and Z exchanged
 // for content stored so (swap_red_blue, see Create). A one-component format
 // fetches its value in every component: the game's depth restore
 // (ps_beb4ddc38d3b2df5) writes the W of a depth resolve fetched with the
-// identity swizzle as its depth, where a host view has 1.
+// identity swizzle as its depth, where a host view has 1. A two-component one
+// (port 418, renut_two_component_swizzle) fetches its second in Z and W.
 plume::RenderComponentMapping SwizzleMapping(u32 swizzle, bool swap_red_blue,
                                              plume::RenderFormat format) {
+  static std::atomic<int8_t> two_component_on_latch{0};  // port 459: latched without a guard  // port 418
+  const bool two_component_on = ::rex::LatchedFlag(two_component_on_latch, [&] { return bool(REXCVAR_GET(renut_two_component_swizzle)); });
   const bool single = SingleComponent(format);
+  const bool two = two_component_on && !single && TwoComponent(format);
   auto component = [&](uint32_t c) {
     uint32_t source = (swizzle >> (c * 3)) & 7;
     if (single && source < 4)
       source = 0;
+    else if (two && (source == 2 || source == 3))
+      source = 1;
     else if (swap_red_blue && (source == 0 || source == 2))
       source ^= 2;
     return ViewSwizzle(source);
@@ -313,7 +461,8 @@ plume::RenderFormat SrgbFormatFor(plume::RenderFormat f) {
 }
 
 bool WantHardwareSrgb(const TextureFetch &fetch, plume::RenderFormat host_format) {
-  static const bool on = REXCVAR_GET(asura_renut_hw_srgb);
+  static std::atomic<int8_t> on_latch{0};  // port 459: latched without a guard
+  const bool on = ::rex::LatchedFlag(on_latch, [&] { return bool(REXCVAR_GET(asura_renut_hw_srgb)); });
   return on && IsDeko3D() && banjo::renut_gpu::TextureSignsOn() &&
          SrgbFormatFor(host_format) != plume::RenderFormat::UNKNOWN && fetch.Sign(0) == TextureSign::Gamma &&
          fetch.Sign(1) == TextureSign::Gamma && fetch.Sign(2) == TextureSign::Gamma &&
@@ -332,7 +481,8 @@ REXCVAR_DEFINE_BOOL(dmc_renut_hw_srgb_rgba8, false, "Banjo/Renut",
                     "the Xenos one). false: as before. Read at start")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
 plume::RenderFormat DmcRgba8SrgbFormat(plume::RenderFormat f) {  // UNKNOWN with the key off
-  static const bool on = REXCVAR_GET(dmc_renut_hw_srgb_rgba8);
+  static std::atomic<int8_t> on_latch{0};  // port 459: latched without a guard
+  const bool on = ::rex::LatchedFlag(on_latch, [&] { return bool(REXCVAR_GET(dmc_renut_hw_srgb_rgba8)); });
   if (!on)
     return plume::RenderFormat::UNKNOWN;
   switch (f) {
@@ -456,11 +606,134 @@ bool ExtentClean(HostTexture &t, uint64_t proven) {
   return clean;
 }
 
+// Port 447 (2026-11-30): see CheckedHash.
+REXCVAR_DEFINE_BOOL(renut_lock_check_kept, true, "Renut",
+                    "renut_lock_whole_hash: the whole hash after a CPU lock is kept beside the sampled one, so a "
+                    "texture whose bytes are as at its last lock check is not uploaded again (port 407 uploaded it "
+                    "at every lock and at the next check). false: as port 407")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_lock_checks[2] = {};  // port 447: lock checks with the bytes the same / changed (render thread)
+
+// Port 407 (renut_lock_whole_hash): the last 64 texture and surface locks' physical ranges, by serial.
+struct LockRange {
+  std::atomic<uint32_t> first{0}, end{0};  // physical bytes [first, end)
+  std::atomic<uint32_t> resource{0};       // the locked resource (its unlock notes the range again)
+  std::atomic<uint64_t> serial{0};
+};
+LockRange g_lock_ranges[64];
+std::atomic<uint64_t> g_lock_serial{0};
+// pgr4-nx (2026-12-08): see LockedSinceCheck.
+REXCVAR_DEFINE_BOOL(renut_lock_scan_since, true, "Renut",
+                    "Renut's renderer: a texture's content check looks only at the lock ring's slots of the locks made "
+                    "since its last check, not all 64. Exact. In-run A/B 512")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool LockScanSinceOn() {
+  static const bool on = REXCVAR_GET(renut_lock_scan_since);
+  return on && banjo::renut_gpu::g_ab_off_plain != 512;
+}
+
+// Port 407: whether a lock since the texture's last check overlapped its guest extent; takes the current serial. A
+// lock more than 64 locks old is not seen (the ring is that long): its texture was checked since, or the sampled hash
+// decides as before.
+bool LockedSinceCheck(HostTexture &t) {
+  const uint64_t now = g_lock_serial.load(std::memory_order_acquire);
+  if (now == t.lock_seen)
+    return false;
+  const uint64_t seen = t.lock_seen;
+  t.lock_seen = now;
+  // pgr4-nx (2026-12-08, the 16.5 ms goal; renut_lock_scan_since, A/B 512): only the slots of the serials since 'seen'
+  // (serial s is in slot s & 63; a slot holding another serial, or 0 while it is written, is one the whole scan skips
+  // too): a texture's first check after any lock read all 64 slots' atomics, at every texture's first check of a frame
+  // the game locked anything in. The same ranges are tested.
+  if (LockScanSinceOn()) {
+    for (uint64_t s = std::max<uint64_t>(seen, now >= 64 ? now - 64 : 0) + 1; s <= now; ++s) {
+      const LockRange &r = g_lock_ranges[s & 63];
+      if (r.serial.load(std::memory_order_acquire) != s)
+        continue;
+      const uint32_t first = r.first.load(std::memory_order_relaxed), end = r.end.load(std::memory_order_relaxed);
+      for (u32 i = 0; i < 2; ++i) {
+        const uint32_t a = t.sample_pages[i] << 12, n = t.sample_sizes[i];
+        if (n && a < end && first < a + n)
+          return true;
+      }
+    }
+    return false;
+  }
+  for (const LockRange &r : g_lock_ranges) {
+    const uint64_t serial = r.serial.load(std::memory_order_acquire);
+    if (serial <= seen || serial > now)
+      continue;
+    const uint32_t first = r.first.load(std::memory_order_relaxed), end = r.end.load(std::memory_order_relaxed);
+    for (u32 i = 0; i < 2; ++i) {
+      const uint32_t a = t.sample_pages[i] << 12, n = t.sample_sizes[i];
+      if (n && a < end && first < a + n)
+        return true;
+    }
+  }
+  return false;
+}
+
+// Port 529 (mw3-nx v1.0.1, its BUG-019A; hardened): a single-level 3D texture the CPU writes (not a resolve's) is hashed
+// whole. SampleHash reads its ends and eight 1 KB probes; Modern Warfare 3 rewrites its $model_lighting volume (512x256x4,
+// 2 MB) in places between them, so the old lighting stayed (black or flickering characters). Exact: the whole hash only
+// sees more changes. Its cost is a 3D texture's whole bytes when its cards (or no cards) say it may have changed.
+REXCVAR_DEFINE_BOOL(mw3_texture_3d_whole_hash, true, "Renut",
+                    "A single-level 3D texture the CPU writes is hashed whole, not by its sampled ends and probes "
+                    "(which missed Modern Warfare 3's lighting volume updates: black characters). false: sampled, as "
+                    "before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(mw3_untile_fused, true, "Renut",
+                    "A 2D tiled texture level kept as it is (8in32 4-byte or 8in16 8/16-byte blocks) is untiled and "
+                    "byte-swapped into the upload in one pass (port 530, from mw3-nx; the same bytes). false: copied in "
+                    "runs, then swapped, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// Whether a texture's check hashes it whole although its caller asked for the sampled hash (port 529).
+bool WholeHash3D(const TextureFetch &fetch, const HostTexture &t) {
+  static const bool on = REXCVAR_GET(mw3_texture_3d_whole_hash);
+  return on && fetch.Dimension() == TextureDimension::Tex3D && !t.gpu_written && t.mip_levels == 1;
+}
+
 // The content check's hash (SampleHash of a tiled texture, ContentHash of a linear one), or the last one taken when
 // the cards prove the bytes unchanged since: then the bytes are those hashed, and so would the hash be.
 uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
   KnowGuestExtent(fetch, t);
+  if (sampled && WholeHash3D(fetch, t)) [[unlikely]]
+    sampled = false;  // port 529: the whole extent, as a linear texture's (the lock path below has nothing to add)
   const bool cards = banjo::renut_gpu::StoreCardsOn();
+  if (sampled && LockWholeHash() && LockedSinceCheck(t)) [[unlikely]] {  // port 407: a CPU lock wrote it: the whole hash
+    // Port 447 (2026-11-30; the user: "optimise 1-5 ... a little more"): port 407 returned the whole hash here, which
+    // the callers compare with the sampled hash they keep (content_hash): never equal, so every lock uploaded the
+    // texture, changed or not, and the next check (a sampled hash against the whole one now kept) uploaded it again.
+    // Now the whole hash is kept beside it (lock_whole_hash): the bytes the same as at the last lock check, nothing
+    // more is uploaded than the sampled hash asks for; else the callers are made to upload (content_hash moved off the
+    // sampled hash returned). The sampled hash stays what the callers keep. renut_lock_check_kept off: as port 407.
+    static std::atomic<int8_t> kept_latch{0};  // port 459: latched without a guard
+    const bool kept = ::rex::LatchedFlag(kept_latch, [&] { return bool(REXCVAR_GET(renut_lock_check_kept)); });
+    if (kept) {
+      const uint64_t whole = ContentHash(fetch, t);
+      const uint64_t hash = SampleHash(fetch, t);
+      if (whole != t.lock_whole_hash || !t.lock_whole_known) {
+        if (t.uploaded && hash == t.content_hash)
+          t.content_hash = hash + 1;  // changed where the samples do not read: the callers upload it
+        ++g_lock_checks[1];
+      } else {
+        ++g_lock_checks[0];
+      }
+      t.lock_whole_hash = whole;
+      t.lock_whole_known = true;
+      t.last_hash = hash;
+      t.hash_interval = cards ? CardsInterval() : UINT64_MAX;
+      const uint64_t n = g_lock_checks[0] + g_lock_checks[1];
+      if ((n & (n - 1)) == 0 || (n & 0xFFFu) == 0)
+        RGPU_INFO("[renut] texture checks after a CPU lock (renut_lock_whole_hash): {} with the bytes as at the last "
+                  "one (no upload asked), {} changed or first (uploaded)", g_lock_checks[0], g_lock_checks[1]);
+      return hash;
+    }
+    sampled = false;
+    t.hash_interval = UINT64_MAX;  // no card proof for this check
+  }
   if (cards && ExtentClean(t, t.hash_interval)) {
     t.hash_interval = CardsInterval();
     // The bytes the hash would have read: all of a linear texture; SampleHash's ends and spans of a tiled one.
@@ -488,6 +761,7 @@ uint64_t CheckedHash(const TextureFetch &fetch, HostTexture &t, bool sampled) {
       }
     }
     banjo::renut_gpu::CountTextureCards(bytes, 0);
+    g_refresh_kind = 2;  // pgr4-nx (renut_steady_census): proven by the cards
     return t.last_hash;
   }
   const uint64_t hash = sampled ? SampleHash(fetch, t) : ContentHash(fetch, t);
@@ -521,7 +795,24 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
   // Port 164 (from fnxf_xiii, its note of 2026-11-06): blocks kept as they are are gathered straight into the
   // staging row and swapped there (no row buffer, no second copy); the others through a per-thread row buffer (no
   // allocation per level). The same bytes in the same places.
-  const bool direct = info.conversion == TexelConversion::Copy && hbpb == gbpb;
+  // Port 395 (Gears-NX, 2026-11-20; renut_vulkan_upload_rows): not on Vulkan. The swap in place reads the staging row
+  // back, and there the upload ring is write-combined host memory (device-local through the BAR on a GTX 1080): a
+  // 1024x1024 DXT1 level took 41 ms, a 2048x1024 DXT5 with its levels 142 ms, on the render thread. Through the row
+  // buffer the staging is only written. deko3d's staging is CPU-cached: the Switch is unchanged.
+  // Port 530 (mw3-nx v1.0.1, its Round 8; render/untile_row.h): a 2D tiled level whose blocks are kept as they are,
+  // with the swaps 8in32 (4-byte blocks) or 8in16 (8 / 16-byte), untiled and swapped into the staging row in one pass.
+  // The same bytes (tools/tests/untile_row_test.cpp). It only writes the staging, so Vulkan's rule below (no reads of it)
+  // holds. mw3_untile_fused off: the runs and the swap pass below, as before.
+  static const bool fused_on = REXCVAR_GET(mw3_untile_fused);
+  if (fused_on && fetch.Tiled() && !is_3d && depth == 1 && src.z_offset == 0 &&
+      info.conversion == TexelConversion::Copy && hbpb == gbpb && UntileRowFits(gbpb, endian, src.x_blocks)) {
+    for (uint32_t y = 0; y < blocks_h; ++y)
+      UntileSwapRow2D(src.base, src.pitch_blocks, src.x_blocks, y + src.y_blocks, gbpb, bpb_log2, endian, blocks_w,
+                      dst + size_t(y) * dst_row_pitch);
+    return;
+  }
+  static const bool staging_readable = !(IsVulkan() && REXCVAR_GET(renut_vulkan_upload_rows));
+  const bool direct = staging_readable && info.conversion == TexelConversion::Copy && hbpb == gbpb;
   thread_local std::vector<uint8_t> t_row;
   const size_t row_size = size_t(blocks_w) * gbpb;
   if (!direct && t_row.size() < row_size)
@@ -846,7 +1137,8 @@ REXCVAR_DEFINE_BOOL(asura_renut_stacked_resolve_alias, false, "Banjo/Renut",
                     "start")
     .lifecycle(::rex::cvar::Lifecycle::kInitOnly);
 inline bool AsuraStackedResolveAliasOn() {
-  static const bool on = REXCVAR_GET(asura_renut_stacked_resolve_alias);
+  static std::atomic<int8_t> on_latch{0};  // port 459: latched without a guard
+  const bool on = ::rex::LatchedFlag(on_latch, [&] { return bool(REXCVAR_GET(asura_renut_stacked_resolve_alias)); });
   return on;
 }
 
@@ -897,10 +1189,22 @@ bool Create(HostTexture &t, const TextureFetch &fetch, bool render_target,
   plume::RenderDevice *device = Video::Device();
   plume::RenderTextureDesc desc;
   plume::RenderTextureViewDesc view_desc;
-  const uint32_t bs = render_target ? 1 : t.info.block_size;
+  // fable2-nx (2026-11-25, the black seams at Bowerstone's kerbs): a block format decoded to plain texels (DXT3A, CTX1:
+  // TextureFormatInfo::decoded_blocks) is made at the guest's size, not rounded up to whole blocks; only a host
+  // block format needs that. Fable 2's terrain blend map is a DXT3A of 891x1023 texels (27 x 31 tiles of 33): made
+  // 892x1024, its normalized coordinates spread over one texel more each way and its vertex fetches (point sampled)
+  // read the next texel, so each layer's mask ended one vertex short of the kerb's step and that row had no
+  // material. The upload already copies a decoded level through a box (alloc_width / alloc_height).
+  const uint32_t bs = render_target || t.info.decoded_blocks ? 1 : t.info.block_size;
   const uint32_t w = scale.Size((t.width + bs - 1) / bs * bs);
   const uint32_t h = scale.Size((t.height + bs - 1) / bs * bs);
   t.extra_levels = 0;
+  // Port 628 (nier_resolve_dest_levels): the guest's levels for a resolve destination, with host mips off.
+  static const bool dest_levels = REXCVAR_GET(nier_resolve_dest_levels);
+  if (dest_levels && render_target && host_levels && t.dimension == TextureDimension::Tex2D && !fetch.Stacked() &&
+      !banjo::renut_gpu::HostMipsOn())
+    t.mip_levels = std::max(1u, std::min({fetch.MaxMipLevel() + 1, size_levels,
+                                          32 - u32(std::countl_zero(std::max(w, h)))}));
   // banjo-nx (2026-10-21, banjo_renut_host_mips): off, no host levels at all (as at 1x and below).
   if (render_target && host_levels && t.dimension == TextureDimension::Tex2D &&
       State().texture_mip_ps && banjo::renut_gpu::HostMipsOn()) {
@@ -1006,6 +1310,7 @@ void Retire(HostTexture &t) {
   ++g_texture_epoch;  // banjo-nx (CPU proposal 2)
   BumpTextureBindings(t);  // banjo-nx (2026-10-27)
   DepthHandOverForgetLocked(t);  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
+  CascadeLayersForgetTextureLocked(t);  // ssasr-nx (2026-12-01, ssasr_cascade_layers)
   if (t.slot != UINT32_MAX && t.slot != kInvalidDescriptor)
     Video::FreeTextureSlotLocked(t.slot);
   t.slot = UINT32_MAX;
@@ -1072,6 +1377,31 @@ bool SameData(const u32 a[6], const u32 b[6]) {
   return a[1] == b[1] && a[2] == b[2] && (a[5] & kDimensionMask) == (b[5] & kDimensionMask);
 }
 
+// fable2-nx (2026-11-13, the logo flashes): a texture the GPU wrote, read through the _AS_16_16_16_16 twin of its format
+// (8_8_8_8 / 50, 2_10_10_10 / 54, 10_11_11 / 55, 11_11_10 / 56). The twin is the same memory layout, only filtered at 16
+// bits on the console. Fable 2 resolves its 280x180 bloom levels as 2_10_10_10 and samples them as
+// 2_10_10_10_AS_16_16_16_16: without this the resolve's texture was dropped at every fetch and remade from guest memory,
+// which the resolve never wrote (the white frames in the Lionhead logo, "[flash] ... dropped for a fetch of other data").
+// Only for GPU-written textures: its image holds the values (unorm) either format reads.
+u32 BaseOfTwin(u32 format) {
+  switch (format) {
+  case 50: return 6;
+  case 54: return 7;
+  case 55: return 16;
+  case 56: return 17;
+  default: return format;
+  }
+}
+
+bool SameDataOrTwin(const u32 a[6], const u32 b[6]) {
+  if (SameData(a, b))
+    return true;
+  constexpr u32 kFormatBits = 0x3Fu;
+  constexpr u32 kDimensionMask = 0x600u;
+  return ((a[1] ^ b[1]) & ~kFormatBits) == 0 && BaseOfTwin(a[1] & kFormatBits) == BaseOfTwin(b[1] & kFormatBits) &&
+         a[2] == b[2] && (a[5] & kDimensionMask) == (b[5] & kDimensionMask);
+}
+
 // sasrt-nx (2026-10-21, sasrt_renut_texture_keep_on_signs): two descriptions that differ only in the component signs (dword 0
 // bits 2-9), both or neither all signed (the only part of the signs Create uses: AllSigned).
 bool SignsOnly(const u32 a[6], const u32 b[6]) {
@@ -1094,7 +1424,7 @@ HostTexture *ResolvedAlias(u32 texture_va, const TextureFetch &fetch, const u32 
   HostTexture *resolved = it->second;
   if (resolved->guest_va == texture_va || !resolved->texture)
     return nullptr;
-  if (SameData(resolved->desc, desc))
+  if (SameDataOrTwin(resolved->desc, desc))  // fable2-nx: or its _AS_16_16_16_16 twin
     return resolved;
   // blur-nx (2026-11-10, port 76; its key 211: blur_renut_expand_alias): an EXPAND resolve sampled as its FLOAT twin, or
   // the other way (16_EXPAND / 16_FLOAT, 16_16_ / 16_16_FLOAT, 16_16_16_16_ / 16_16_16_16_FLOAT): the same memory, size,
@@ -1581,6 +1911,7 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
     }
   }
   slot->gpu_written = true;
+  NoteResolvedTextureVa(texture_va);  // port 618 (f3_resolve_lock_readback; nothing while it is off)
   slot->uploaded = true;
   slot->used_frame = g_frame;
   HostTexture *&entry = g_resolve_targets[fetch.BasePage()];
@@ -1743,6 +2074,18 @@ bool UploadDirtyRowsLocked(HostTexture &t, const TextureFetch &fetch) {
   return true;
 }
 
+// Port 476 (renut_static_linear_textures): the steady linear textures' checks so far: by the samples, by the whole
+// hash, and changes found (each sends its texture back to the whole hash every frame).
+uint64_t g_steady_linear[3] = {};
+constexpr uint32_t kSteadyChecks = 60;
+constexpr uint64_t kSteadyWholeEvery = 16;
+
+bool SteadyLinearOn() {
+  static std::atomic<int8_t> latch{0};
+  return ::rex::LatchedFlag(latch, [] { return bool(REXCVAR_GET(renut_static_linear_textures)); }) &&
+         !banjo::renut_gpu::StoreCardsOn();
+}
+
 void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
   ApplyUnlocksLocked();
   auto upload = [&](uint64_t hash) {
@@ -1758,7 +2101,7 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
     const bool watched = g_frame - t.unlock_frame < kUnlockWatchFrames;
     if (t.unlocked) {
       upload(CheckedHash(fetch, t, false));
-    } else if (watched || verify_due) {
+    } else if (watched || verify_due || LockTexturesAlwaysChecked()) {  // port 397: LockTexturesAlwaysChecked
       const uint64_t hash = CheckedHash(fetch, t, false);
       if (hash != t.content_hash) {
         upload(hash);
@@ -1785,14 +2128,44 @@ void RefreshLinearLocked(HostTexture &t, const TextureFetch &fetch) {
       t.uploaded = Upload(t, fetch, true);
     }
   } else {
-    const uint64_t hash = CheckedHash(fetch, t, false);
-    if (hash != t.content_hash) {
-      upload(hash);
-      t.dynamic = ++t.changes >= kDynamicChanges;
-      t.verified_frame = g_frame;
-    } else {
-      t.changes = 0;
+    // Port 476: a steady texture's frames between its whole checks: the sampled hash only.
+    const bool steady = t.linear_steady && SteadyLinearOn();
+    bool sampled_same = false;
+    if (steady && ((g_frame + (t.guest_va >> 12)) % kSteadyWholeEvery) != 0) {
+      sampled_same = SampleHash(fetch, t) == t.steady_sample_hash;
+      if (sampled_same) {
+        ++g_steady_linear[0];
+      } else {
+        t.linear_steady = false;  // changed where the samples read: the whole hash below, and every frame again
+        t.steady_checks = 0;
+        ++g_steady_linear[2];
+      }
+    } else if (steady) {
+      ++g_steady_linear[1];
     }
+    if (!sampled_same) {
+      const uint64_t hash = CheckedHash(fetch, t, false);
+      if (hash != t.content_hash) {
+        upload(hash);
+        t.dynamic = ++t.changes >= kDynamicChanges;
+        t.verified_frame = g_frame;
+        if (t.linear_steady)
+          ++g_steady_linear[2];
+        t.linear_steady = false;  // port 476
+        t.steady_checks = 0;
+      } else {
+        t.changes = 0;
+        if (!t.linear_steady && SteadyLinearOn() && ++t.steady_checks >= kSteadyChecks) {  // port 476
+          t.linear_steady = true;
+          t.steady_sample_hash = SampleHash(fetch, t);
+        }
+      }
+    }
+    const uint64_t n = g_steady_linear[0] + g_steady_linear[1];
+    if (steady && (n & (n - 1)) == 0 && n >= 4096)
+      RGPU_INFO("[renut] renut_static_linear_textures: {} checks of steady linear textures by their samples, {} by "
+                "their whole hash, {} changes found",
+                g_steady_linear[0], g_steady_linear[1], g_steady_linear[2]);
   }
   t.unlocked = false;
 }
@@ -1903,6 +2276,40 @@ void DropParkedTexturesLocked() {
   while (!g_parked.empty())
     UnparkAtLocked(g_parked.size() - 1, true);
 }
+
+// Port 599 (BigTheftNX-4 beta 1, Theft4-NX's U46 TX1): with the bindless table three quarters full (and memory fine)
+// every texture not bound for kColdFrames / kEvictIdleFrames went at once: Theft4's U45 console session released
+// 4,972 / 5,005 / 4,509 / 5,253 host textures in four bursts ~4 minutes apart, and those back in view were made again
+// from guest memory on the render thread (hitches). With the key only the least recently bound go, as many as bring the
+// table down to five eighths (the next check sees the slots given back); BigTheftNX-4's runs then released ~1,050 at a
+// time. Memory pressure keeps the old rule (every one): there memory, not the table, is short.
+REXCVAR_DEFINE_BOOL(renut_texture_evict_lru, true, "Renut",
+                    "With the bindless texture table three quarters full, release the least recently bound idle host "
+                    "textures only, down to five eighths of the table, instead of every idle one at once (Theft4-NX: "
+                    "~5,000 a time, made again on the render thread when back in view). false: all of them, as before");
+namespace {
+constexpr uint32_t kEvictTargetSlots = kTextureDescriptorCount * 5 / 8;
+// Keeps in 'list' only the least recently bound entries, as many as bring the table to kEvictTargetSlots (one at least).
+void KeepOldestForTable(std::vector<u32> &list) {
+  static const bool lru = REXCVAR_GET(renut_texture_evict_lru);
+  if (!lru || list.empty())
+    return;
+  const uint32_t in_use = Video::TextureSlotsInUseLocked();
+  const size_t need = in_use > kEvictTargetSlots ? size_t(in_use - kEvictTargetSlots) : 1;
+  if (list.size() <= need)
+    return;
+  std::vector<std::pair<uint64_t, u32>> aged;  // (the frame it was last bound in, its address): one lookup each
+  aged.reserve(list.size());
+  for (u32 va : list) {
+    const auto it = g_textures.find(va);
+    aged.emplace_back(it != g_textures.end() && it->second ? it->second->used_frame : 0, va);
+  }
+  std::nth_element(aged.begin(), aged.begin() + std::ptrdiff_t(need), aged.end());
+  list.resize(need);
+  for (size_t i = 0; i < need; ++i)
+    list[i] = aged[i].second;
+}
+}  // namespace
 void EvictIdleTexturesLocked() {
   const bool slots = Video::TextureSlotsInUseLocked() >= kEvictPressureSlots;
   GpuMemoryUsage memory;
@@ -1932,6 +2339,8 @@ void EvictIdleTexturesLocked() {
     if (!t || g_frame - t->used_frame >= limit)
       idle.push_back(va);
   }
+  if (slots)
+    KeepOldestForTable(idle);  // port 599 (renut_texture_evict_lru): the table only (memory: every one)
   for (u32 va : idle) {
     if (auto it = g_textures.find(va); it != g_textures.end())
       CountRtRelease(it->second.get(), g_rt_released_idle);  // blur-nx (2026-11-17, audit #5)
@@ -1969,26 +2378,31 @@ constexpr uint64_t kColdFrames = 120;
 constexpr uint64_t kColdFramesUrgent = 8;
 bool g_memory_pressure = false;  // the last check found less than the reserve left
 
-void EvictColdTexturesLocked(uint64_t reserve) {
+// Port 506 (dmc_devil-nx v1.0.1, 546fed5; dmc_upload_ring_reclaim): 'force', from ReclaimUploadMemoryLocked when an
+// upload chunk could not be made: the parked, pooled and cold textures go whatever the budget says (cold after
+// kColdFramesUrgent frames). Without force: as before.
+void EvictColdTexturesLocked(uint64_t reserve, bool force = false) {
   const bool slots = Video::TextureSlotsInUseLocked() >= kEvictPressureSlots;
   uint64_t left = 0, used = 0, budget = 0;
   bool low = false;
   if (!slots) {
     const GpuMemoryUsage memory = QueryGpuMemory(State().device.get());
-    if (!memory.valid)
+    if (memory.valid) {
+      // The device-local heaps where there are any (a PC's video memory); otherwise the shared ones.
+      const bool local = memory.local_budget != 0;
+      budget = local ? memory.local_budget : memory.shared_budget;
+      used = local ? memory.local_used : memory.shared_used;
+      left = budget > used ? budget - used : 0;
+    } else if (!force) {
       return;
-    // The device-local heaps where there are any (a PC's video memory); otherwise the shared ones.
-    const bool local = memory.local_budget != 0;
-    budget = local ? memory.local_budget : memory.shared_budget;
-    used = local ? memory.local_used : memory.shared_used;
-    if (!budget)
+    }
+    if (!force && !budget)
       return;
-    left = budget > used ? budget - used : 0;
     // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): while the heap and the GPU region are low, too (the budget
     // is the driver's figure, the governor's is what a block or an allocation can still have)
     low = banjo::renut_gpu::MemoryLow();
-    g_memory_pressure = left < reserve || low;
-    if (left >= reserve && !low)
+    g_memory_pressure = force || left < reserve || low;
+    if (!force && left >= reserve && !low)
       return;
     DropParkedTexturesLocked();  // port 168: the parked textures first
     // renut-ultimate (2026-11-17, port 148): blur_renut_texture_pool's kept images first (Video::DropTexturePoolLocked).
@@ -2000,7 +2414,8 @@ void EvictColdTexturesLocked(uint64_t reserve) {
     }
   }
   const uint64_t cold_frames =
-      !slots && (left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical())) ? kColdFramesUrgent : kColdFrames;
+      !slots && (force || left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical())) ? kColdFramesUrgent
+                                                                                              : kColdFrames;
   const bool keep_gpu_written = banjo::renut_gpu::KeepGpuWritten();
   std::vector<u32> cold;
   for (const auto &[va, t] : g_textures) {
@@ -2010,6 +2425,8 @@ void EvictColdTexturesLocked(uint64_t reserve) {
     if (!t || g_frame - t->used_frame >= limit)
       cold.push_back(va);
   }
+  if (slots && !force)
+    KeepOldestForTable(cold);  // port 599: the table only (slots is false whenever memory decided; force: every one)
   for (u32 va : cold) {
     if (auto it = g_textures.find(va); it != g_textures.end())
       CountRtRelease(it->second.get(), g_rt_released_cold);  // blur-nx (2026-11-17, audit #5)
@@ -2062,6 +2479,22 @@ void AdvanceTextureFrameLocked() {
   }
 }
 
+// Port 506 (dmc_upload_ring_reclaim): an upload chunk could not be made: cold, parked and pooled textures released
+// whatever the budget says, then deko3d's empty image chunks and the region's free top given back, so the next try finds
+// room.
+void ReclaimUploadMemoryLocked() {
+  static uint32_t logged = 0;
+  if (logged < 8 || (logged & (logged - 1)) == 0)
+    RGPU_WARN("Upload ring: an upload chunk could not be made: textures released and GPU memory given back "
+              "(dmc_upload_ring_reclaim; {} so far)", logged + 1);
+  ++logged;
+  EvictColdTexturesLocked(banjo::renut_gpu::TextureReserveBytes(), true);
+#if defined(PLUME_DEKO3D)
+  plume::Deko3DReleaseEmptyImageChunks();
+  plume::Deko3DRegionGiveBack();
+#endif
+}
+
 void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size) {
   if (!size)
     return;
@@ -2103,7 +2536,40 @@ std::string ResolveRemakeReport() {
                      pool.empty() ? "" : "; ", pool);
 }
 
-void NoteTextureUnlocked(u32 resource_va) {
+void NoteTextureLockRange(u32 resource, u32 guest_address, u32 size) {
+  if (!size || !LockWholeHash())
+    return;
+  // The physical address of any of its views; the 0xE0000000 view is a page ahead (the store cards' 0xE0000 + page - 1).
+  const uint32_t first = guest_address >= 0xE0000000u ? guest_address - 0xE0000000u + 0x1000u : guest_address & 0x1FFFFFFFu;
+  const uint64_t serial = g_lock_serial.fetch_add(1, std::memory_order_acq_rel) + 1;
+  LockRange &r = g_lock_ranges[serial & 63];
+  r.serial.store(0, std::memory_order_relaxed);
+  r.first.store(first, std::memory_order_relaxed);
+  r.end.store(first + size, std::memory_order_relaxed);
+  r.resource.store(resource, std::memory_order_relaxed);
+  r.serial.store(serial, std::memory_order_release);
+}
+
+void NoteTextureUnlockRange(u32 resource) {
+  if (!LockWholeHash())
+    return;
+  uint64_t best = 0;
+  uint32_t first = 0, end = 0;
+  for (const LockRange &r : g_lock_ranges) {
+    const uint64_t serial = r.serial.load(std::memory_order_acquire);
+    if (serial > best && r.resource.load(std::memory_order_relaxed) == resource) {
+      best = serial;
+      first = r.first.load(std::memory_order_relaxed);
+      end = r.end.load(std::memory_order_relaxed);
+    }
+  }
+  if (best && end > first)
+    NoteTextureLockRange(resource, first, end - first);
+}
+
+void NoteTextureUnlocked(u32 resource_va, bool lock_range) {
+  if (lock_range)  // port 459: only a texture's or surface's lock has a range (LockResource)
+    NoteTextureUnlockRange(resource_va);  // port 407
   std::lock_guard lock(g_unlocked_mutex);
   g_unlocked.push_back(resource_va);
 }
@@ -2115,6 +2581,28 @@ void FlushTextureFillsLocked() {
   }
   g_pending_fills.clear();
 }
+
+// Port 618 (f3-nx v1.0.1, YottaImoto/F3NX 5c276b60, its textures.cpp; f3_resolve_lock_readback, off): the header
+// addresses of the textures a resolve has written, for the game thread's lock check without the renderer's lock
+// (d3d/hooks/resource.cpp: a lock of one reads its texels back first): resolved_va_table.h's lock-free table.
+REXCVAR_DEFINE_BOOL(f3_resolve_lock_readback, false, "Renut",
+                    "A CPU lock of a texture a resolve has written reads the resolved image back into guest memory "
+                    "first, where the game reads it (Fallout 3's save thumbnails; f3-nx). Off: an early form was seen "
+                    "with objects floating after autosaves in Fallout 3, and the read waits for the GPU")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+thumbnail::ResolvedVaTable<1024> g_resolved_vas;
+}  // namespace
+bool ResolveLockReadbackOn() {
+  static const bool on = REXCVAR_GET(f3_resolve_lock_readback);
+  return on;
+}
+void NoteResolvedTextureVa(u32 texture_va) {
+  if (ResolveLockReadbackOn())
+    g_resolved_vas.Note(texture_va);
+}
+bool MaybeResolvedTextureVa(u32 texture_va) { return ResolveLockReadbackOn() && g_resolved_vas.Maybe(texture_va); }
+void ForgetResolvedTextureVa(u32 texture_va) { g_resolved_vas.Forget(texture_va); }
 
 HostTexture *FindHostTextureLocked(u32 texture_va) {
   auto it = g_textures.find(texture_va);
@@ -2153,6 +2641,9 @@ uint32_t RawViewSlotLocked(HostTexture &t) {
 }
 
 void ReleaseHostTextureLocked(u32 texture_va) {
+  // Port 614: a texture's own-address depth read (its slot | 2) goes with it.
+  if (!(texture_va & 3))
+    ReleaseHostTextureLocked(texture_va | 2);
   auto it = g_textures.find(texture_va);
   if (it == g_textures.end())
     return;
@@ -2203,9 +2694,7 @@ void VertexTextureBarrierLocked() {
   g_gpu_writes_since_vertex_barrier = 0;
 }
 
-void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout) {
-  if (!texture || !texture->texture || texture->layout == layout)
-    return;
+void TransitionTextureSlowLocked(HostTexture *texture, plume::RenderTextureLayout layout) {  // (textures.h)
   ++g_layout_epoch;  // banjo-nx (2026-10-26)
   NoteGpuWriteLayoutLocked(layout);  // port 161 (banjo_deko3d_vertex_texture_barrier)
   if (IsDeko3D() && banjo::renut_gpu::Deko3DBarrierLeanOn() && ReadOnlyLayout(texture->layout) &&
@@ -2230,6 +2719,40 @@ void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout la
   cmd->barriers(copy || from_copy ? plume::RenderBarrierStage::COPY : plume::RenderBarrierStage::GRAPHICS,
                 plume::RenderTextureBarrier(texture->texture.get(), layout));
   texture->layout = layout;
+}
+
+// Port 569 (textures.h).
+TextureIntHost TextureIntHostOf(plume::RenderFormat format) {
+  using F = plume::RenderFormat;
+  switch (format) {
+  case F::R8_UNORM:
+  case F::R8G8_UNORM:
+  case F::R8G8B8A8_UNORM:
+  case F::B8G8R8A8_UNORM:
+  case F::R4G4B4A4_UNORM:
+  case F::R16_UNORM:
+  case F::R16G16_UNORM:
+  case F::R16G16B16A16_UNORM:
+    return TextureIntHost::Unorm;
+  case F::R8_SNORM:
+  case F::R8G8_SNORM:
+  case F::R8G8B8A8_SNORM:
+  case F::R16_SNORM:
+  case F::R16G16_SNORM:
+  case F::R16G16B16A16_SNORM:
+    return TextureIntHost::Snorm;
+  default:
+    return TextureIntHost::Other;
+  }
+}
+uint32_t TextureDataSources(plume::RenderFormat format) {
+  if (SingleComponent(format))
+    return 0xFu;
+  if (TwoComponent(format)) {
+    static const bool repeated = REXCVAR_GET(renut_two_component_swizzle);
+    return repeated ? 0xFu : 0x3u;
+  }
+  return 0xFu;
 }
 
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx) {
@@ -2335,24 +2858,51 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
     binding.dimension = resolved->dimension;
     binding.slot = SlotForSwizzle(*resolved, swizzle);
+    binding.host_format = resolved->words ? plume::RenderFormat::UNKNOWN : resolved->host_format;  // port 569
     // banjo-nx (2026-10-19, banjo_deko3d_depth_handover): its content where it is.
     if (resolved->handed_from || resolved->held_current) {
       const uint32_t handed = DepthHandOverSlotLocked(
           *resolved, SwizzleMapping(swizzle, resolved->view_swap_red_blue, resolved->host_format), fx);
-      if (handed != UINT32_MAX)
+      if (handed != UINT32_MAX) {
         binding.slot = handed;
+        binding.host_format = plume::RenderFormat::UNKNOWN;  // port 569: another image's
+      }
+    }
+    if (resolved->stacked) {  // ssasr-nx (2026-12-01, ssasr_cascade_layers): its slices in the cascades' array
+      const uint32_t layered = CascadeLayersSlotLocked(
+          *resolved, SwizzleMapping(swizzle, resolved->view_swap_red_blue, resolved->host_format), fx);
+      if (layered != UINT32_MAX)
+        binding.slot = layered;
     }
     binding.stacked = resolved->stacked;
     binding.scale = resolved->scale;
     binding.lod_scale = resolved->extra_levels ? resolved->scale : RenderScale{};
     return binding;
   }
-  auto &slot = TextureSlot(as_stacked ? texture_va | 1 : texture_va);  // kameo-nx (2026-11-03)
   // A resolve destination sampled through a fetch constant that differs from
   // its header only in fields that leave the data alone (the mip range, say)
   // keeps what the resolve wrote.
-  if (slot && std::memcmp(slot->desc, desc, sizeof(desc)) != 0 &&
-      !(slot->gpu_written && SameData(slot->desc, desc)) && !SignsOnly(slot->desc, desc)) {  // sasrt-nx: SignsOnly
+  const auto other_data = [&](const HostTexture &t) {
+    return std::memcmp(t.desc, desc, sizeof(desc)) != 0 && !(t.gpu_written && SameDataOrTwin(t.desc, desc)) &&
+           !SignsOnly(t.desc, desc);  // sasrt-nx: SignsOnly
+  };
+  u32 slot_key = as_stacked ? texture_va | 1 : texture_va;  // kameo-nx (2026-11-03)
+  // Port 614 (f3_depth_resolve_own_address_read): the depth resolve destination at this address read as 8_8_8_8 through
+  // its words: a slot of its own (| 2), the destination kept. Texture headers are 4-byte aligned: bits 0 and 1 are free.
+  static const bool own_address_read = REXCVAR_GET(f3_depth_resolve_own_address_read);
+  if (own_address_read && !as_stacked && !(texture_va & 3)) {
+    const std::unique_ptr<HostTexture> &own = TextureSlot(texture_va);
+    if (own && own->gpu_written && own->words && other_data(*own) && DepthWordsSource(fetch) == own.get()) {
+      slot_key = texture_va | 2;
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_INFO("[depth read] texture {:08X}: its depth resolve ({}x{}) read as 8_8_8_8 through its own address: the "
+                  "depth words, the resolve destination kept (f3_depth_resolve_own_address_read)", texture_va,
+                  own->width, own->height);
+    }
+  }
+  auto &slot = TextureSlot(slot_key);
+  if (slot && other_data(*slot)) {
     // banjo-nx (2026-10-18, the one-frame colour flashes): a texture only the GPU has the content of, thrown away for a
     // fetch constant that reads the memory otherwise; the new one is filled from guest memory, which the resolve never
     // wrote (zero: green through the game's colour encoding on deko3d; stale on Vulkan).
@@ -2367,7 +2917,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     }
     // port 168 (banjo_renut_texture_park): kept a while for its content's return
     if (Parkable(*slot)) {
-      ParkLocked(as_stacked ? texture_va | 1 : texture_va, slot);
+      ParkLocked(slot_key, slot);
     } else {
       Retire(*slot);
       slot.reset();
@@ -2463,8 +3013,11 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
   t.used_frame = g_frame;
 
   if (depth_source && !t.gpu_written) {
-    // banjo-nx (banjo_gpu_depth_words_view, package 28): the resolve's words themselves, not a copy.
-    if (const uint32_t words_slot = WordsViewSlot(t, *depth_source, swizzle); words_slot != UINT32_MAX) {
+    // banjo-nx (banjo_gpu_depth_words_view, package 28): the resolve's words themselves, not a copy. Port 614: a copy for
+    // the read through the resolve's own address (slot_key | 2; FNV-NX 456df7cd: its console's GPU stalled right after
+    // the first such read through the words' view).
+    if (const uint32_t words_slot = (slot_key & 2) ? UINT32_MAX : WordsViewSlot(t, *depth_source, swizzle);
+        words_slot != UINT32_MAX) {
       t.copied_resolve = 0;  // its own texture has not got them: copied in full if the view is not used later
       TransitionTextureLocked(depth_source->words.get(), plume::RenderTextureLayout::SHADER_READ);
       banjo::renut_gpu::CountDepthWords(true);
@@ -2502,7 +3055,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
       // port 168 (banjo_renut_texture_park): a parked texture of this address with this content goes back in place of
       // an upload (the slot then holds it; bound again from the top, where its check of this frame is already done)
       if ((!t.uploaded || hash != t.content_hash) && hash &&
-          TakeParkedLocked(as_stacked ? texture_va | 1 : texture_va, slot, desc, hash))
+          TakeParkedLocked(slot_key, slot, desc, hash))
         return BindTextureLocked(texture_va, device_fetch, fx);
       if (!t.uploaded || hash != t.content_hash) {
         t.content_hash = hash;
@@ -2561,6 +3114,7 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
                           DmcWantHardwareSrgbRgba8(fetch, t, depth_source != nullptr, stacked_source != nullptr));
   binding.slot = SlotForSwizzle(t, swizzle, want_srgb);
   binding.hw_srgb = want_srgb && binding.slot != t.slot;
+  binding.host_format = t.words ? plume::RenderFormat::UNKNOWN : t.host_format;  // port 569
   // banjo-nx (2026-10-19, banjo_deko3d_depth_handover): its content where it is.
   if (t.handed_from || t.held_current) {
     const uint32_t handed = DepthHandOverSlotLocked(
@@ -2568,7 +3122,14 @@ TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetc
     if (handed != UINT32_MAX) {
       binding.slot = handed;
       binding.hw_srgb = false;
+      binding.host_format = plume::RenderFormat::UNKNOWN;  // port 569: another image's
     }
+  }
+  if (t.stacked) {  // ssasr-nx (2026-12-01, ssasr_cascade_layers): its slices in the cascades' array
+    const uint32_t layered =
+        CascadeLayersSlotLocked(t, SwizzleMapping(swizzle, t.view_swap_red_blue, t.host_format), fx);
+    if (layered != UINT32_MAX)
+      binding.slot = layered;
   }
   binding.stacked = t.stacked;
   binding.scale = t.scale;
@@ -2580,8 +3141,80 @@ uint32_t g_texture_page_epochs[kTextureEpochBuckets] = {};  // banjo-nx (2026-10
 uint64_t g_texture_bind_gen = 1;  // banjo-nx (2026-10-27, Phase A): textures.h
 uint32_t g_texture_va_epochs[kTextureEpochBuckets] = {};
 
+u32 g_refresh_kind = 0;  // pgr4-nx (2026-12-08): textures.h
+
+// pgr4-nx (2026-12-08, the 16.5 ms goal; renut_texture_check_ahead, A/B 513): a texture's content check (once a frame,
+// at its first use) read the texture's record and its guest extent's store cards and serial groups cold: 2.79 us a
+// slot against 0.59 for a memo answer, ~148k a 10 s in the console's Tokyo race (run e35_steady), ~4 % of the render
+// thread. A frame checks its textures in nearly the last frame's order, a few draws apart: each check is kept in this
+// frame's list (the record and its extent), and the check asks for the lines of the one that came after it in the
+// last frame's list (found by its place there, kept in the record: an order that shifts finds its place again at the
+// next check). Dense lists, read in order: no line is read to find what to ask for. Prefetches only.
+// Off by default: console e38 +0.6 % a draw (75 cycles, half a standard error), no gain shown, though 99.6 % of the
+// checks asked for ahead came next.
+REXCVAR_DEFINE_BOOL(renut_texture_check_ahead, false, "Renut",
+                    "Renut's renderer: the textures' content checks kept in their order a frame, and each check "
+                    "prefetches the record and store cards of the texture checked after it in the last frame. "
+                    "Prefetches only. In-run A/B 513 (off by default: no gain on the console)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+struct CheckAhead {
+  HostTexture *t;
+  u32 pages[2], counts[2];
+};
+std::vector<CheckAhead> g_checks_now, g_checks_last;
+uint64_t g_checks_frame = 0;
+uint64_t g_check_ahead_asked = 0, g_check_ahead_met = 0;  // the 10 s line's: asked for, and the asked one checked next
+uint64_t g_checks_last_count = 0;  // the 10 s line's (read on another thread: not the vector's size)
+HostTexture *g_check_ahead_expect = nullptr;
+bool CheckAheadOn() {
+  static const bool on = REXCVAR_GET(renut_texture_check_ahead);
+  return on && banjo::renut_gpu::g_ab_off_plain != 513;
+}
+// After texture 't' was checked (its extent known): kept in this frame's list; the next one's lines asked for.
+void CheckAheadStep(HostTexture &t) {
+  if (g_checks_frame != g_frame) {
+    std::swap(g_checks_now, g_checks_last);
+    g_checks_now.clear();
+    g_checks_frame = g_frame;
+    g_checks_last_count = g_checks_last.size();
+  }
+  g_check_ahead_met += g_check_ahead_expect == &t;
+  const bool placed = t.check_order_frame + 1 == g_frame && t.check_order < g_checks_last.size() &&
+                      g_checks_last[t.check_order].t == &t;
+  const u32 next = placed ? t.check_order + 1 : UINT32_MAX;
+  t.check_order = u32(g_checks_now.size());
+  t.check_order_frame = g_frame;
+  const u32 pages0 = t.sample_sizes[0] ? (t.sample_sizes[0] + 4095u) >> 12 : 0u;
+  const u32 pages1 = t.sample_sizes[1] ? (t.sample_sizes[1] + 4095u) >> 12 : 0u;
+  g_checks_now.push_back({&t, {t.sample_pages[0], t.sample_pages[1]}, {pages0, pages1}});
+  g_check_ahead_expect = nullptr;
+  if (next < g_checks_last.size()) {
+    const CheckAhead &n = g_checks_last[next];
+    // (Addresses only: the record may be gone since; a prefetch of any address reads nothing.)
+    __builtin_prefetch(&n.t->gpu_written);
+    __builtin_prefetch(&n.t->hash_interval);
+    __builtin_prefetch(&n.t->checked_frame);
+    __builtin_prefetch(&n.t->sample_known);
+    for (u32 i = 0; i < 2; ++i)
+      if (n.pages[i] && n.counts[i])
+        PrefetchCardRange(n.pages[i], n.counts[i]);
+    g_check_ahead_expect = n.t;
+    ++g_check_ahead_asked;
+  }
+}
+}  // namespace
+std::string CheckAheadReport() {
+  const std::string out = fmt::format("texture checks asked for ahead (renut_texture_check_ahead, A/B 513): {}, {} of them "
+                                      "checked next; {} checks last frame",
+                                      g_check_ahead_asked, g_check_ahead_met, g_checks_last_count);
+  g_check_ahead_asked = g_check_ahead_met = 0;
+  return out;
+}
+
 bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, const BindEffects &fx) {
   ::renut::gpu::census::Scope census_scope(::renut::gpu::census::kRefreshBinding);  // blur-nx (2026-11-17)
+  g_refresh_kind = 0;
   HostTexture *t = fx.transition[0];
   if (!t || fx.depth_source || fx.words_viewed || fx.handover_surface || fx.handover_image || fx.transition[1])
     return false;
@@ -2617,14 +3250,19 @@ bool RefreshBindingLocked(u32 texture_va, const TextureFetch &device_fetch, cons
   }
   t->checked_frame = g_frame;
   if (!fetch.Tiled()) {
+    g_refresh_kind = 1;
     RefreshLinearLocked(*t, fetch);
   } else {
+    g_refresh_kind = 3;  // (CheckedHash makes it 2 when the cards prove the bytes)
     const uint64_t hash = CheckedHash(fetch, *t, true);
     if (!t->uploaded || hash != t->content_hash) {
       t->content_hash = hash;
       t->uploaded = Upload(*t, fetch, false);
+      g_refresh_kind = 4;
     }
   }
+  if (CheckAheadOn())
+    CheckAheadStep(*t);  // pgr4-nx (A/B 513)
   return true;
 }
 
@@ -2918,6 +3556,15 @@ uint32_t ResolveSourceStagingSlotLocked(plume::RenderFormat format, uint32_t wid
   return scratch ? ScratchSlot(*scratch) : kInvalidDescriptor;
 }
 
+// Port 720 (FNV-NX v1.1, its 6b932cf, textures.cpp): the levels' scratch targets go to COPY_SOURCE together, after the
+// last level's draw, before the copies. Each was moved right before its own copy: a barrier between every two copies
+// (on deko3d a wait for the GPU's work each time, the pending barriers combined only up to the first copy). The same
+// copies, the same order. false: a transition before each copy, as before.
+REXCVAR_DEFINE_BOOL(renut_resolve_mips_one_barrier, true, "Renut",
+                    "A scaled resolve destination's host levels: the scratch targets made copy sources together before "
+                    "the copies (one barrier). false: one before each copy, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 void UpdateResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect) {
   auto &s = State();
   plume::RenderCommandList *cmd = Video::CommandListLocked();
@@ -2989,11 +3636,19 @@ void UpdateResolveMipsLocked(HostTexture *texture, const plume::RenderRect &rect
   }
 
   TransitionTextureLocked(&t, plume::RenderTextureLayout::COPY_DEST);
+  static const bool one_barrier = REXCVAR_GET(renut_resolve_mips_one_barrier);  // port 720
+  if (one_barrier) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (levels[i].scratch)
+        TransitionTextureLocked(&levels[i].scratch->target, plume::RenderTextureLayout::COPY_SOURCE);
+    }
+  }
   for (uint32_t i = 0; i < count; ++i) {
     const Level &l = levels[i];
     if (!l.scratch)
       continue;
-    TransitionTextureLocked(&l.scratch->target, plume::RenderTextureLayout::COPY_SOURCE);
+    if (!one_barrier)
+      TransitionTextureLocked(&l.scratch->target, plume::RenderTextureLayout::COPY_SOURCE);
     const plume::RenderBox box(l.region.left, l.region.top, l.region.right, l.region.bottom);
     cmd->copyTextureRegion(
         plume::RenderTextureCopyLocation::Subresource(t.texture.get(), i + 1, 0),
@@ -3060,6 +3715,7 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
     // sasrt-nx (2026-11-11, port 75; its formats batch, row 38: renut_float32_point_filter): the format is not in the
     // words
     bool f32_point = false;
+    uint64_t ratio = 0;  // port 482: lod_scale's ratio when sd_renut_scale_ratio_keys is on, else 0
     uint32_t slot = 0;
   };
   static Memo memo[256];
@@ -3067,15 +3723,17 @@ uint32_t SamplerSlotLocked(const TextureFetch &fetch, RenderScale lod_scale) {
   const u32 words[4] = {fetch.dword[0], fetch.dword[3], fetch.dword[4], fetch.dword[5]};
   // sasrt-nx (2026-11-11, port 75; its formats batch, row 38)
   const bool f32_point = banjo::renut_gpu::Float32PointFilterOn() && IsFloat32TextureFormat(fetch.Format());
+  const uint64_t ratio = ScaleRatioKeysOn() ? lod_scale.Ratio() : 0;  // port 482
   Memo &entry = memo[(words[0] * 0x9E3779B1u ^ words[1] * 0x85EBCA6Bu ^ words[2] * 0xC2B2AE35u ^
                       words[3] ^ lod_scale.code * 0x27D4EB2Fu ^ (f32_point ? 0x5BD1E995u : 0u)) >> 24];
   if (entry.valid && entry.lod_scale == lod_scale && entry.min_anisotropy == min_anisotropy &&
-      entry.f32_point == f32_point && std::memcmp(entry.words, words, sizeof(words)) == 0)
+      entry.f32_point == f32_point && entry.ratio == ratio && std::memcmp(entry.words, words, sizeof(words)) == 0)
     return entry.slot;
   const uint32_t slot = SamplerSlotUncached(fetch, lod_scale);
   entry.valid = true;
   std::memcpy(entry.words, words, sizeof(words));
   entry.lod_scale = lod_scale;
+  entry.ratio = ratio;  // port 482
   entry.min_anisotropy = min_anisotropy;
   entry.f32_point = f32_point;  // sasrt-nx (2026-11-11, port 75; its formats batch, row 38)
   entry.slot = slot;
@@ -3199,9 +3857,26 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
                  uint64_t(fetch.MaxMipLevel()) << 28 | uint64_t(fetch.MipFilter()) << 32 |
                  uint64_t(uint32_t(fetch.LodBias()) & 0x3FF) << 34 | uint64_t(desc.borderColor) << 44 |
                  uint64_t(lod_scale.code) << 48;
-  auto it = g_samplers.find(key);
-  if (it != g_samplers.end())
-    return it->second;
+  // Port 482 (sd_renut_scale_ratio_keys): a scaled LOD's sampler by its ratio as well (see g_scaled_samplers).
+  const uint64_t scaled_ratio = (ScaleRatioKeysOn() && lod_scale.Factor() > 1.0f) ? lod_scale.Ratio() : 0;
+  if (scaled_ratio) {
+    auto found = g_scaled_samplers.find(ScaledSamplerKey{key, scaled_ratio});
+    if (found != g_scaled_samplers.end())
+      return found->second;
+  } else {
+    auto it = g_samplers.find(key);
+    if (it != g_samplers.end())
+      return it->second;
+  }
+  // Port 482: no slot for this ratio: this key's sampler made at another ratio, as the code alone gave, if there is one.
+  auto made_at_another_ratio = [&](uint32_t otherwise) {
+    if (scaled_ratio) {
+      auto any = g_scaled_any.find(key);
+      if (any != g_scaled_any.end())
+        return any->second;
+    }
+    return otherwise;
+  };
 
   auto &s = State();
   // vivapinata-nx (2026-11-03): a family of kSamplerVariants consecutive slots: the fetch constant's sampler, then the same with
@@ -3220,11 +3895,11 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
       RGPU_WARN("Sampler table full; falling back to linear clamp");
       logged = true;
     }
-    return kLinearClampSamplerSlot;
+    return made_at_another_ratio(kLinearClampSamplerSlot);  // port 482
   }
   auto sampler = s.device->createSampler(desc);
   if (!sampler)
-    return kLinearClampSamplerSlot;
+    return made_at_another_ratio(kLinearClampSamplerSlot);  // port 482
   s.sampler_slot_used[slot] = true;
   s.sampler_set->setSampler(slot, sampler.get());
   for (uint32_t v = 1; v < kSamplerVariants; ++v) {
@@ -3245,7 +3920,19 @@ uint32_t SamplerSlotUncached(const TextureFetch &fetch, RenderScale lod_scale) {
       g_sampler_objects.push_back(std::move(variant));
   }
   g_sampler_objects.push_back(std::move(sampler));
-  g_samplers.emplace(key, slot);
+  if (scaled_ratio) {  // port 482
+    g_scaled_samplers.emplace(ScaledSamplerKey{key, scaled_ratio}, slot);
+    const bool first_of_key = g_scaled_any.emplace(key, slot).second;
+    static uint32_t remade = 0;
+    if (!first_of_key && (remade < 4 || (remade & (remade - 1)) == 0))
+      RGPU_INFO("[renut] sd_renut_scale_ratio_keys: a resolve destination's sampler made again for code {} at {}/{} "
+                "({} so far; the code alone would have reused one made at another ratio)",
+                lod_scale.code, uint32_t(scaled_ratio >> 32), uint32_t(scaled_ratio), remade + 1);
+    if (!first_of_key)
+      ++remade;
+  } else {
+    g_samplers.emplace(key, slot);
+  }
   return slot;
 }
 

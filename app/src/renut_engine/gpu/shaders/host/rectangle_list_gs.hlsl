@@ -14,6 +14,8 @@
 // order, then the point sprite coordinate and size (see point_sprite_gs.hlsl).
 // SPIR-V matches stages by location, which follows the order.
 
+#include "../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h"  // port 576: RENUT_INTERPOLATOR_TANGENT1
+
 struct Vertex
 {
     float4 position : SV_Position;
@@ -24,6 +26,12 @@ struct Vertex
     float4 binormal : BINORMAL0;
     float4 fog : FOG0;  // kameo-nx (2026-11-04): see point_sprite_gs.hlsl
     float4 position2 : POSITION2;  // renut-ultimate: see point_sprite_gs.hlsl
+#if RENUT_INTERPOLATOR_TANGENT1  // port 576 (pgr4-nx): XenosRecomp's TANGENT1 interpolator, after POSITION2: up one more
+    float4 tangent1 : TANGENT1;
+#endif
+#if RENUT_INTERPOLATOR_COLOR2_4  // port 609 (kanelynch-nx): XenosRecomp's COLOR2-4, after TANGENT1
+    float4 color2_4[3] : COLOR2;
+#endif
     float2 pointCoord : POINTCOORD;
     float pointSize : POINTSIZE;
     // renut-ultimate (the user clip plane, every vertex shader writes it): passed through, so the GPU clips the sprite with it.
@@ -47,6 +55,12 @@ struct OutVertex
     float4 binormal : BINORMAL0;
     float4 fog : FOG0;
     float4 position2 : POSITION2;
+#if RENUT_INTERPOLATOR_TANGENT1  // port 576
+    float4 tangent1 : TANGENT1;
+#endif
+#if RENUT_INTERPOLATOR_COLOR2_4  // port 609 (kanelynch-nx): XenosRecomp's COLOR2-4, after TANGENT1
+    float4 color2_4[3] : COLOR2;
+#endif
     float2 pointCoord : POINTCOORD;
     float pointSize : POINTSIZE;
 };
@@ -62,13 +76,29 @@ OutVertex Out(Vertex v)
     o.binormal = v.binormal;
     o.fog = v.fog;
     o.position2 = v.position2;
+#if RENUT_INTERPOLATOR_TANGENT1  // port 576
+    o.tangent1 = v.tangent1;
+#endif
+#if RENUT_INTERPOLATOR_COLOR2_4  // port 609
+    o.color2_4 = v.color2_4;
+#endif
     o.pointCoord = v.pointCoord;
     o.pointSize = v.pointSize;
     return o;
 }
 #else
 typedef Vertex OutVertex;
+#if defined(BANJO_DEKO3D) && defined(RENUT_DEKO3D_RECT_CLIP_ONE)
+// Port 689 (prototype-nx, 2026-11-28; OFF, a compile-time define): uam (Mesa's nv50 back end) failed ("Error compiling
+// program: -4") on a geometry shader that reads gl_in[].gl_ClipDistance of all three vertices (Opposite below does);
+// any two compile. With RENUT_DEKO3D_RECT_CLIP_ONE this variant writes a clip distance of +1 (nothing clipped) instead of
+// the vertex shader's: a rectangle list drawn under a user clip plane is drawn whole on deko3d, the same every time. The
+// PC keeps the vertex shader's distances. Not verified on this base's console builds: turn it on only for a port whose
+// rectangle_list_gs does not compile in uam.
+Vertex Out(Vertex v) { v.clipDistance = 1.0; return v; }
+#else
 Vertex Out(Vertex v) { return v; }
+#endif
 #endif
 
 // a + b - c for every output: the corner across the diagonal a-b from c.
@@ -86,15 +116,24 @@ Vertex Opposite(Vertex a, Vertex b, Vertex c)
     d.binormal = a.binormal + b.binormal - c.binormal;
     d.fog = a.fog + b.fog - c.fog;
     d.position2 = a.position2 + b.position2 - c.position2;
+#if RENUT_INTERPOLATOR_TANGENT1  // port 576
+    d.tangent1 = a.tangent1 + b.tangent1 - c.tangent1;
+#endif
+#if RENUT_INTERPOLATOR_COLOR2_4  // port 609
+    [unroll] for (uint m = 0; m < 3; ++m)
+        d.color2_4[m] = a.color2_4[m] + b.color2_4[m] - c.color2_4[m];
+#endif
     d.pointCoord = a.pointCoord + b.pointCoord - c.pointCoord;
     d.pointSize = a.pointSize + b.pointSize - c.pointSize;
     d.clipDistance = a.clipDistance + b.clipDistance - c.clipDistance;  // renut-ultimate
     return d;
 }
 
-float2 ScreenPosition(Vertex v)
+// Port 410 (2026-11-30; itc-nx's universal fix 01 "uam rectangle list GS registers", github.com/EN07Z/itc-nx 0a943f8f):
+// the position is passed, not the whole vertex struct, for uam (deko3d's shader compiler). The same arithmetic.
+float2 ScreenPosition(float4 pos)
 {
-    return v.position.xy / v.position.w;
+    return pos.xy / pos.w;
 }
 
 // How far the corner at p is from a right angle: 0 when its edges to a and b
@@ -116,9 +155,9 @@ void EmitRectangle(Vertex c, Vertex a, Vertex b, inout TriangleStream<OutVertex>
 [maxvertexcount(4)]
 void main(triangle Vertex input[3], inout TriangleStream<OutVertex> output)
 {
-    const float2 p0 = ScreenPosition(input[0]);
-    const float2 p1 = ScreenPosition(input[1]);
-    const float2 p2 = ScreenPosition(input[2]);
+    const float2 p0 = ScreenPosition(input[0].position);
+    const float2 p1 = ScreenPosition(input[1].position);
+    const float2 p2 = ScreenPosition(input[2].position);
     const float s0 = Skew(p0, p1, p2);
     const float s1 = Skew(p1, p2, p0);
     const float s2 = Skew(p2, p0, p1);

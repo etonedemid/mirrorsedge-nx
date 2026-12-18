@@ -11,6 +11,8 @@
  */
 #pragma once
 
+#include "renut_engine/gpu/render/texture_int_rule.h"  // port 569: TextureIntHost
+
 #include <cstdint>
 #include <memory>
 #include <string>  // blur-nx (2026-11-17): ResolveRemakeReport
@@ -73,7 +75,6 @@ struct HostTexture {
   plume::RenderFormat host_format = plume::RenderFormat::UNKNOWN;
   uint32_t alloc_width = 0;   // host texture size (block-aligned for BC, scaled)
   uint32_t alloc_height = 0;
-  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
   uint32_t slot = UINT32_MAX;  // bindless texture slot
   bool render_target = false;  // created as a color target (resolve destination)
   // What 'view' was made with: the view and the fetch constant swizzle it
@@ -90,20 +91,34 @@ struct HostTexture {
   };
   std::vector<SwizzleView> swizzle_views;
 
-  bool gpu_written = false;     // content comes from a Resolve, not guest memory
-  // banjo-nx (2026-10-19, render-thread proposal 1, banjo_renut_store_cards): the last content check's hash and the
-  // card interval it was taken in (a check while no page of the texture was written since reuses it), and the
-  // interval its last deferred upload read the guest bytes in (a dynamic texture is not uploaded again while none
-  // was written since).
-  uint64_t last_hash = 0;
-  uint64_t hash_interval = UINT64_MAX;
-  uint64_t read_interval = UINT64_MAX;
-  uint64_t trace_frame = UINT64_MAX;  // banjo-nx: banjo_renut_diag_resolve_trace's frame
+  // pgr4-nx (2026-12-08, the 16.5 ms goal): what a tiled texture's content check reads and writes at the texture's
+  // first use in a frame (RefreshBindingLocked, CheckedHash, ExtentClean, LockedSinceCheck: ~174k a 10 s in PGR4's
+  // race), on one line, and on the next the lock serial and the layout (which every memo answer's transitions read):
+  // they were spread over four lines, a miss each. The same fields, moved.
+  // gpu_written: content comes from a Resolve, not guest memory. sample_known / sample_pages / sample_sizes: what
+  // SampleHash / ContentHash read (the base level's and the mip chain's first page and extent in bytes, fixed by desc,
+  // worked out at the first check). used_frame: the last frame it was bound or resolved into
+  // (EvictIdleTexturesLocked). banjo-nx (2026-10-19, render-thread proposal 1, banjo_renut_store_cards): last_hash and
+  // hash_interval, the last content check's hash and the card interval it was taken in (a check while no page of the
+  // texture was written since reuses it).
+  alignas(64) bool gpu_written = false;
   bool uploaded = false;
-  uint64_t content_hash = 0;
+  bool sample_known = false;
+  uint32_t sample_pages[2] = {};
+  uint32_t sample_sizes[2] = {};
   uint64_t checked_frame = 0;
-  // The last frame it was bound or resolved into (EvictIdleTexturesLocked).
   uint64_t used_frame = 0;
+  uint64_t hash_interval = UINT64_MAX;
+  uint64_t last_hash = 0;
+  uint64_t content_hash = 0;
+  uint64_t lock_seen = 0;  // port 407: the CPU lock serial its last check saw (LockedSinceCheck)
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
+  // The interval its last deferred upload read the guest bytes in (a dynamic texture is not uploaded again while none
+  // was written since).
+  uint64_t read_interval = UINT64_MAX;
+  uint64_t lock_whole_hash = 0;   // port 447: the whole hash at its last check after a lock (renut_lock_check_kept)
+  bool lock_whole_known = false;  // port 447: lock_whole_hash taken
+  uint64_t trace_frame = UINT64_MAX;  // banjo-nx: banjo_renut_diag_resolve_trace's frame
   // Linear (CPU-written) textures, see BindTextureLocked:
   bool unlocked = false;       // D3D::UnlockResource since the last check
   uint64_t unlock_frame = 0;   // frame of the last unlock
@@ -111,11 +126,15 @@ struct HostTexture {
   bool dynamic = false;        // changes all the time (movie frames)
   uint32_t changes = 0;        // checks in a row that saw the content change
   uint64_t verified_frame = 0; // last periodic full check
-  // What SampleHash / ContentHash read: the base level's and the mip chain's
-  // first page and extent in bytes, fixed by desc, worked out at the first check.
-  bool sample_known = false;
-  uint32_t sample_pages[2] = {};
-  uint32_t sample_sizes[2] = {};
+  // Port 476 (renut_static_linear_textures): whole-hash checks in a row that saw no change, whether it is steady now
+  // (the sampled hash each frame, the whole one every 16th), and its sampled hash when it became steady.
+  uint32_t steady_checks = 0;
+  bool linear_steady = false;
+  uint64_t steady_sample_hash = 0;
+  // pgr4-nx (2026-12-08, A/B 513): its place in the content checks' order of frame 'check_order_frame'
+  // (render/textures.cpp CheckAheadStep).
+  uint32_t check_order = 0;
+  uint64_t check_order_frame = 0;
   // dishonored-nx (2026-10-31, dishonored_renut_zero_level_recheck; port 104): a tiled texture with a level whose guest
   // data was all zeros at the upload. Its whole guest extent is hashed (zero_hash) every 8 frames (zero_check_frame)
   // until it changes, then uploaded again: SampleHash reads the ends and eight 64-byte probes, and a game's streaming
@@ -192,6 +211,10 @@ struct HostTexture {
   bool held_current = false;
   // kameo-nx (2026-11-03, banjo_deko3d_color_handover): the resolve left in that image is a colour resolve.
   bool handed_color = false;
+  // Port 466 (2026-12-01, renut_handover_seed_dest; render/draw.cpp): 'texture' has been written by a resolve (copied,
+  // drawn, or a left one drawn out). A colour resolve is left in a target's image only for such a destination, so one
+  // that is lost shows what the destination held, never memory nothing wrote.
+  bool handover_seeded = false;
 };
 
 struct TextureBinding {
@@ -203,6 +226,9 @@ struct TextureBinding {
   // them; the sampler takes it (SamplerSlotLocked).
   RenderScale lod_scale;
   bool hw_srgb = false;  // asura-nx (asura_renut_hw_srgb): the slot is an sRGB view; never true with the key off
+  // Port 569: the bound view's own host format (an integer number format's range, render/texture_int_rule.h); UNKNOWN for
+  // a raw-words view, a depth hand-over and the null texture, which read no integer range.
+  plume::RenderFormat host_format = plume::RenderFormat::UNKNOWN;
 };
 
 // Flags on a stacked texture's 3D descriptor index (RENUT_STACKED_TEXTURE,
@@ -228,7 +254,16 @@ inline uint64_t TextureFrameLocked() { return g_texture_frame; }
 
 // D3D::UnlockResource: the CPU has written the resource at 'resource_va'. Any
 // thread; does not need State().mutex.
-void NoteTextureUnlocked(u32 resource_va);
+// Port 459: lock_range false: not a texture or surface (no lock range to end; the 64-entry scan left out).
+void NoteTextureUnlocked(u32 resource_va, bool lock_range = true);
+
+// Port 407 (Fable 2 NX's of 2026-11-14; renut_lock_whole_hash): a texture or surface lock's guest range, by serial. A
+// tiled texture whose guest extent a lock overlapped since its last check is hashed whole (ContentHash) instead of by
+// SampleHash's ends and probes, which missed a video decoder's new frames (most of the bright frames' texels are the
+// same white): the older frame was drawn again. Any thread. The unlock notes the same range again, so a check that
+// ran between the lock and the end of the writes is followed by a whole hash of the finished data.
+void NoteTextureLockRange(u32 resource, u32 guest_address, u32 size);
+void NoteTextureUnlockRange(u32 resource);
 
 // Reads the guest data of uploads recorded with a deferred read (linear
 // textures) into their staging memory. Before the command list is submitted.
@@ -268,6 +303,10 @@ inline u32 TextureEpochBucket(u32 key) { return (key * 0x9E3779B1u) >> 20; }
 // banjo-nx (2026-10-27, Phase A: texture objects): raised with every bucket either count raises, so an answer whose
 // epoch was checked at this generation still holds without reading the buckets (render/draw.cpp TextureObject).
 extern uint64_t g_texture_bind_gen;
+// pgr4-nx (2026-12-08, renut_steady_census): how the last RefreshBindingLocked answered (render/draw.cpp's census):
+// 0 at once (a resolve's alias, GPU-written, checked this frame) or not at all, 1 linear (RefreshLinearLocked),
+// 2 tiled with clean cards, 3 tiled hashed and the same, 4 tiled hashed and uploaded.
+extern u32 g_refresh_kind;
 inline void BumpTexturePage(u32 page) {
   ++g_texture_page_epochs[TextureEpochBucket(page)];
   ++g_texture_bind_gen;
@@ -297,11 +336,21 @@ extern uint64_t g_layout_epoch;
 extern uint64_t g_depth_epoch;
 TextureBinding BindTextureLocked(u32 texture_va, const TextureFetch &device_fetch, BindEffects *fx = nullptr);
 
+// Port 569 (render/texture_int_rule.h): a host format's number kind (UNORM / SNORM views of 8-, 16- and 4-bit components;
+// Other for the rest), and the stored components (bits 0-3) its view reads data in: all four for a one-component format
+// and, with renut_two_component_swizzle, a two-component one (SwizzleMapping repeats their last), else its own.
+TextureIntHost TextureIntHostOf(plume::RenderFormat format);
+uint32_t TextureDataSources(plume::RenderFormat format);
+
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover; render/draw.cpp): the slot a depth resolve destination is sampled
 // through while its content is a target's image ('mapping': the fetch swizzle as its own views take it), or UINT32_MAX
 // (its own texture); and a destination that goes stops holding anything.
 uint32_t DepthHandOverSlotLocked(HostTexture &dest, const plume::RenderComponentMapping &mapping, BindEffects *fx);
 void DepthHandOverForgetLocked(HostTexture &dest);
+// ssasr-nx (2026-12-01, ssasr_cascade_layers; render/draw.cpp): the slot a bind of 'dest' samples when its slices are
+// in the cascades' array (else UINT32_MAX), and a texture or target going.
+uint32_t CascadeLayersSlotLocked(HostTexture &dest, const plume::RenderComponentMapping &mapping, BindEffects *fx);
+void CascadeLayersForgetTextureLocked(const HostTexture &dest);
 
 // The guest memory a texture's data spans: pages[0]/sizes[0] its base level,
 // pages[1]/sizes[1] its mip chain (a page is 4 KiB of physical memory; a zero
@@ -335,10 +384,19 @@ HostTexture *GetDepthSliceScratchLocked(const HostTexture &like);
 
 // Existing host texture for a guest texture VA, or nullptr.
 HostTexture *FindHostTextureLocked(u32 texture_va);
+// Port 618 (f3-nx, f3_resolve_lock_readback, off): the header addresses of textures a resolve has written, for the game
+// thread's lock check without the renderer's lock (d3d/hooks/resource.cpp: a lock of one reads its texels back first).
+// Lock-free; nothing is noted while the key is off.
+bool ResolveLockReadbackOn();
+void NoteResolvedTextureVa(u32 texture_va);
+bool MaybeResolvedTextureVa(u32 texture_va);
+void ForgetResolvedTextureVa(u32 texture_va);
 // vivapinata-nx (2026-11-11): 't''s texels as stored (no swizzle, no red-blue swap), or kInvalidDescriptor.
 uint32_t RawViewSlotLocked(HostTexture &t);
 
 void ReleaseHostTextureLocked(u32 texture_va);
+// Port 506 (dmc_upload_ring_reclaim): UploadRing::AddChunk's callback when a chunk could not be made (render/textures.cpp).
+void ReclaimUploadMemoryLocked();
 
 // The game freed the guest memory at physical address 'physical' ('size'
 // bytes): the host textures whose data was there go. N&B's level textures are
@@ -351,7 +409,12 @@ void ReleaseHostTextureLocked(u32 texture_va);
 std::string ResolveRemakeReport();
 void ReleaseHostTexturesInMemoryLocked(u32 physical, u32 size);
 
-void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout);
+// pgr4-nx (2026-12-09, the inlining pass): the already-there test inline, the transition out of line.
+void TransitionTextureSlowLocked(HostTexture *texture, plume::RenderTextureLayout layout);
+[[gnu::always_inline]] inline void TransitionTextureLocked(HostTexture *texture, plume::RenderTextureLayout layout) {
+  if (texture && texture->texture && texture->layout != layout)
+    TransitionTextureSlowLocked(texture, layout);
+}
 // banjo-nx (2026-10-19): a layout a texture is only read in (banjo_deko3d_barrier_lean).
 bool ReadOnlyLayout(plume::RenderTextureLayout layout);
 // Port 161 (banjo_deko3d_vertex_texture_barrier): every layout move notes a GPU write; a draw whose vertex shader
@@ -382,6 +445,8 @@ uint32_t ResolveSourceStagingSlotLocked(plume::RenderFormat format, uint32_t wid
 // 'lod_scale' (TextureBinding::lod_scale): a texture with host levels, which
 // are sampled to LOD log2(lod_scale) with linear blending between them.
 uint32_t SamplerSlotLocked(const TextureFetch &device_fetch, RenderScale lod_scale = {});
+// Port 482 (sd_renut_scale_ratio_keys, on): the sampler and viewport caches keyed on a scale code's ratio too.
+bool ScaleRatioKeysOn();
 
 // For the memory report: host textures, and of them the resolve destinations
 // (which the render resolution scales), with the video memory their levels

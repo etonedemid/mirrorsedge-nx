@@ -9,11 +9,29 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>  // fable2-nx (2026-11-24; port 396)
 #include <rex/filesystem/vfs.h>
 #include <rex/logging.h>
 #include <rex/string.h>
 
 #include <rex/filesystem/devices/host_path_entry.h>
+#include <rex/filesystem/guest_path_rules.h>  // port 562
+
+// Port 726 (upstream ReXGlue v0.14.0, its 4b75f4e, "resolve a path through the longest matching mount and link"):
+// a path took the FIRST link (an unordered map: in no set order) and the first device (in mount order) whose name
+// it starts with, letters only, so a device mounted inside another's path ("\\Device\\X" and "\\Device\\X\\DLC",
+// or "\\Device\\Cdrom0" and "\\Device\\Cdrom01") could be shadowed by the shorter one. Now the longest match, at a
+// component boundary (the next character a backslash, the path's end, or a name that ends in \\ or :). Where
+// no two names overlap, the same answer as before. false: the first match by letters, as before.
+REXCVAR_DEFINE_BOOL(vfs_longest_match, true, "Filesystem",
+                    "A guest path resolves through the longest matching link and device name, at a component "
+                    "boundary. false: the first one whose name the path starts with, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+REXCVAR_DEFINE_BOOL(vfs_relative_paths, true, "Filesystem",
+                    "Port 562 (fnv-nx): a path with no drive and no root (\"Fallout - Textures.bsa\") opens from "
+                    "game:\\, the title's current directory, as on the 360. false: such a path finds no device (as "
+                    "before)");
 
 REXCVAR_DEFINE_BOOL(allow_game_relative_writes, false, "Filesystem",
                     "Not useful to non-developers. Allows code to write to paths "
@@ -72,10 +90,44 @@ bool VirtualFileSystem::UnregisterSymbolicLink(const std::string_view path) {
   return true;
 }
 
+namespace {
+// Port 726: the name a path goes through, by vfs_longest_match (false: the first by letters, as std::find_if did).
+bool MountNameMatches(std::string_view path, std::string_view name, bool components) {
+  if (!rex::string::utf8_starts_with_case(path, name)) {
+    return false;
+  }
+  if (!components || name.empty() || path.size() == name.size()) {
+    return true;
+  }
+  const char last = name.back();
+  return last == '\\' || last == ':' || path[name.size()] == '\\';
+}
+template <typename It, typename Name>
+It FindMountName(It first, It last, std::string_view path, Name name) {
+  static const bool longest = REXCVAR_GET(vfs_longest_match);
+  It best = last;
+  size_t best_size = 0;
+  for (It it = first; it != last; ++it) {
+    const std::string_view candidate = name(*it);
+    if (!MountNameMatches(path, candidate, longest)) {
+      continue;
+    }
+    if (!longest) {
+      return it;
+    }
+    if (best == last || candidate.size() > best_size) {
+      best = it;
+      best_size = candidate.size();
+    }
+  }
+  return best;
+}
+const auto kLinkName = [](const auto& s) -> std::string_view { return s.first; };
+const auto kDeviceName = [](const auto& d) -> std::string_view { return d->mount_path(); };
+}  // namespace
+
 bool VirtualFileSystem::FindSymbolicLink(const std::string_view path, std::string& target) {
-  auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-    return rex::string::utf8_starts_with_case(path, s.first);
-  });
+  auto it = FindMountName(symlinks_.cbegin(), symlinks_.cend(), path, kLinkName);  // port 726
   if (it == symlinks_.cend()) {
     return false;
   }
@@ -87,9 +139,7 @@ bool VirtualFileSystem::ResolveSymbolicLink(const std::string_view path, std::st
   result = path;
   bool was_resolved = false;
   while (true) {
-    auto it = std::find_if(symlinks_.cbegin(), symlinks_.cend(), [&](const auto& s) {
-      return rex::string::utf8_starts_with_case(result, s.first);
-    });
+    auto it = FindMountName(symlinks_.cbegin(), symlinks_.cend(), result, kLinkName);  // port 726
     if (it == symlinks_.cend()) {
       break;
     }
@@ -116,9 +166,24 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
   }
 
   // Find the device.
-  auto it = std::find_if(devices_.cbegin(), devices_.cend(), [&](const auto& d) {
-    return rex::string::utf8_starts_with_case(normalized_path, d->mount_path());
-  });
+  auto it = FindMountName(devices_.cbegin(), devices_.cend(), normalized_path, kDeviceName);  // port 726
+  // Port 562 (fnv-nx; rex/filesystem/guest_path_rules.h): a bare relative name, as game:\<name>. Only when no device
+  // takes the path as it is, and only through the game: link SetupVfs made (none: as before).
+  if (it == devices_.cend() && IsBareRelativeGuestPath(normalized_path)) {
+    static const bool relative_on = REXCVAR_GET(vfs_relative_paths);
+    std::string rooted;
+    if (relative_on && ResolveSymbolicLink(std::string("game:\\") + normalized_path, rooted)) {
+      auto rooted_it = FindMountName(devices_.cbegin(), devices_.cend(), rooted, kDeviceName);  // port 726
+      if (rooted_it != devices_.cend()) {
+        static std::atomic<uint32_t> told{0};
+        if (told.fetch_add(1, std::memory_order_relaxed) < 8)
+          REXFS_INFO("VFS: relative '{}' opened as game:\\{} (vfs_relative_paths)", path, normalized_path);
+        normalized_path = std::move(rooted);
+        had_symlink = true;
+        it = rooted_it;
+      }
+    }
+  }
   if (it == devices_.cend()) {
     REXFS_WARN("VFS: '{}' -> [no device]", path);
     // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
@@ -219,6 +284,10 @@ X_STATUS VirtualFileSystem::OpenFile(Entry* root_entry, const std::string_view p
   if (!base_path.empty()) {
     parent_entry = !root_entry ? ResolvePath(base_path) : root_entry->ResolvePath(base_path);
     if (!parent_entry) {
+      // fable2-nx (2026-11-24): a folder that does not resolve (a device not mounted, a stale link) said nothing.
+      static std::atomic<uint32_t> logged{0};
+      if (logged.fetch_add(1, std::memory_order_relaxed) < 32)
+        REXFS_WARN("[io] open '{}': its folder '{}' does not resolve (no device or link for it)", path, base_path);
       *out_action = FileAction::kDoesNotExist;
       return X_STATUS_NO_SUCH_FILE;
     }

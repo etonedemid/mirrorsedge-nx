@@ -15,7 +15,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>  // port 631
 #include <string>
+#include <utility>  // port 631: std::move
 #include <vector>
 
 #include <rex/dbg.h>
@@ -25,6 +27,7 @@
 #include <rex/input/input_system.h>
 #include <rex/input/mnk/mnk_input_driver.h>
 #include <rex/input/nop/nop_input_driver.h>
+#include <rex/input/rumble_shaper.h>  // port 543
 #if REX_PLATFORM_SWITCH
 #include <rex/input/switch/switch_input_driver.h>
 #else
@@ -43,12 +46,24 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
 #endif
 
 REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
+// Port 552 (vivapinata-nx's 714c2232, 2026-12-04; the user there: "there's no multiplayer ... just make it so that all
+// control inputs activate the same profile"): every controller feeds guest user 0 (SharedAssignment,
+// rex/input/device_assignment.h MakeDeviceAssignment), so whichever one presses START is player 1 with the profile. By
+// the Switch's numbering the handheld and No1 both want player 1 and the handheld wins, so a Pro Controller (or a test
+// tool's virtual one) came out as player 2: "You do not have an active gamer profile". Off by default (a multiplayer
+// game would lose its players 2-4); a single-player port turns it on in its own toml. Read once, at start.
+REXCVAR_DEFINE_BOOL(input_single_player, false, "Input",
+                    "Every controller is player 1 (guest user 0, the profile): for single-player games. Their buttons "
+                    "and sticks are merged; users 1-3 report no controller. false: one player per controller, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(input_script, "", "Input",
                       "Test automation: button presses for user 0 as 'seconds:button,...' counted from the first input "
                       "poll (buttons A B X Y START BACK UP DOWN LEFT RIGHT LB RB), each held 0.2 s, or as long as "
                       "'@seconds' after the name says; the sticks pushed all the way with LSUP LSDOWN LSLEFT LSRIGHT "
                       "and RSUP RSDOWN RSLEFT RSRIGHT (e.g. '30:LSUP@2.5'), the triggers pulled all the way with LT RT "
-                      "(e.g. '90:RT@300'). While set, user 0 always has a pad "
+                      "(e.g. '90:RT@300'). A button with '@Nr' is held for N of the game's controller reads from "
+                      "the first at or after its time (at most 2 s): never missed, never carried into the next "
+                      "screen (pgr3-nx). While set, user 0 always has a pad "
                       "connected (works minimized, with no controller)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(input_script_sticks, 0, "Input",
@@ -76,7 +91,98 @@ REXCVAR_DEFINE_STRING(input_script_p4, "", "Input",
 REXCVAR_DEFINE_BOOL(input_rumble, true, "Input",
                     "Controller vibration: the game's own rumble (on by default). false = controllers only get zero "
                     "vibration");
+// Port 543 (wwe2k14-nx v1.0.1, its a79e8407 + 71c3dd35, tuned in 0906b13f; hardened): the Switch driver shapes the two
+// motors into HD bands (rex/input/rumble_shaper.h) on its own thread. Off: the base's rumble path, unchanged.
+REXCVAR_DEFINE_BOOL(input_rumble_shaped, false, "Input",
+                    "wwe2k14-nx (Switch only, a feel not a fix): the game's two motors shaped into HD rumble: a dead "
+                    "zone, a floor/cap/gamma curve, a kick on each rise, a sustain, then a fade so a held rumble goes "
+                    "quiet (only changes are felt), a short release; the heavy motor favours the left hand, the light "
+                    "one the right. Sent from its own thread every 8 ms while a motor is on. The input_rumble_* keys "
+                    "below tune it (their defaults are WWE 2K14's 1.0.1 values). false: the two motors sent as the "
+                    "low and the high band as they are, only on change")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(input_rumble_strength, 100, "Input",
+                     "Port 543 (input_rumble_shaped): Rumble strength, percent (0-100), applied on top of the "
+                     "floor/cap curve");
+REXCVAR_DEFINE_INT32(input_rumble_floor, 10, "Input",
+                     "Port 543 (input_rumble_shaped): Amplitude of the lightest motor value above the gate, "
+                     "percent (light moments: steps, grapples, taunts). Higher = light moments stronger");
+REXCVAR_DEFINE_INT32(input_rumble_cap, 65, "Input",
+                     "Port 543 (input_rumble_shaped): Amplitude of a full motor value, percent (slams, finishers). "
+                     "Higher = big hits stronger");
+REXCVAR_DEFINE_INT32(input_rumble_gamma, 160, "Input",
+                     "Port 543 (input_rumble_shaped): Curve from floor to cap, x100 (100 = straight line; higher = "
+                     "mid values nearer the floor, lighter; lower = mid values nearer the cap, heavier)");
+REXCVAR_DEFINE_INT32(input_rumble_low_hz, 160, "Input",
+                     "Port 543 (input_rumble_shaped): Heavy (left) motor: low-band pitch in Hz when soft (41-626)");
+REXCVAR_DEFINE_INT32(input_rumble_low_hz_hit, 120, "Input",
+                     "Port 543 (input_rumble_shaped): Heavy (left) motor: low-band pitch in Hz at full strength (a "
+                     "deeper thump)");
+REXCVAR_DEFINE_INT32(input_rumble_high_hz, 260, "Input",
+                     "Port 543 (input_rumble_shaped): Light (right) motor: high-band pitch in Hz when soft "
+                     "(82-1252)");
+REXCVAR_DEFINE_INT32(input_rumble_high_hz_hit, 320, "Input",
+                     "Port 543 (input_rumble_shaped): Light (right) motor: high-band pitch in Hz at full strength "
+                     "(brighter)");
+REXCVAR_DEFINE_INT32(input_rumble_blend, 15, "Input",
+                     "Port 543 (input_rumble_shaped): Percent of each motor also played in the other band (heavy "
+                     "adds edge, light adds body)");
+REXCVAR_DEFINE_INT32(input_rumble_other_hand, 70, "Input",
+                     "Port 543 (input_rumble_shaped): Percent of the heavy motor felt in the right hand and the "
+                     "light motor in the left (100 = same in both hands)");
+REXCVAR_DEFINE_INT32(input_rumble_kick, 40, "Input",
+                     "Port 543 (input_rumble_shaped): Extra strength on each rise, percent of the rise (hits and "
+                     "slams land harder; 0 = off)");
+REXCVAR_DEFINE_INT32(input_rumble_kick_ms, 80, "Input",
+                     "Port 543 (input_rumble_shaped): How fast the kick fades, ms (time constant)");
+REXCVAR_DEFINE_INT32(input_rumble_sustain, 60, "Input",
+                     "Port 543 (input_rumble_shaped): Held rumble level relative to a hit, percent (lower = long "
+                     "rumbles buzz less)");
+REXCVAR_DEFINE_INT32(input_rumble_fade_ms, 450, "Input",
+                     "Port 543 (input_rumble_shaped): A held rumble fades after its hit, ms (time constant): "
+                     "constant rumble during play goes quiet and only changes are felt. 0 = no fade");
+REXCVAR_DEFINE_INT32(input_rumble_fade_floor, 0, "Input",
+                     "Port 543 (input_rumble_shaped): Where a held rumble fades to, percent of the sustain level "
+                     "(0 = silent)");
+REXCVAR_DEFINE_INT32(input_rumble_gate, 4, "Input",
+                     "Port 543 (input_rumble_shaped): Dead zone: motor values below this percent are dropped "
+                     "(raise to silence the game's low background rumble)");
+REXCVAR_DEFINE_INT32(input_rumble_release_ms, 30, "Input",
+                     "Port 543 (input_rumble_shaped): Fall time when the game lowers a motor, ms (0 = cut at once)");
+REXCVAR_DEFINE_INT32(input_rumble_hold_ms, 1000, "Input",
+                     "Port 543 (input_rumble_shaped): Let a motor go after this long without the game setting "
+                     "vibration, ms (a stall or a pause that stops the game's pad updates). 0 = hold until "
+                     "changed, as XInput does");
 namespace rex::input {
+
+// Port 543: the input_rumble_* keys as a tuning, every value clamped to its range (the shaper clamps again).
+RumbleTuning RumbleTuningFromCvars() {
+  auto pct = [](int32_t v) { return float(std::clamp(v, 0, 100)) / 100.0f; };
+  auto ms = [](int32_t v) { return float(std::clamp(v, 0, 2000)); };
+  RumbleTuning t;
+  t.strength = pct(REXCVAR_GET(input_rumble_strength));
+  t.low_hz = float(std::clamp(REXCVAR_GET(input_rumble_low_hz), 41, 626));
+  t.low_hz_hit = float(std::clamp(REXCVAR_GET(input_rumble_low_hz_hit), 41, 626));
+  t.high_hz = float(std::clamp(REXCVAR_GET(input_rumble_high_hz), 82, 1252));
+  t.high_hz_hit = float(std::clamp(REXCVAR_GET(input_rumble_high_hz_hit), 82, 1252));
+  t.blend = pct(REXCVAR_GET(input_rumble_blend));
+  t.other_hand = pct(REXCVAR_GET(input_rumble_other_hand));
+  t.kick = pct(REXCVAR_GET(input_rumble_kick));
+  t.kick_ms = ms(REXCVAR_GET(input_rumble_kick_ms));
+  t.sustain = pct(REXCVAR_GET(input_rumble_sustain));
+  t.release_ms = ms(REXCVAR_GET(input_rumble_release_ms));
+  t.fade_ms = ms(REXCVAR_GET(input_rumble_fade_ms));
+  t.fade_floor = pct(REXCVAR_GET(input_rumble_fade_floor));
+  t.gate = float(std::clamp(REXCVAR_GET(input_rumble_gate), 0, 95)) / 100.0f;
+  t.floor = pct(REXCVAR_GET(input_rumble_floor));
+  t.cap = pct(REXCVAR_GET(input_rumble_cap));
+  t.gamma = float(std::clamp(REXCVAR_GET(input_rumble_gamma), 20, 500)) / 100.0f;
+  return t;
+}
+
+uint32_t RumbleHoldMs() {
+  return uint32_t(std::clamp(REXCVAR_GET(input_rumble_hold_ms), 0, 60000));
+}
 
 namespace {
 // blur-nx (2026-11-17, the Renut audit's #27, exact): the device list of a controller call kept per thread, so a call
@@ -338,6 +444,12 @@ struct ScriptedPress {
   // katamari-nx (2026-11-01): a stick pushed all the way (axis 0-3: left x, left y, right x, right y).
   int axis = -1;
   int16_t value = 0;
+  // pgr3-nx (2026-12-01): 'A@2r' holds the press for that many of the game's controller reads (GetState) from the
+  // first read at or after its time, at most 2 s: a press neither missed while the game reads the pad slowly (a
+  // loading screen) nor carried into the next screen by a fast one (a held A accepted by three menus in a row, the
+  // emulated GPU's runs). 0: held for 'hold' seconds, as before. 'seen': the reads that have seen it.
+  int reads = 0;
+  mutable int seen = 0;
 };
 std::vector<ScriptedPress> ParseInputScript(const std::string& text);
 const std::vector<ScriptedPress>& InputScript() {
@@ -387,8 +499,15 @@ std::vector<ScriptedPress> ParseInputScript(const std::string& text) {
       const double seconds = std::atof(item.substr(0, colon).c_str());
       std::string name = item.substr(colon + 1);
       double hold = 0.2;
+      int reads = 0;
       if (const size_t hold_at = name.find('@'); hold_at != std::string::npos) {
-        hold = std::atof(name.substr(hold_at + 1).c_str());
+        const std::string spec = name.substr(hold_at + 1);
+        if (!spec.empty() && (spec.back() == 'r' || spec.back() == 'R')) {  // pgr3-nx: '@Nr', N controller reads
+          reads = std::max(1, std::atoi(spec.c_str()));
+          hold = 2.0;
+        } else {
+          hold = std::atof(spec.c_str());
+        }
         name.resize(hold_at);
       }
       static const std::pair<const char*, uint16_t> kButtons[] = {
@@ -396,7 +515,11 @@ std::vector<ScriptedPress> ParseInputScript(const std::string& text) {
           {"BACK", 0x0020},  {"LB", 0x0100},   {"RB", 0x0200},   {"A", 0x1000},     {"B", 0x2000},
           {"X", 0x4000},     {"Y", 0x8000}};
       for (const auto& [button, bits] : kButtons)
-        if (name == button) out.push_back({seconds, bits, hold});
+        if (name == button) {
+          ScriptedPress press{seconds, bits, hold};
+          press.reads = reads;
+          out.push_back(press);
+        }
       static const struct {
         const char* name;
         int axis;
@@ -449,12 +572,17 @@ void ScriptedSticks(X_INPUT_GAMEPAD& pad) {
   pad.thumb_ry = axes[3];
 }
 // Buttons the script holds now for user 0 (the clock starts at the first poll); culdcept-nx: or user 1's script.
-uint16_t ScriptedButtons(const std::vector<ScriptedPress>& script = InputScript()) {
+// pgr3-nx (2026-12-01): 'read' is true for the game's controller read (GetState), which counts towards an '@Nr' press.
+uint16_t ScriptedButtons(const std::vector<ScriptedPress>& script = InputScript(), bool read = false) {
   const double now = ScriptSeconds();
   uint16_t buttons = 0;
   for (const ScriptedPress& press : script) {
-    if (press.axis < 0 && now >= press.at && now < press.at + press.hold) {
+    if (press.axis < 0 && now >= press.at && now < press.at + press.hold &&
+        (press.reads == 0 || press.seen < press.reads)) {
       buttons |= press.buttons;
+      if (read && press.reads > 0 && ++press.seen == press.reads)
+        REXLOG_INFO("input_script: {:04X} released after {} reads, {:.0f} ms after its time", press.buttons,
+                    press.reads, (now - press.at) * 1000.0);
       static double logged = -1.0;
       if (logged != press.at) {
         logged = press.at;
@@ -562,14 +690,35 @@ static void NoteTick() {
   longest = 0;
 }
 
+// Port 631 (nier-nx c9c10752, 2026-12-08; LoLrD/nier-nx): an app's filter of the controller state the game reads (nier-nx
+// moves its options into the game's own Options menu and takes the buttons there). Called after every successful
+// GetState with the user index and the state, which it may change. None set (the default): nothing, as before.
+namespace {
+std::function<void(uint32_t, X_INPUT_STATE*)>& StateFilter() {
+  static std::function<void(uint32_t, X_INPUT_STATE*)> filter;
+  return filter;
+}
+}  // namespace
+
+void SetStateFilter(std::function<void(uint32_t user_index, X_INPUT_STATE* state)> filter) {
+  StateFilter() = std::move(filter);
+}
+
 X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+  const X_RESULT result = ReadState(user_index, out_state);
+  if (result == X_ERROR_SUCCESS && out_state && StateFilter())  // port 631
+    StateFilter()(user_index, out_state);
+  return result;
+}
+
+X_RESULT InputSystem::ReadState(uint32_t user_index, X_INPUT_STATE* out_state) {
   SCOPE_profile_cpu_f("hid");
   if (user_index == 0) NoteTick();
   // banjo-nx (2026-10-19, input latency): the late input delay (first read after a Swap) and the latency probe.
   rex::latency::BeforeInputRead();
   rex::latency::NoteInputRead();
   if (user_index == 0 && !InputScript().empty()) {  // input_script: only the scripted presses
-    const uint16_t buttons = ScriptedButtons();
+    const uint16_t buttons = ScriptedButtons(InputScript(), true);
     static uint32_t packet = 1;
     static uint16_t last = 0;
     if (buttons != last) {
@@ -591,7 +740,7 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
   }
   if (user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty()) {  // culdcept-nx: _p2-_p4
     if (!ScriptOtherConnected(user_index)) return X_ERROR_DEVICE_NOT_CONNECTED;
-    const uint16_t buttons = ScriptedButtons(InputScriptOther(user_index));
+    const uint16_t buttons = ScriptedButtons(InputScriptOther(user_index), true);
     static uint32_t packets[4] = {1, 1, 1, 1};
     static uint16_t lasts[4] = {};
     if (buttons != lasts[user_index]) {
@@ -698,10 +847,15 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
 X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                    X_INPUT_KEYSTROKE* out_keystroke) {
   SCOPE_profile_cpu_f("hid");
-  if ((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) {
+  // kanelynch-nx (2026-12-06): input_script_p2 (_p3, _p4) give key events too, for their user (Kane & Lynch's co-op:
+  // "press START on a 2nd controller" reads key events from any controller).
+  const bool scripted_other = user_index >= 1 && user_index <= 3 && !InputScriptOther(user_index).empty();
+  if (((user_index == 0 || user_index == 0xFF) && !InputScript().empty()) || scripted_other) {
     // input_script: menus read key events; one down / up event per change of the scripted buttons.
-    static uint16_t reported = 0;
-    const uint16_t buttons = ScriptedButtons();
+    static uint16_t reported_by_user[4] = {};
+    uint16_t& reported = reported_by_user[scripted_other ? user_index : 0];
+    if (scripted_other && !ScriptOtherConnected(user_index)) return X_ERROR_DEVICE_NOT_CONNECTED;
+    const uint16_t buttons = scripted_other ? ScriptedButtons(InputScriptOther(user_index)) : ScriptedButtons();
     const uint16_t changed = uint16_t(buttons ^ reported);
     if (!changed) return X_ERROR_EMPTY;
     static const std::pair<uint16_t, uint16_t> kKeys[] = {
@@ -715,7 +869,7 @@ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
         std::memset(out_keystroke, 0, sizeof(*out_keystroke));
         out_keystroke->virtual_key = virtual_key;
         out_keystroke->flags = (buttons & bit) ? 0x0001 : 0x0002;  // XINPUT_KEYSTROKE_KEYDOWN / KEYUP
-        out_keystroke->user_index = 0;
+        out_keystroke->user_index = static_cast<uint8_t>(scripted_other ? user_index : 0);
       }
       return X_ERROR_SUCCESS;
     }
@@ -788,7 +942,12 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
   // NOP driver (primary in tool mode, fallback otherwise)
   uint8_t nop_index = tool_mode ? 0 : 1;
   input->AddDriver(std::make_unique<nop::NopInputDriver>(nullptr, nop_index));
-  input->SetDeviceAssignment(std::make_unique<SlotAssignment>());
+  // Port 552: input_single_player picks the policy (MakeDeviceAssignment, the one place).
+  const bool single_player = REXCVAR_GET(input_single_player);
+  if (single_player) {
+    REXLOG_INFO("[input] input_single_player: every controller is player 1 (guest user 0); users 1-3 report none");
+  }
+  input->SetDeviceAssignment(MakeDeviceAssignment(single_player));
   return input;
 }
 

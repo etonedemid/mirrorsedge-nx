@@ -216,6 +216,9 @@ using Key = std::tuple<std::string, bool, uint64_t>;
 using namespace vfs_index;
 
 std::filesystem::path HostPathDevice::PathIndex() const {
+  if (!index_override_.empty()) {  // port 542: a DLC package's own file
+    return index_override_;
+  }
   const std::string& configured = REXCVAR_GET(vfs_path_index);
   if (!configured.empty()) {
     return rex::to_path(configured);
@@ -229,7 +232,7 @@ std::filesystem::path HostPathDevice::PathIndex() const {
 }
 
 bool HostPathDevice::ActiveIndex() const {
-  return read_only_ && REXCVAR_GET(vfs_index);
+  return (read_only_ || !index_override_.empty()) && REXCVAR_GET(vfs_index);  // port 542: a DLC package too
 }
 
 namespace {

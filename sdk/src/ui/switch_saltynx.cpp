@@ -31,6 +31,13 @@
 
 #include <cstdio>
 
+// Port 395 (Gears-NX, StevensND/Gears-NX 1.0.0): see SavedMode. This file is in the start-up target (no cvars there:
+// it runs before them), so the switch is a define: -DREX_REVERSENX_SAVED_MODE=0 builds the old behaviour (the system
+// decides at every start until the player picks a mode). A player who saved no mode in ReverseNX-RT gets that anyway.
+#ifndef REX_REVERSENX_SAVED_MODE
+#define REX_REVERSENX_SAVED_MODE 1
+#endif
+
 /*
  * This object is compiled separately (rexglue_switch_startup) and has no fmt, so no cvars and no
  * REXLOG: warnings go to stderr, which on the console ends up in rex_stderr.log.
@@ -223,11 +230,49 @@ BlockFps* AdoptFps(BlockFps* block) {
   return block;
 }
 
+/*
+ * Port 395 (Gears-NX, 2026-11-27): the mode saved with "Save current settings" in the ReverseNX-RT overlay: -1 none
+ * (the system decides), 0 handheld, 1 docked. The overlay only writes that file; reading it at boot is the job of the
+ * plugin SaltyNX injects into the game, which is never injected into us: without this every boot started at "the
+ * system decides", so the game came up docked in the dock even with "Fake Handheld" saved.
+ * File (ReverseNX-RT Overlay/source/main.cpp, writeSave): sdmc:/SaltySD/plugins/ReverseNX-RT/<program ID %016lX>.dat,
+ * 8 bytes: "NXRT", version (2), isDocked, handheld resolution, docked resolution. No file (or anything else): the
+ * system decides, as before. Read once a boot.
+ */
+constexpr int kSavedUnread = -2;
+std::atomic<int> g_saved_mode{kSavedUnread};
+
+int SavedMode() {
+  int mode = g_saved_mode.load(std::memory_order_acquire);
+  if (mode != kSavedUnread) {
+    return mode;
+  }
+  mode = -1;
+  u64 title = 0;
+  if (REX_REVERSENX_SAVED_MODE && R_SUCCEEDED(svcGetInfo(&title, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0))) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "sdmc:/SaltySD/plugins/ReverseNX-RT/%016llX.dat", (unsigned long long)title);
+    if (FILE* file = std::fopen(path, "rb")) {
+      uint8_t data[8] = {};
+      const size_t read = std::fread(data, 1, sizeof(data), file);
+      std::fclose(file);
+      if (read >= 6 && std::memcmp(data, "NXRT", 4) == 0 && data[4] >= 1 && data[5] <= 1) {
+        mode = data[5] ? 1 : 0;
+        std::fprintf(stderr, "[saltynx] Reverse-NX saved mode: %s (%s)\n", mode ? "docked" : "handheld", path);
+      }
+    }
+  }
+  g_saved_mode.store(mode, std::memory_order_release);
+  return mode;
+}
+
 BlockReverseNx* AdoptReverse(BlockReverseNx* reverse) {
   if (reverse && reverse != g_cleaned_reverse) {
     std::memset(reverse, 0, sizeof(*reverse));
     reverse->magic = kMagicReverseNx;
-    reverse->by_default = true;  // the system decides until the player says otherwise
+    const int saved = SavedMode();  // port 395: the overlay's saved mode, if any
+    reverse->by_default = saved < 0;  // the system decides until the player says otherwise
+    reverse->in_base = saved > 0;
     g_cleaned_reverse = reverse;
   }
   return reverse;
@@ -246,6 +291,18 @@ bool ValidBlock(const BlockFps* block) { return block != nullptr && block->magic
  * row until the corresponding field has something, so seeding it as soon as the block exists is
  * what makes the data appear without restarting the game.
  */
+// Port 633 (nier-nx 08bd4c53, from its main 131b5fdd, 2026-12-08): the overlay averages ticks[], and one empty entry (0)
+// made it show "inf" (a fresh block, or a beat before ten presents). Every empty entry gets the value at hand: the
+// measured rate's (1 FPS before one is measured) when the block is seeded, the last frame's at each beat; a zero interval
+// counts as one tick.
+void FillEmptyTicks(BlockFps* block, uint32_t value) {
+  for (unsigned i = 0; i < 10; ++i) {
+    if (block->ticks[i] == 0) {
+      block->ticks[i] = value;
+    }
+  }
+}
+
 void SeedBlock(BlockFps* block) {
   block->plugin_active = true;  // the overlay sets it to false to check that we are still alive
   block->api = kApiVulkan;
@@ -262,14 +319,9 @@ void SeedBlock(BlockFps* block) {
   // The overlay computes its average from ticks[], not from fps_average: with the array at zero it shows
   // "inf". A freshly created block has it at zero, so if a rate has already been measured it is
   // filled in by hand. Beat corrects it with real times as soon as there are two presents.
-  if (g_last_fps != 0 && block->ticks[0] == 0) {
-    // By index, not by reference: the block is packed and ticks[] sits at an odd offset; taking the
-    // address of an element would give an unaligned pointer (-Waddress-of-packed-member).
-    const uint32_t per_frame = uint32_t(armGetSystemTickFreq() / g_last_fps);
-    for (unsigned i = 0; i < 10; ++i) {
-      block->ticks[i] = per_frame;
-    }
-  }
+  // Port 633: every empty entry (by index, not by reference: the block is packed and ticks[] sits at an odd offset), 1
+  // FPS until a rate is measured.
+  FillEmptyTicks(block, uint32_t(armGetSystemTickFreq() / (g_last_fps ? g_last_fps : 1)));
 }
 
 /*
@@ -816,7 +868,9 @@ void Beat(uint32_t width, uint32_t height) {
   const uint64_t now = armGetSystemTick();
   if (g_tick_previous != 0) {
     const uint64_t jump = now - g_tick_previous;
-    block->ticks[g_tick_pos] = uint32_t(jump > 0xFFFFFFFFull ? 0xFFFFFFFFull : jump);
+    const uint32_t ticks = uint32_t(jump > 0xFFFFFFFFull ? 0xFFFFFFFFull : (jump ? jump : 1));  // port 633: never 0
+    block->ticks[g_tick_pos] = ticks;
+    FillEmptyTicks(block, ticks);
     g_tick_pos = (g_tick_pos + 1) % 10;
     ++g_frames;
     block->frame_number = g_frames;
@@ -838,7 +892,9 @@ void Enable(bool enabled) { g_enabled.store(enabled ? 1 : 0, std::memory_order_r
 bool BaseMode(bool real) {
   BlockReverseNx* reverse = g_reverse.load(std::memory_order_acquire);
   if (!reverse) {
-    return real;
+    // Port 395: the block may not be there yet when the window opens; the saved mode already applies.
+    const int saved = SavedMode();
+    return saved < 0 ? real : saved > 0;
   }
   // In Reverse-NX, `pluginActive` means "the game has asked for the mode"; without it its overlay says
   // "Game didn't check any mode!" and does not show the controls.

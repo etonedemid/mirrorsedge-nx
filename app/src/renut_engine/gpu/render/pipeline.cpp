@@ -85,12 +85,21 @@ extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the
 #endif
 #endif
 
+// Port 395 (Gears-NX, 2026-11-27): LoadList reads the file whole (a 7.7 MB list read a byte at a time through
+// istreambuf_iterator held its console start about 1.5 s before the window's first frame).
+REXCVAR_DEFINE_BOOL(renut_pipeline_list_read_whole, true, "Nuts&Bolts/Graphics",
+                    "The pipeline list read in one read (Gears-NX: 1.5 s off a 7.7 MB list's start on the console). "
+                    "false: a byte at a time, as before; the same bytes")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_STRING(renut_pipeline_list, "pipeline_list.bin", "Nuts&Bolts/Graphics",
                       "The pipelines the renderer has built, which it builds ahead of use at the "
                       "next start (delete it to start over)");
 
 namespace renut::gpu {
 
+// pgr4-nx (2026-12-09): see PrebuildEpochLocked (pipeline.h). On a line of its own: the render thread reads it at every
+// fast draw, and the prebuild workers write it; in e113 it shared a line with the pipeline map (g_pipelines).
+alignas(64) std::atomic<uint64_t> g_prebuild_epoch{0};
 namespace {
 
 struct CachedPipeline {
@@ -137,8 +146,8 @@ inline uint64_t PipelineMemoHash(const PipelineKey &key) {
 }
 
 inline uint32_t PipelineMemoSet(uint64_t h) { return uint32_t((h ^ (h >> 31) ^ (h >> 47)) & (kPipelineMemoSets - 1)); }
-// banjo-nx (2026-10-18): bumped each time a prebuild job is done (any thread).
-std::atomic<uint64_t> g_prebuild_epoch{0};
+// banjo-nx (2026-10-18): bumped each time a prebuild job is done (any thread). pgr4-nx (2026-12-09): renut::gpu's
+// g_prebuild_epoch (pipeline.h), out of this namespace, so PrebuildEpochLocked inlines.
 // banjo-nx (2026-10-18), render thread: specialised keys a worker is building, with the generic pipeline their draws
 // take and the g_prebuild_epoch they were last asked at. Until a job is done, a draw of such a key takes the generic
 // pipeline here instead of locking the prebuild queue and searching it again (package 33's first run: hundreds of
@@ -430,7 +439,9 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
 
   // banjo-nx (banjo_gpu_bool_spec): the key's bools as the shaders' specialization constants (banjo_bool_spec.h). One
   // list for every stage: a stage takes the ids it declares (vertex and pixel shader bools have distinct ones).
-  plume::RenderSpecConstant spec[340];  // 256 bools, 900-914, 920-930 and sasrt-nx's 932-945, 950-973
+  // 256 bools, 900-914, 920-930, sasrt-nx's 932-945, 950-973, port 419's 980-984 and ssasr-nx's 1308-1347, 1350-1355,
+  // 1360-1378 and 1389-1395 (2026-11-30; port 461)
+  plume::RenderSpecConstant spec[400];
   uint32_t spec_count = 0;
   for (uint32_t w = 0; w < 8; ++w) {
     for (uint32_t m = key.bool_mask[w]; m; m &= m - 1) {
@@ -508,6 +519,10 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
     if (key.fetch_types[k])
       spec[spec_count++] = plume::RenderSpecConstant(920 + k, key.fetch_types[k]);
   }
+  for (uint32_t k = 0; k < 5; ++k) {  // port 419: fetches 4-8 (port 461: also ssasr_gpu_vfetch_types_hi's)
+    if (key.fetch_types_hi[k])
+      spec[spec_count++] = plume::RenderSpecConstant(980 + k, key.fetch_types_hi[k]);
+  }
   // sasrt-nx (2026-11-08, the third GPU round; render/draw.cpp SasrtSpecWordsOf): the vertex shader's epilogue (932) and
   // memory fetches' byte order (937-939), the pixel shader's 3D fetches (934-936), as the draw has them.
   if (key.vertex_shader) {
@@ -546,6 +561,63 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
       if (ec & 0x80u)
         spec[spec_count++] = plume::RenderSpecConstant(966 + r, ec);
     }
+    // ssasr-nx (2026-11-30, ssasr_gpu_fetch_conversion_hi): fetch constants 8-15 likewise, as 1300 + r (the conversion
+    // word), 1316 + r (the 3D exponent) and 1332 + r (the cube exponent): sasrt_words [20]-[27] (render/draw.cpp).
+    for (uint32_t r = 8; r < 16; ++r) {
+      const uint32_t k = r - 8;
+      const uint32_t field = (key.sasrt_words[20 + k / 2] >> (16 * (k & 1))) & 0xFFFFu;
+      if (field & 0x8000u)
+        spec[spec_count++] = plume::RenderSpecConstant(1300 + r, field);
+      const uint32_t e3 = (key.sasrt_words[24 + k / 4] >> (8 * (k & 3))) & 0xFFu;
+      const uint32_t ec = (key.sasrt_words[26 + k / 4] >> (8 * (k & 3))) & 0xFFu;
+      if (e3 & 0x80u)
+        spec[spec_count++] = plume::RenderSpecConstant(1316 + r, e3);
+      if (ec & 0x80u)
+        spec[spec_count++] = plume::RenderSpecConstant(1332 + r, ec);
+    }
+    // ssasr-nx (2026-11-30, ssasr_gpu_fetch_scale_spec): the scale codes, 4 bits a fetch constant, as 1350-1355
+    // (sasrt_words [28]-[33]: 2D 0-7, 2D 8-15, 3D 0-7, 3D 8-15, cube 0-7, cube 8-15).
+    for (uint32_t i = 0; i < 6; ++i) {
+      if (key.sasrt_words[28 + i])
+        spec[spec_count++] = plume::RenderSpecConstant(1350 + i, key.sasrt_words[28 + i]);
+    }
+    // ssasr-nx (2026-11-30): sasrt_words[34] bit 0 as 1360 (ssasr_gpu_size_roundtrip's off half: the size round trip
+    // kept) and bit 2 as 1378 (ssasr_gpu_pixel_origin_spec: the pixel origin is (0, 0))
+    if (key.sasrt_words[34] & 1u)
+      spec[spec_count++] = plume::RenderSpecConstant(1360, 1);
+    if (key.sasrt_words[34] & 4u)
+      spec[spec_count++] = plume::RenderSpecConstant(1378, 1);
+    // ssasr-nx (2026-12-01, the Sunshine Tour shader work; render/draw.cpp SasrtSpecWordsOf): the stacked layer counts
+    // (1400: [34] bits 8-31), the texel steps' certain sizes (1401: [35] bits 16-31, 2D words; 1402: [7] bits 11-26, 3D
+    // words) and the switches of the size (1404), the GPU's reciprocal (1405) and the preshader (1406): [35] bits 2-4.
+    if (key.sasrt_words[34] >> 8)
+      spec[spec_count++] = plume::RenderSpecConstant(1400, key.sasrt_words[34] >> 8);
+    if (key.sasrt_words[35] >> 16)
+      spec[spec_count++] = plume::RenderSpecConstant(1401, key.sasrt_words[35] >> 16);
+    if ((key.sasrt_words[7] >> 11) & 0xFFFFu)
+      spec[spec_count++] = plume::RenderSpecConstant(1402, (key.sasrt_words[7] >> 11) & 0xFFFFu);
+    for (uint32_t b = 0; b < 6; ++b) {  // 1404-1406, 1407 (ssasr_gpu_sun_verify), 1408 (the preshader's second set),
+                                         // 1409 (ssasr_diag_clamp_census)
+      if (key.sasrt_words[35] & (4u << b))
+        spec[spec_count++] = plume::RenderSpecConstant(1404 + b, 1);
+    }
+  }
+  // ssasr-nx (2026-12-01, ssasr_gpu_flt_max_neg): [35] bit 1 as 1403, for both stages (pass fltneg)
+  if (key.sasrt_words[35] & 2u)
+    spec[spec_count++] = plume::RenderSpecConstant(1403, 1);
+  // ssasr-nx (2026-11-30, the shader census; render/draw.cpp BoundSpecWords): the vertex shader's bound fetches' words
+  // (1361 + k) and the types of bound fetches 9-15 (1380 + k; 4-8 are 980-984, port 461).
+  if (key.vertex_shader) {
+    if (key.sasrt_words[35] & 1u)  // ssasr-nx (2026-11-30, ssasr_gpu_base_index_spec): 1377 (bit 0)
+      spec[spec_count++] = plume::RenderSpecConstant(1377, 1);
+    for (uint32_t k = 0; k < 16; ++k) {
+      if (key.bound_fetch_words[k])
+        spec[spec_count++] = plume::RenderSpecConstant(1361 + k, key.bound_fetch_words[k]);
+    }
+    for (uint32_t k = 5; k < 12; ++k) {  // fetches 9-15 (4-8: port 419's 980-984 above; port 461)
+      if (key.fetch_types_hi[k])
+        spec[spec_count++] = plume::RenderSpecConstant(1384 + k, key.fetch_types_hi[k]);
+    }
   }
   // banjo-nx (banjo_deko3d_early_hoist, 2026-10-18): the main body's first texture region ahead of the early alpha test
   // (constant 907, 1 by default in the GLSL); off: after it, as Renut's shaders have it.
@@ -559,11 +631,28 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // shaders without a discard do not have it and get no define). 2026-10-20: a stencil test that writes nothing (write
   // mask 0, or every op of both faces KEEP: bits 11-19 front, 23-31 back with bit 7) counts as no stencil writes; the
   // early tests only skip the shader for pixels the tests would have dropped after it (no occlusion queries here).
-  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && !(dc & 4u)) {
+  // Port 751 (Project G.E.C.K., its fo3_early_opaque; renut_early_depth_shaders): also where the draw writes depth, for
+  // a listed pixel shader that cannot discard in this draw (render/draw.cpp EarlyDepthBit: sasrt_words[34] bit 5), with
+  // none of the discards the shaders are given here: the alpha test off (alpha_func 8 is ALWAYS + 1; 0, not known, does
+  // not count), no blend skip, no alpha to coverage, no vertex kill on the pixel stage.
+  bool early_listed = (key.sasrt_words[34] & 0x20u) && key.alpha_func == 8 && !key.blend_skip && !key.alpha_to_coverage;
+#if defined(PLUME_DEKO3D)
+  if (early_listed && banjo::renut_gpu::VsKillAndOn() && !key.rectangle_list && !key.point_sprite &&
+      plume::Deko3DShaderWritesVertexKill(inputs.vertex_shader))
+    early_listed = false;
+#endif
+  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && (!(dc & 4u) || early_listed)) {
     const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
     const bool stencil_writes = (dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops;
-    if (!stencil_writes)
+    if (!stencil_writes) {
       spec[spec_count++] = plume::RenderSpecConstant(909, 1);
+      if (dc & 4u) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 8)
+          RGPU_INFO("[renut] depth tested before PS {:016X}, which writes depth (renut_early_depth_shaders; depth "
+                    "control {:08X})", static_cast<const ShaderCacheEntry *>(key.pixel_shader)->hash, dc);
+      }
+    }
   }
   // banjo-nx (2026-10-19, GPU, A/B): the listed pixel shaders compiled with 32 GPRs at most (constant 910).
   // (key.reserved bit 1: the off half of the in-run A/B, banjo_renut_ab_target 16.)
@@ -678,12 +767,21 @@ constexpr char kListMagic[4] = {'R', 'N', 'P', 'L'};
 // vivapinata-nx: 5, fetch_types and tess_kind (banjo_gpu_fetch_spec; a version 4 list is kept the same way).
 // sasrt-nx (2026-11-08): 6, sasrt_words (the third GPU round; a version 5 list is kept the same way).
 // sasrt-nx (2026-11-09): 7, sasrt_words[12]-[19] (the fifth round; a version 6 list is kept the same way).
-constexpr u32 kListVersion = 7;
+// Port 419 (sleeping-dogs-nx): 8, fetch_types_hi[5] (fetches 4-8) and a pad word (a version 7 list is kept the same way).
+// Port 461 (2026-12-01, ssasr-nx's shader-cost batch 1): 9, sasrt_words[20]-[35] (ssasr_gpu_fetch_conversion_hi,
+// ssasr_gpu_fetch_scale_spec, ssasr_gpu_size_roundtrip, ssasr_gpu_pixel_origin_spec, ssasr_gpu_base_index_spec),
+// bound_fetch_words[16] and fetch_types_hi[12] (fetches 4-15; ssasr_gpu_vfetch_*). A version 8 list of port 419's (320
+// bytes) is kept with its fetch_types_hi moved to the new place, a version 7 one the same way as before (the new fields
+// generic until the draws record them again); ssasr-nx's own version 8 lists (472 bytes) have this layout already.
+constexpr u32 kListVersion = 9;
 constexpr u32 kListV3KeySize = 184;  // the key up to output_trim
 constexpr u32 kListV4KeySize = 192;  // the key up to reserved
 constexpr u32 kListV5KeySize = 216;  // the key up to fetch_pad
 constexpr u32 kListV6KeySize = 264;  // twelve sasrt_words
-static_assert(sizeof(PipelineKey) == kListV5KeySize + 80, "the version 7 key: version 5's and twenty words");
+constexpr u32 kListV7KeySize = 296;  // twenty sasrt_words
+constexpr u32 kListV8KeySize = 320;  // port 419: fetch_types_hi[5] and a pad word after twenty sasrt_words
+constexpr u32 kListV8FetchTypesHi = kListV7KeySize;  // where port 419's version 8 key had fetch_types_hi
+static_assert(sizeof(PipelineKey) == kListV7KeySize + 176, "version 9 adds forty-four words at the key's end");
 
 struct ListHeader {
   char magic[4];
@@ -782,6 +880,14 @@ bool FetchSpecialised(const PipelineKey &key) {
     if (w)
       return true;
   }
+  for (const uint32_t w : key.fetch_types_hi) {  // ssasr-nx (2026-11-30)
+    if (w)
+      return true;
+  }
+  for (const uint32_t w : key.bound_fetch_words) {  // ssasr-nx (2026-11-30)
+    if (w)
+      return true;
+  }
   return false;
 }
 
@@ -867,6 +973,7 @@ bool DecodeRecord(const char *data, size_t size, Job &job) {
     job.key.fetch_pad = 0;
   if (!banjo::renut_gpu::FetchSpecOn()) {
     std::memset(job.key.fetch_types, 0, sizeof(job.key.fetch_types));
+    std::memset(job.key.fetch_types_hi, 0, sizeof(job.key.fetch_types_hi));  // port 419
     job.key.tess_kind = 0;
   }
   {  // sasrt-nx (2026-11-08, the third round): a listed key's words of items now off
@@ -1041,7 +1148,19 @@ std::vector<std::unique_ptr<Job>> LoadList() {
   std::ifstream in(path, std::ios::binary);
   if (!in)
     return jobs;
-  const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  std::vector<char> bytes;
+  if (REXCVAR_GET(renut_pipeline_list_read_whole)) {  // port 395 (Gears-NX): one read
+    in.seekg(0, std::ios::end);
+    const std::streamoff length = in.tellg();
+    in.seekg(0, std::ios::beg);
+    if (length > 0) {
+      bytes.resize(size_t(length));
+      if (!in.read(bytes.data(), std::streamsize(bytes.size())))
+        bytes.resize(size_t(std::max<std::streamsize>(in.gcount(), 0)));  // (a short read: what came, as before)
+    }
+  } else {
+    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
   in.close();
   ListHeader header{};
   if (bytes.size() >= sizeof(header))
@@ -1059,8 +1178,13 @@ std::vector<std::unique_ptr<Job>> LoadList() {
                            : header.version == 4 && header.key_size == kListV4KeySize ? kListV4KeySize
                            : header.version == 5 && header.key_size == kListV5KeySize ? kListV5KeySize
                            : header.version == 6 && header.key_size == kListV6KeySize ? kListV6KeySize
+                           : header.version == 7 && header.key_size == kListV7KeySize ? kListV7KeySize  // port 419
+                           : header.version == 8 && header.key_size == kListV8KeySize ? kListV8KeySize  // port 461
+                           // port 461: ssasr-nx's own version 8 (this key's layout already): kept whole
+                           : header.version == 8 && header.key_size == sizeof(PipelineKey) ? u32(sizeof(PipelineKey))
                                                                                      : 0;
-  const bool v3 = old_key_size != 0;  // an older list to convert (version 3, 4, 5 or 6)
+  const bool v3 = old_key_size != 0;  // an older list to convert (version 3, 4, 5, 6, 7 or 8)
+  const bool v8_419 = header_ok && header.version == 8 && header.key_size == kListV8KeySize;  // port 461
   if (!valid && !v3) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
@@ -1090,6 +1214,10 @@ std::vector<std::unique_ptr<Job>> LoadList() {
         break;
       record.assign(data, data + old_key_size);
       record.resize(sizeof(PipelineKey), 0);
+      if (v8_419) {  // port 461: port 419's fetch_types_hi[5] (and its pad) moved to the key's field, the place zeroed
+        std::memcpy(record.data() + offsetof(PipelineKey, fetch_types_hi), data + kListV8FetchTypesHi, 5 * sizeof(u32));
+        std::memset(record.data() + kListV8FetchTypesHi, 0, kListV8KeySize - kListV8FetchTypesHi);
+      }
       record.insert(record.end(), data + old_key_size, data + size);
       data = record.data();
       data_size = u32(record.size());
@@ -1357,6 +1485,14 @@ bool Specialised(const PipelineKey &key) {
     if (w)
       return true;
   }
+  for (const uint32_t w : key.bound_fetch_words) {  // ssasr-nx (2026-11-30)
+    if (w)
+      return true;
+  }
+  for (const uint32_t w : key.fetch_types_hi) {
+    if (w)
+      return true;
+  }
   for (const uint32_t w : key.bool_mask) {
     if (w)
       return true;
@@ -1366,6 +1502,50 @@ bool Specialised(const PipelineKey &key) {
 
 // Render thread: specialised keys whose build failed (they draw with the generic pipeline).
 std::unordered_set<uint64_t> g_spec_failed;
+
+// Port 445 (2026-11-30; the user: "Try and optimise 1-5 on the list a little more"): port 419 gave a draw with more than
+// four bound vertex fetches a key of its own (fetch_types_hi), so until that variant is built (a prebuild worker; on
+// the console a compile unless the DKSH cache has it) its draws took the plain generic pipeline, although the
+// four-slot pipeline they drew with before port 419 (the same key with fetch_types_hi 0: fetches 4-8 decoded by the
+// generic switch) was often built already, or prebuilt from a version 7 list. With the key, that one is taken while
+// the nine-slot variant builds, or for good when its build failed. Exact: a specialisation; the same decode either way.
+// Never a build of its own: only a pipeline already built (or a prebuilt job already done) is taken.
+REXCVAR_DEFINE_BOOL(renut_fetch_spec_hi_fallback, true, "Renut",
+                    "While a pipeline specialised for fetches 4-8 (renut_fetch_spec_slots) builds, its draws take the "
+                    "four-slot pipeline of the same key when that one is built already (as before port 419), not the "
+                    "plain generic one; never builds one for it. false: the plain generic one")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+uint64_t g_fetch_hi_fallback_draws = 0;  // port 445: lookups answered with the four-slot pipeline (the log's count)
+
+// Port 445: the pipeline for 'key' when it is built already: in g_pipelines, or a prebuild job already done (moved
+// into g_pipelines here, as SpecialisedPipeline's Ready would). Nothing queued, nothing waited for. Render thread.
+plume::RenderPipeline *BuiltPipelineNoQueue(const PipelineKey &key, uint64_t hash) {
+  if (auto it = g_pipelines.find(hash); it != g_pipelines.end()) {
+    for (auto &cached : it->second) {
+      if (std::memcmp(&cached.key, &key, sizeof(key)) == 0)  // (KeyEqual is defined below)
+        return cached.pipeline.get();  // (null: its build failed)
+    }
+  }
+  std::unique_ptr<plume::RenderPipeline> done;
+  {
+    std::lock_guard lock(g_prebuild.mutex);
+    auto it = g_prebuild.by_hash.find(hash);
+    if (it == g_prebuild.by_hash.end())
+      return nullptr;
+    for (Job *j : it->second) {
+      if (std::memcmp(&j->key, &key, sizeof(key)) != 0)
+        continue;
+      if (j->stage == Job::Stage::Done && j->pipeline)
+        done = std::move(j->pipeline);
+      break;
+    }
+  }
+  if (!done)
+    return nullptr;
+  auto &bucket = g_pipelines[hash];
+  bucket.push_back({key, std::move(done)});
+  return bucket.back().pipeline.get();
+}
 
 // The listed pipeline for the key, when the list has it: built by a worker
 // (waited for when one is building it), or nullptr with 'claimed' set when no
@@ -1494,7 +1674,6 @@ uint64_t PipelineLookupsLocked() { return g_pipeline_lookups; }
 // banjo-nx (2026-10-27, render thread night): relaxed, not acquire: read at every fast draw (an LDAR each), and a late
 // view of a new epoch only keeps a draw on the pipeline it had (the generic one) a little longer; GetPipelineLocked's own
 // lock orders the cache it reads once the epoch is seen.
-uint64_t PrebuildEpochLocked() { return g_prebuild_epoch.load(std::memory_order_relaxed); }
 
 // banjo-nx (2026-10-28, per-draw night): see render/pipeline.h.
 bool g_last_lookup_provisional = false;
@@ -1588,17 +1767,45 @@ static plume::RenderPipeline *GetPipelineSlow(const PipelineKey &key, const Pipe
     }
     if (state == SpecState::Failed)
       g_spec_failed.insert(hash);
+    // Port 445 (renut_fetch_spec_hi_fallback): the four-slot pipeline of this key, when built already.
+    static const bool hi_fallback = REXCVAR_GET(renut_fetch_spec_hi_fallback);
+    if (hi_fallback) {
+      PipelineKey four = key;
+      std::memset(four.fetch_types_hi, 0, sizeof(four.fetch_types_hi));
+      if (std::memcmp(&four, &key, sizeof(key)) != 0) {
+        if (plume::RenderPipeline *built = BuiltPipelineNoQueue(four, HashKey(four))) {
+          banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kGeneric);
+          const uint64_t n = ++g_fetch_hi_fallback_draws;
+          if ((n & (n - 1)) == 0 || (n & 0xFFFFu) == 0)
+            RGPU_INFO("[renut] renut_fetch_spec_hi_fallback: {} lookups took the four-slot pipeline while their "
+                      "nine-slot one builds (or failed)", n);
+          if (state == SpecState::Pending) {
+            SpecPending &p = g_spec_pending[hash];
+            p.key = key;
+            p.epoch = epoch;
+            p.generic = built;
+            kind = 1;
+            memo_epoch = epoch;
+          } else {
+            kind = 2;  // failed: the four-slot one from now on
+          }
+          return built;
+        }
+      }
+    }
     banjo::renut_gpu::CountBoolSpec(banjo::renut_gpu::BoolSpecEvent::kGeneric);
     PipelineKey generic = key;
     std::memset(generic.bool_mask, 0, sizeof(generic.bool_mask));
     std::memset(generic.bool_values, 0, sizeof(generic.bool_values));
     generic.alpha_func = 0;  // banjo-nx (banjo_deko3d_alpha_spec): the function read at run time
     std::memset(generic.fetch_types, 0, sizeof(generic.fetch_types));  // banjo-nx (banjo_gpu_fetch_spec)
+    std::memset(generic.fetch_types_hi, 0, sizeof(generic.fetch_types_hi));  // port 419
     generic.tess_kind = 0;
     generic.fetch_pad = 0;  // port 44 (sasrt_gpu_plain_fetches)
     std::memset(generic.sasrt_words, 0, sizeof(generic.sasrt_words));  // sasrt-nx (2026-11-08, the third round)
     if (const uint32_t kept7 = AsuraGenericKeptWord7())  // asura-nx: keep 990 clamp7e3 & 927 fixed16
       generic.sasrt_words[7] = key.sasrt_words[7] & kept7;
+    std::memset(generic.bound_fetch_words, 0, sizeof(generic.bound_fetch_words));  // ssasr-nx (2026-11-30)
     plume::RenderPipeline *pipeline = GetPipelineLocked(generic, inputs);
     if (state == SpecState::Pending) {
       SpecPending &p = g_spec_pending[hash];

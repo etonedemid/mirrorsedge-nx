@@ -121,6 +121,26 @@ static volatile int g_rex_stderr_to_file;
 static int g_rex_stderr_fd = -1;
 static int g_rex_stderr_failed;
 
+/*
+ * Port 527 (mw3-nx v1.0.1, its switch_crash_hooks.c; hardened): the keep buffer and the file under a lock of their own.
+ * The comment on RexStderrKeep said every write comes under stderr's lock: fprintf's do (newlib locks the FILE), but a
+ * write() to stderr's descriptor reaches RexStderrWrite with no lock, so two threads could move the kept bytes at once
+ * and the count could pass REX_STDERR_KEEP (a memcpy past the buffer). RexSwitchStderrToFile took stderr's FILE lock;
+ * now it and every write take this recursive one (recursive: a write made while one is in progress, from the same
+ * thread, cannot deadlock). REX_STDERR_OWN_LOCK=0 at build time: stderr's FILE lock as before.
+ */
+#ifndef REX_STDERR_OWN_LOCK
+#define REX_STDERR_OWN_LOCK 1
+#endif
+#if REX_STDERR_OWN_LOCK
+static RMutex g_rex_stderr_lock;  /* zero is unlocked (libnx's rmutexInit) */
+#define REX_STDERR_LOCK() rmutexLock(&g_rex_stderr_lock)
+#define REX_STDERR_UNLOCK() rmutexUnlock(&g_rex_stderr_lock)
+#else
+#define REX_STDERR_LOCK() ((void)0)
+#define REX_STDERR_UNLOCK() ((void)0)
+#endif
+
 static int RexStderrFile(void) {
     if (g_rex_stderr_fd < 0 && !g_rex_stderr_failed) {
         char path[FS_MAX_PATH];
@@ -139,8 +159,9 @@ static int RexStderrFile(void) {
     return g_rex_stderr_fd;
 }
 
-/* The bytes kept: the last REX_STDERR_KEEP written (called under stderr's lock, as every write is). */
+/* The bytes kept: the last REX_STDERR_KEEP written (called under g_rex_stderr_lock, port 527). */
 static void RexStderrKeep(const char* ptr, size_t len) {
+    if (g_rex_stderr_kept > REX_STDERR_KEEP) g_rex_stderr_kept = REX_STDERR_KEEP;  /* port 527: never past the end */
     if (len >= REX_STDERR_KEEP) {
         memcpy(g_rex_stderr_keep, ptr + len - REX_STDERR_KEEP, REX_STDERR_KEEP);
         g_rex_stderr_kept = REX_STDERR_KEEP;
@@ -158,24 +179,39 @@ static void RexStderrKeep(const char* ptr, size_t len) {
 static ssize_t RexStderrWrite(struct _reent* r, void* fd, const char* ptr, size_t len) {
     (void)r;
     (void)fd;
+    REX_STDERR_LOCK();
     if (!g_rex_stderr_to_file) {
         RexStderrKeep(ptr, len);
+        REX_STDERR_UNLOCK();
         return (ssize_t)len;
     }
     const int file = RexStderrFile();
-    if (file < 0) return (ssize_t)len;
-    return write(file, ptr, len);
+    const ssize_t written = file < 0 ? (ssize_t)len : write(file, ptr, len);
+    REX_STDERR_UNLOCK();
+    return written;
 }
 
 /* sdk/src/core/logging.cpp, once the log levels are known: on (1) when anything is logged. */
 void RexSwitchStderrToFile(int on) {
     if (!on || g_rex_stderr_to_file) return;
+#if REX_STDERR_OWN_LOCK
+    REX_STDERR_LOCK();
+    if (g_rex_stderr_to_file) {  /* another thread turned it on meanwhile */
+        REX_STDERR_UNLOCK();
+        return;
+    }
+#else
     flockfile(stderr);
+#endif
     g_rex_stderr_to_file = 1;
     const int file = RexStderrFile();
     if (file >= 0 && g_rex_stderr_kept) write(file, g_rex_stderr_keep, g_rex_stderr_kept);
     g_rex_stderr_kept = 0;
+#if REX_STDERR_OWN_LOCK
+    REX_STDERR_UNLOCK();
+#else
     funlockfile(stderr);
+#endif
 }
 
 /* For the crash report: what stderr saw while it was kept in memory (NULL when it goes to rex_stderr.log). Read

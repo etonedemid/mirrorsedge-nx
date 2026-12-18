@@ -80,6 +80,17 @@ extern "C" int RexSwitchEnsureForwarderNpdm(void);
 // (OnShutdown: the renderer stops its threads, waits for the GPU's queued work and saves its caches' last batch) on a
 // thread of its own, waited for at most 3 s, before the hard exit. The close is held until then (appletLockExit after
 // the config is read; Horizon still ends the process 15 s after the request). Off: the hard exit at once, as before.
+// Port 559 (me2a-nx): the entry XEX looked for in the game's file system too (a stand-in such as default.xex.lz4b).
+REXCVAR_DEFINE_BOOL(entry_xex_check_vfs, true, "Kernel",
+                    "At start, default.xex is found when the game's file system has it (an installer's stand-in, such as "
+                    "default.xex.lz4b, loads as the game reads it). false: only the plain file in game_data_root, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 565 (fnv-nx, CypherNoodle/FNV-NX at e9e53ce, its rex_app.cpp): the paths were taken from the keys before the
+// config file was loaded, so a game_data_root or update_data_root set in the toml did nothing.
+REXCVAR_DEFINE_BOOL(config_toml_data_roots, true, "Kernel",
+                    "A game_data_root or update_data_root set in the config file is used (the command line's and the "
+                    "application's own are read before the file is). false: the file's two are ignored, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_switch_close_shutdown, false, "GPU",
                     "Switch: closing from HOME runs the app's shutdown (at most 3 s: GPU work finished, caches "
                     "saved) before the process ends")
@@ -130,22 +141,38 @@ system::AchievementManager& ReXApp::achievements() const {
   return runtime_->kernel_state()->achievements();
 }
 
+// prototype-nx (2026-11-28): the start's stages in boot.txt beside the NRO (windowed_app_main_switch.cpp RexBootMark).
+#if REX_PLATFORM_SWITCH
+extern "C" void RexBootMark(const char* stage);
+extern "C" void RexBootMarksDecideNow(void);  // windowed_app_main_switch.cpp: writes or drops the marks kept so far, by renut_boot_marks
+#define REX_BOOT_MARK(s) RexBootMark(s)
+#else
+#define REX_BOOT_MARK(s) ((void)0)
+#endif
+
 bool ReXApp::OnInitialize() {
+  REX_BOOT_MARK("SetupEnvironment");
   if (!SetupEnvironment())
     return false;
+  REX_BOOT_MARK("SetupPresentation");
   if (!SetupPresentation())
     return false;
 
+  REX_BOOT_MARK("OnFinalizePaths");
   auto paths = OnFinalizePaths(resolved_defaults_, MakeResumeCallback());
   if (!paths) {
     // Async: consumer will invoke resume when ready. OnInitialize returns
     // true so the event loop keeps pumping (wizard dialogs render).
+    REX_BOOT_MARK("paths pending (async)");
     return true;
   }
 
+  REX_BOOT_MARK("ConstructRuntime");
   if (!ConstructRuntime(*paths))
     return false;
+  REX_BOOT_MARK("LaunchModule");
   LaunchModule();
+  REX_BOOT_MARK("LaunchModule returned");
   return true;
 }
 
@@ -212,6 +239,26 @@ bool ReXApp::SetupEnvironment() {
     rex::cvar::LoadConfigString(built_in, "built-in defaults");
   if (std::filesystem::exists(config_path_))
     rex::cvar::LoadConfig(config_path_);
+#if REX_PLATFORM_SWITCH
+  RexBootMarksDecideNow();  // port 682: the key as the toml sets it (main ran before the toml was loaded)
+#endif
+  // Port 565 (fnv-nx; config_toml_data_roots): a data root the config changed (only then: the command line's, or what
+  // OnConfigurePaths made of it, stays otherwise) replaces the one taken above.
+  std::string toml_roots_said;
+  if (REXCVAR_GET(config_toml_data_roots)) {
+    const std::string game_after = REXCVAR_GET(game_data_root);
+    if (!game_after.empty() && game_after != game_data_cvar) {
+      game_data_root_ = game_after;
+      resolved_defaults_.game_data_root = game_data_root_;
+      toml_roots_said += " game_data_root=" + game_after;
+    }
+    const std::string update_after = REXCVAR_GET(update_data_root);
+    if (!update_after.empty() && update_after != update_data_cvar) {
+      update_data_root_ = update_after;
+      resolved_defaults_.update_data_root = update_data_root_;
+      toml_roots_said += " update_data_root=" + update_after;
+    }
+  }
   OnPostConfig();
 #if REX_PLATFORM_SWITCH
   // banjo-nx (2026-10-27): the four-core mode's keys as the toml sets them (main read them before the toml was loaded:
@@ -226,6 +273,15 @@ bool ReXApp::SetupEnvironment() {
 
   // Late-phase logging
   std::string log_file_cvar = REXCVAR_GET(log_file);
+#if REX_PLATFORM_SWITCH
+  {
+    std::error_code boot_ec;
+    const std::string line =
+        fmt::format("config '{}' exists {} | log_level '{}' log_file '{}'", config_path_.string(),
+                    std::filesystem::exists(config_path_, boot_ec), REXCVAR_GET(log_level), log_file_cvar);
+    REX_BOOT_MARK(line.c_str());
+  }
+#endif
   std::string log_level_str = REXCVAR_GET(log_level);
   if (REXCVAR_GET(log_verbose) && log_level_str == "info")
     log_level_str = "trace";
@@ -251,6 +307,8 @@ bool ReXApp::SetupEnvironment() {
     REXLOG_ERROR("CONFIG NOT LOADED (every setting in it ignored): {}", rex::cvar::LastConfigError());
   else if (std::filesystem::exists(config_path_))
     REXLOG_INFO("Loaded config: {}", config_path_.string());
+  if (!toml_roots_said.empty())  // port 565
+    REXLOG_INFO("Data roots from the config file (config_toml_data_roots):{}", toml_roots_said);
   else
     REXLOG_INFO("No config file at {}: defaults", config_path_.string());
 
@@ -321,7 +379,9 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     runtime_->set_imgui_drawer(imgui_drawer_.get());
   }
 
+  REX_BOOT_MARK("runtime Setup");
   auto status = runtime_->Setup(ppc_info_, std::move(config_));
+  REX_BOOT_MARK(XFAILED(status) ? "runtime Setup failed" : "runtime Setup done");
   if (XFAILED(status)) {
     REXLOG_ERROR("Runtime setup failed: {:08X}", status);
     return false;
@@ -371,7 +431,20 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
     std::string host_tail{tail};
     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
     auto xex_host = paths.game_data_root / host_tail;
-    if (!std::filesystem::is_regular_file(xex_host)) {
+    // Port 559 (me2a-nx v1.0.2, JohnJames29/ME2A-NX's source of 2026-12-04): the game's file system answers too, as
+    // LoadXexImage below reads the image through it: an installer's stand-in (default.xex.lz4b, rex/filesystem/
+    // lz4_blocks.h) loads, but the host file alone was looked for and the start stopped here. entry_xex_check_vfs false:
+    // the host file only, as before.
+    std::error_code xex_ec;
+    bool found = std::filesystem::is_regular_file(xex_host, xex_ec);
+    if (!found && REXCVAR_GET(entry_xex_check_vfs) && runtime_ && runtime_->file_system()) {
+      found = runtime_->file_system()->ResolvePath(xex_image) != nullptr;
+      if (found) {
+        REXLOG_INFO("Entrypoint XEX {}: no {} on the host, the game's file system has it (a stand-in)", xex_image,
+                    xex_host.string());
+      }
+    }
+    if (!found) {
       auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
       REXLOG_ERROR("{}", msg);
       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);

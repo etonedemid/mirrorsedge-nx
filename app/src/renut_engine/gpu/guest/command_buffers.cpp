@@ -47,6 +47,7 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/gpu/render/draw.h"  // banjo-nx (2026-10-20): ChainHint
+#include "renut_engine/gpu/render/stream_cache_math.h"  // port 536: AppendUnseenCapped (tested)
 #include "renut_engine/gpu/guest/resources.h"  // banjo-nx (2026-10-23): PrefetchShaderLocked
 #include "renut_engine/gpu/render/texture_layout.h"  // banjo-nx (2026-10-27): the slots' extents (GetTextureDataSizes)
 #include "renut_engine/gpu/render/textures.h"  // banjo-nx (2026-10-28): TextureFrameLocked (the packet census's frames)
@@ -60,6 +61,15 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 // that changed since the device's previous op (the op's 'changed', which the replay relies on as well). Exact:
 // set_words only accumulates, and a chunk that did not change still differs from the Begin image where it did at the
 // previous op, already noted; a buffer's first op scans everything.
+// Port 557 (watchdogs-nx's renut-disrupt-renderer.patch, 2026-12-03; from Vasin228/jc2nx p032): a command buffer's first
+// op records every chunk and field whatever the compare finds (op.plain_dirty, op.fields, NoteSetWordsOf), so its compare
+// only brought the shadow up to the device: the shadow copied whole instead, with no compare and no mixed-field scan.
+// The same state recorded; the shadow is also whole after a first op whose setters marked only some chunks (before,
+// the unmarked ones could stay behind and be recorded again by a later op, the same values). Not in the census.
+REXCVAR_DEFINE_BOOL(renut_first_op_copy, true, "Banjo/Enhancements",
+                    "A command buffer's first recorded op copies the device's state chunks into its shadow whole instead "
+                    "of comparing them (that op records every chunk anyway). Exact. false: compared, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // blur-nx (2026-11-17, the 24-hour run): the record mutex as a spin-then-yield lock (RecordMutex below).
 REXCVAR_DEFINE_BOOL(blur_renut_record_spin, true, "Banjo/Enhancements",
                     "The command buffers' record mutex (every recorded op's NewOp when its memo misses, BeginCommandBuffer, "
@@ -339,6 +349,15 @@ static_assert(kFetchBegin % kChunkBytes == 0 && kChainFirstFetchChunk + kFetchCh
 // banjo-nx (2026-10-26): as shifts (a loop over the chunks before): the fetch constants' up by 18, the tail's from 30.
 static_assert(kFetchChunks == 12 && kChainFirstFetchChunk == 18 && kChainHeadChunks == 30 &&
               kChainHeadChunks + kPlainChunks - kFetchChunks <= 128);
+// sasrt-nx (2026-12-03): the plain chunks holding the vertex fetch constants 64-95 (render/draw.h kSasrtKickFetchFirst:
+// chunks 8-11), for NewOp's kick ranges.
+constexpr u32 kSasrtVertexFetchFirstChunk = kSasrtKickFetchFirst * 8 / kChunkBytes;
+constexpr u32 kSasrtVertexFetchLastChunk = (kSasrtKickFetchFirst + kSasrtKickFetchSlots) * 8 / kChunkBytes - 1;
+constexpr uint64_t kSasrtVertexFetchChunks =
+    ((uint64_t(1) << (kSasrtVertexFetchLastChunk + 1)) - 1) & ~((uint64_t(1) << kSasrtVertexFetchFirstChunk) - 1);
+static_assert(kSasrtVertexFetchFirstChunk == 8 && kSasrtVertexFetchLastChunk == 11 &&
+              kSasrtVertexFetchLastChunk < kFetchChunks);
+constexpr size_t kSasrtRecordingRangesMax = 16384;  // port 536: a recording's ranges at most (8 bytes each)
 void PlainToChain(uint64_t plain, uint64_t out[2]) {
   const uint64_t tail = plain >> kFetchChunks;
   out[0] = (plain & ((uint64_t(1) << kFetchChunks) - 1)) << kChainFirstFetchChunk | tail << kChainHeadChunks;
@@ -606,7 +625,11 @@ struct HostCommandBuffer {
     sort_pairs.clear();
     sort_state.store(0, std::memory_order_relaxed);
     stack_headers.clear();
+    sasrt_kick_ranges.clear();
   }
+  // sasrt-nx (2026-12-03, render/draw.h SasrtKickFetchRanges): the recorded draws' vertex fetch ranges, noted for the
+  // kick's copies at each run of this recording (written by the recording thread, read at runs after its End).
+  std::vector<std::pair<u32, u32>> sasrt_kick_ranges;
 };
 std::atomic<uint64_t> g_recording_ids{0};
 
@@ -902,6 +925,8 @@ void SyncPendingCount() {
 }
 
 u32 RecordingBuffer(u32 device_va) {
+  if constexpr (d3d::kDeviceOffsetCommandBuffer == 0)  // port 761: a D3D that records no command buffers
+    return 0;
   const auto *word = GuestPtr<const be_u32>(device_va + d3d::kDeviceOffsetCommandBuffer);
   return word ? u32(*word) : 0u;
 }
@@ -1043,7 +1068,10 @@ uint64_t ChangedChunks(const u8 *device, u8 *shadow) {
 // renut-ultimate (2026-11-20, port 196): TFU-nx (2026-11-11): XDK 2.0.6534's is 12,712 bytes (0x31A8, as N&B's base):
 // 40 bytes. S4ep1-nx (2026-11-14): XDK 2.0.11626's is 12,888 bytes (0x3258): 24 bytes, one vector and one word.
 // TakeLastChunk takes any of the three (a port at another XDK changes d3d.h's snapshot size, not this).
-static_assert(kLastChunkBytes == 24 || kLastChunkBytes == 32 || kLastChunkBytes == 40, "TakeLastChunk's loads");
+// Port 748 (blacklight_reswitch, 2026-11-27): XDK 2.0.7978's is 12,720 bytes (0x31B0), as N&B's title update 3: 48 bytes,
+// three vectors.
+static_assert(kLastChunkBytes == 24 || kLastChunkBytes == 32 || kLastChunkBytes == 40 || kLastChunkBytes == 48,
+              "TakeLastChunk's loads");
 inline uint64_t TakeChunk(const u8 *device, u8 *shadow) {
 #if defined(__aarch64__)
   const uint8x16_t a0 = vld1q_u8(device), a1 = vld1q_u8(device + 16);
@@ -1085,6 +1113,12 @@ inline uint64_t TakeLastChunk(const u8 *device, u8 *shadow) {
       std::memcpy(&y, shadow + 32, 8);
       std::memcpy(shadow + 32, &x, 8);
       return uint64_t((vmaxvq_u8(vorrq_u8(d0, d1)) != 0) | (x != y));
+    }
+    if constexpr (kLastChunkBytes == 48) {  // port 748
+      const uint8x16_t a2 = vld1q_u8(device + 32);
+      const uint8x16_t d2 = veorq_u8(a2, vld1q_u8(shadow + 32));
+      vst1q_u8(shadow + 32, a2);
+      return vmaxvq_u8(vorrq_u8(vorrq_u8(d0, d1), d2)) != 0;
     }
     return vmaxvq_u8(vorrq_u8(d0, d1)) != 0;
   }
@@ -1251,6 +1285,7 @@ void NoteUnmarked(const u8 *device, const u8 *shadow, uint64_t chunks, OpKind ki
   }
   if (!verify && native::g_tags_apart) {
     native::g_tags_apart = false;
+    native::SyncSetterHot();  // pgr4-nx (2026-12-11, A/B 610)
     RGPU_ERROR("Recording from marks: a device chunk changed without a mark; the setters' tags go into the devices again "
                "from now on (banjo_renut_tags_apart)");
     return;
@@ -2497,6 +2532,15 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
                           banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 21;
   set.primed = tracked;
   uint64_t changed;
+  u32 fields;
+  // Port 557 (renut_first_op_copy): a buffer's first op records everything (below): the shadow copied whole.
+  static const bool first_op_copy = REXCVAR_GET(renut_first_op_copy);
+  const bool first_copied = first && first_op_copy;
+  if (first_copied) {
+    CopyChunks(bytes, set.shadow, kAllChunks);
+    changed = kAllChunks;
+    fields = kFieldsAll;
+  } else {
   // banjo-nx (2026-10-28, per-draw night): the marked chunks' shadow lines asked for together (the device's lines the
   // game has just written; the shadow's were the compare's misses, 1.6 % of the recording threads in the d4 profile).
   if (from_marks) {
@@ -2504,7 +2548,7 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
       __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
   }
   // banjo-nx (2026-10-26, Unleashed-style step 1): the mixed chunks' changed words, before the shadow takes them.
-  u32 fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
+  fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
   if (from_marks) {
     changed = ChangedChunksMarked(bytes, set.shadow, marked & kAllChunks);
     if (check_period && ++set.unchecked >= check_period) {
@@ -2520,10 +2564,11 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   } else {
     changed = fast_chunks ? ChangedChunks(bytes, set.shadow) : (ChangedChunksReference(bytes, set.shadow), kAllChunks);
   }
+  }  // port 557: not first_copied
   NoteSetWordsOf(buffer, set, bytes, first ? kAllChunks : changed);  // blur-nx (2026-11-13): the changed chunks' blocks
   TagCounts &counts = set.counts;
   static const bool census = REXCVAR_GET(banjo_renut_diag_fast_census);
-  if (census && from_marks) {
+  if (census && from_marks && !first_copied) {  // port 557: a copied first op is not a compare
     const uint64_t inline_only = changed & ~setter_marked;
     const uint64_t by_setter = changed & setter_marked;
     counts.inline_changed += uint64_t(std::popcount(inline_only));
@@ -2581,6 +2626,23 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   if (resource_objects)
     PlanResources(plan, bytes, op.plain_dirty, kind, touch_slot);
   op.state = CopyState(buffer, bytes, op.plain_dirty, op.vs_dirty, op.ps_dirty);
+  // sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 2): the draw's vertex fetch ranges into the
+  // recording, for the kick's copies at each of its runs (QueueRunCommandBuffer). Only when the op changed a chunk of the
+  // vertex fetch constants (or is the recording's first): otherwise the ranges are the previous draw's, already in. Each
+  // new range is checked against the last 32 of the recording (the take merges what repeats beyond them).
+  // Port 536 (hardened): its own key (sasrt_renut_kick_recording_notes), and stream_cache_math.h's AppendUnseenCapped
+  // (tested): at most kSasrtRecordingRangesMax a recording (128 KB; past it a recording's later draws read guest memory
+  // at the kick, as before, logged once).
+  if (kind == OpKind::Draw && (first || (op.plain_dirty & kSasrtVertexFetchChunks)) && SasrtKickRecordingNotesOn()) {
+    std::pair<u32, u32> found[kSasrtKickFetchSlots];
+    const u32 n = SasrtKickFetchRanges(bytes, found);
+    if (n && !AppendUnseenCapped(buffer.sasrt_kick_ranges, found, n, 32, kSasrtRecordingRangesMax)) [[unlikely]] {
+      static std::atomic<bool> warned{false};
+      if (!warned.exchange(true, std::memory_order_relaxed))
+        RGPU_WARN("[sasrt] a recording has {} vertex fetch ranges for the kick copies: its later draws are not noted "
+                  "(sasrt_renut_kick_recording_notes)", kSasrtRecordingRangesMax);
+    }
+  }
   // banjo-nx (2026-10-27): the changed texture slots' extents (banjo_renut_record_extents).
   if (RecordExtentsOn() && !skip_unused)
     op.extents = RecordExtents(buffer, bytes, op.plain_dirty, touch_slot);
@@ -3764,11 +3826,22 @@ void CaptureBuffers(u32 command_buffer_va, u32 depth, BufferSet &buffers) {
   }
 }
 
+// sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 2; game thread, at a run): the run's recordings'
+// vertex fetch ranges (NewOp collected them), and the running device's own, which a replay inherits for the words a
+// recording did not set.
+void SasrtNoteRunKickRanges(const BufferSet &buffers, const u8 *running) {
+  if (!SasrtKickRecordingNotesOn())  // port 536: its own key
+    return;
+  for (const auto &[va, recording] : buffers)
+    if (recording && !recording->sasrt_kick_ranges.empty())
+      SasrtNoteKickRanges(recording->sasrt_kick_ranges.data(), recording->sasrt_kick_ranges.size());
+  if (running)
+    SasrtNoteKickStreams(running);
+}
+
 } // namespace
 
-bool IsRecordingCommandBuffer(u32 device_va) {
-  return RecordingBuffer(device_va) != 0;
-}
+// (IsRecordingCommandBuffer: inline in command_buffers.h since 2026-12-10, pgr4-nx.)
 
 void BeginRecording(u32 device_va, u32 command_buffer_va) {
   std::lock_guard lock(g_record_mutex);
@@ -4736,6 +4809,7 @@ void QueueRunCommandBuffer(u32 device_va, u32 command_buffer_va) {
     }
     CaptureBuffers(command_buffer_va, 0, run->buffers);
   }
+  SasrtNoteRunKickRanges(run->buffers, device);  // sasrt-nx (2026-12-03, the vertex explosions at frames ahead 1, part 2)
   // banjo-nx (2026-10-27, banjo_renut_shadow_sort): each captured recording's sorted runs, here and not on the render
   // thread (once a recording: a buffer run again keeps its plan).
   if (ShadowSortOn()) {

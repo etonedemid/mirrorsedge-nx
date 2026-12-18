@@ -1074,6 +1074,52 @@ ported from renut_nx_ultimate_base (Beautiful Katamari's game layer as checked i
       ~2048 live textures and ReserveSlot gave slot 0 (black) to every new texture. Now 16384 (heap194.nro).
     - Lens flares and glows through walls (owner, build 194): mirrorsedge_occlusion_small_units (48) exempted them from
       occlusion; with the distance margin they can be culled again, so the default is 0 (block_occ195).
+    - Glows through closed doors, cars and crates (owner, builds 197-199: the cop light on a loading door in
+      Stormdrain's yard; still there with every margin 0 and with occlusion only for boxes under 200 units).
+      where200.nro counted a frame's depth-writing draws around the query boxes: all boxes in one block after 70-300
+      and before 110-440 more (Stormdrain alley 516 / 1120). UE3's depth prepass (sub_827306C0, per view) draws only
+      the occluder meshes big enough on screen and this game issues the queries (sub_827AD360) at its end, so a glow
+      behind a movable mesh tested against depth without that mesh. The engine also has the other order:
+      sub_82731360, after the base pass in sub_8272FBF0, issues them when renderer + 172 is 0; +172 is "use the
+      depth prepass" (1 from the constructor sub_8272CDA8) and gates the prepass draws and their queries together, so
+      clearing it (after201) dropped the prepass too (depth-only draws 516 -> 4; the prepass saves the scene 3+ ms,
+      run 140). mirrorsedge_occlusion_after_base (after206, banjo_hot_shard_5.cpp): +172 stays 1 through the prepass
+      with each view's +1656 set (sub_827AD360 returns while it is set), then +1656 back and +172 to 0. Measured: the
+      boxes after 1650-1670 depth-writing draws (450 of them the prepass) and before 10; results all matched; same
+      picture. Escape start 1050 draws either way (nothing movable in front there), Convoy start 1700 vs 1720.
+      Settings tried on the console the same day (Stormdrain alley / Escape start, all 30 fps): off 1266 draws at
+      Escape; lights-only (block_occ203b: big_units 200, no margin) 1050; full (block_occ203c = block_occ195: margins,
+      big 1000) 1100 at Escape and 1550 vs 1765 in the alley.
+      At the yard itself (console-logs/yard_burst.sh: `Stormdrain_p?LoadCheckpoint=Container` starts at the red EXIT
+      door, ZR kicks it open onto the yard, then a screenshot burst while the police cars arrive; yard_glow.py counts
+      the blue light's pixels per frame): with after206 the glow was still on the closed loading door with no car in
+      front, also with big_units 0. The real cause: results were kept per bounds hash (BoundsKey), and a moving
+      primitive's box is a new hash every frame, so it never read hidden (the result is ~4 frames old). A car driving
+      behind the door, and every animated character, was never culled. Now the key is the primitive's
+      FPrimitiveSceneInfo (InitViews' r23, whose bounds at +16 are the box; checked by origin, else the bounds hash:
+      "keyed by primitive N / by bounds 0" in the yard), and a moving one's box grows by its last frame's motion x 5
+      (at most 400 units) so it shows up in time coming round a corner. Same burst: no glow on the closed door; the
+      glows left are on cars whose light bar is in view. Popping: hidden -> visible changes (a primitive drawn late,
+      at most) 0 through the door kick and the walk in, 400-760 per 10 s once the cars arrive, the same with the
+      queries after the prepass (R1 / R2). Play setup: reveal214.nro + block_occ203b.
+      Test runs only: input_switch_ignore_handheld (SDK switch_input_driver.cpp) leaves the handheld controls out,
+      so the virtual pad (No1) is player 1 in a direct map start. The owner's Joy-Cons do nothing while it is set.
+      By eye (console-logs/pop_check.sh, pop_sheet.py: 8 turns with a screenshot during each turn and one 1.5 s after,
+      then a walk; play214 + lights-only vs occlusion off, same inputs): Escape start and the Stormdrain alley show the
+      same objects in every pair, also mid-turn as the alley's corner uncovers the passage (barrel, crates). 30 fps in
+      all four runs; draws per Swap 1045 vs 1260 (Escape), 2300 vs 2580 (alley). Then the yard (PRE=kick: through the
+      red door first) and pop_batch.sh at Stormdrain Gate1, Chute2, Construction, the Prologue (Edge_Start), Cranes
+      (SP03_Start) and Subway (Start_Point_subway): no object missing with occlusion on in any pair. The only
+      differences are glows that occlusion off shows through walls and on hides: police lights through the drum's
+      concrete at Construction, a room's lamp flare on the wall beside a closed door at Subway. All 30 fps once loaded;
+      draws on vs off: yard (turning) 1360 / 1870, Construction 2170 / 3150, Gate1-area 940 / 1300, Prologue 334 /
+      399, Cranes 1860 / 2010.
+      Not reproduced: "approximately half of characters meshes are transparent" (owner, 2026-11-30 after Escape and
+      Stormdrain). Drawn whole: Jacknife (Stormdrain ChaseJK), Faith's own body, the helicopter gunner at Escape's
+      Chase checkpoint (the sky through the cabin is its open doors); the SWAT there came only through a dark doorway.
+      Escape's Office, Avenue and Plaza checkpoints start in empty rooms or lifts.
+    - Builds: the LTO link runs 12 LTRANS jobs and incremental LTO (-flto-incremental in the build folder's
+      lto-cache/, -flto-partition=cache): full link 2 min 48 s (was ~6 min), one-file rebuilds 28-34 s.
     - Disc Read Error after a game update (owner's friend: a cut Coalesced.ini with a toml lacking its checksum): the
       Coalesced.ini SHA-1 in the game's table (0x8316002C) now comes from the ini on the card itself
       (MirrorsEdgePatchCoalescedHash); mirrorsedge_coalesced_sha1 only when the file can't be read.
@@ -1083,5 +1129,68 @@ ported from renut_nx_ultimate_base (Beautiful Katamari's game layer as checked i
       ran std::filesystem::absolute on it, and libstdc++ sees no root in "nand:/...", so it put the current folder in
       front and exists() threw; device paths are now taken as they are (nand197.nro). The launcher's first copy failed
       the same way: fs::relative (canonical) on sdmc:/ paths gave empty names, now a prefix cut.
+    - The legs fix's SPIR-V walk (me_exact_vertex_spirv.h, banjo_native_vs_exact): the SPIR-V grammar puts the result
+      ID at spirv[i+2] for every arithmetic op used here — OpFNegate 4 words [header][Result Type][Result][Operand],
+      the binary ones 5 words — so the original spirv[i+2] was right and build 200's "fix" to spirv[i+words-1] put
+      NoContraction on the last operand instead (build 200, owner: "still transparent" and "stutters when objects pop
+      in, even rotating in place"). Build 201 restores spirv[i+2] (sha1 2ba014d7ef352f51718d78145ba34d3724ddcb0b,
+      deployed over MTP, verified by reading the card's copy back; not run yet). The pipeline cache tag does not
+      carry the SPIR-V change (the package body on disk is the same and the epoch only has the vs_exact bit), but the
+      driver keys cached pipelines by SPIR-V contents, so the stale entries only miss and recompile.
+    - See-through feet and hands (2026-12-17, build 204): reproduced with switch-debug (console-logs/see_through,
+      the owner's save: Stormdrain corridor, look down, 4 shots): the trouser cuffs and shoe tops torn in every run.
+      No change from banjo_noncpu_enhancements = false, masseffect_native_zcull = false or build 203's skinned
+      prepass skip; mended by masseffect_native_skip_prepass = true (noprepass/) at a cost of ~1.4 fps (28.6 against
+      30.0 in the same view). Build 204 keeps the prepass and pushes its depth away from the camera instead
+      (masseffect_native_prepass_bias_constant 2048 / _slope 2, sign from the draw's zfunc; the skinned skip now off
+      by default): feet whole (b204/), frame rate as with the bias off in the same look-ahead view (28.9-29.2 vs
+      28.8, b204_bias0/). The emulated renderer (masseffect_renderer_native = false, gpu_plugin = "xenos") dies
+      ~25 s in on the console, so it gives no A/B. switch-debug here: sLaunch has no nxdbg close; HOME, X opens the
+      running title's options with "Close game" first, A (the game runs under sphaira's title 05076ede2bcc9000).
+    - Lower resolution (2026-12-17, owner: "make lower res work"; builds 205-209, console-logs/lowres): any
+      ScreenPercentage below 100 (75, 80, 85) gave a white 3D picture, title and menu included, also with every
+      enhancement off, mirrorsedge_msaa_1x off or masseffect_native_skip_dead_resolves off. Frame traces: the last
+      full-screen pass (VS n19357 / PS n21947) samples the LDR scene colour 12658000, which at 100 % the tone-mapped
+      picture is resolved into first and at 75 % is never written. The game's own choice: D3DDevice_Resolve is
+      sub_82803AA0 (mirrorsedge_log_resolves_s logs its calls with their caller chain), the copy comes from 828FF9B0
+      in the last post-process effect, and sub_8239C528(view) ("upscale follows": +364 set, +360 below the percentage
+      constant at 821CED38, +412 clear) sends that effect down a path without the copy. mirrorsedge_upscale_resolve
+      answers 0 to its three callers in that effect (828FE9C8, 828FF760, 828FF99C): the 100 % path with the 960x540
+      view, and the upscale pass has its picture. A new hook needs tools/direct_calls.py --redo --gen app/generated
+      (the Switch build runs no codegen, and calls to unhooked functions are __imp__ calls that bypass a hook).
+      Guest video mode 960x540 (video_mode_width / _height) is no way round: the game keeps 1280x720 scissors.
+      Play at 75 % (play75/): the Stormdrain corridor looking ahead 30.00 fps, 0-7 frames over 36 ms per 10 s,
+      against 28.9-29.2 and 77-120 at 100 %.
+    - Water band at 75 % (2026-12-17, owner: "Fix the water band"; builds 211-215, console-logs/water): the title
+      screen's water had a dark band across its reflection. The reflection is a scene capture, drawn at 960x540 like
+      the main view and copied into its 1280x720 texture by sub_826023C8 (UE3's DrawDenormalizedQuad) from 827E642C:
+      scaled up and centred at -160,-90 (the frame trace's new "pos ... raw" vertex dump of extent-proven quads). The
+      water's shader reads it with the main view's 75 % screen mapping, so it wants the picture unscaled in the top-left
+      960x540: scaled up at 0,0 (build 212) the water went fully dark, 1:1 at 0,0 (build 214) it matched 100 %.
+      mirrorsedge_upscale_quad_origin (on): a quad that scales a smaller source up from 0,0, placed at exactly minus
+      half the size difference, is drawn 1:1 at 0,0. Ruled out on the way: the three upscale-check overrides
+      (mirrorsedge_upscale_resolve_sites, a test mask), the renderer's area shortcuts (util_height_memo,
+      pass_area_util, edram4_area_rect, partial_resolve_inside, restore_area_util). Build 215 in Stormdrain: 30.00 fps.
+    - Deploy automation: tools/deploy_card.sh [build number] [--no-build] — builds app/out/switch-pgo-use, uploads
+      over kio (kioclient cp to a temp name, the old NRO moves to /tmp/opencode, the new one moves into place),
+      reads the card's copy back and compares the sha1, then refreshes test-builds/G-build<N>/. kio is the only
+      path that handles the ~100 MB NRO: mtp-sendfile loses the parent folder, nxdbg get refuses files over its
+      size limit (101679987 bytes: "err size"), mtp-getfile needs kiod6 killed first and is flaky, and sphaira's
+      FTP server was not listening on 5000 despite the app running (2026-12-14).
+    - See-through legs, shoes and hands, take 2 (2026-12-17, build 216; owner: "you fixed nothing", their album shot
+      of a torn right shoe in a bright level; console-logs/see_through/trace215b, b216, arms216): build 204's prepass
+      margin only reached mode-5 draws. A frame trace looking down at Stormdrain shows Faith's legs and shoes (index
+      counts 474 / 13743 / 1917) get their depth from a depth-only VS (n1913) drawn into the base pass's mode-4
+      colour+depth target with RB_COLOR_MASK 0, and their colour from n1122 / n8197 tested GEQUAL against it; the
+      first-person arms (14901 / 5727) go the same way (n19031 in a mode-4 target, then n11738 mask 0), and their
+      lighting passes (n8760 / n15495 / n22499 / n21392) test without writing with yet other shaders.
+      masseffect_native_pass_bias_sets (default 7) applies masseffect_native_prepass_bias_* (2048 / 2) on scene
+      targets (screen-wide pitch, not rectangles, zfunc LESS/LEQUAL/GREATER/GEQUAL): 1 mode-5 draws away (as
+      before), 2 depth-writing draws with every colour write off away, 4 depth-tested draws without depth writes
+      (lights, decals, translucency) toward the camera. depthBiasEnable is in the pipeline key, so bit 4's draws
+      compile new pipelines once. Result: shoes and trouser cuffs whole in all four look-down shots (215 had the toe
+      caps and the right shoe torn), the left arm's shirt sleeve is back, title water unchanged; Stormdrain walk
+      30.00 fps, the look-ahead stretch 43 frames over 36 ms (longest 36.8 ms; 215: 24 + 12, longest 41.2 ms).
+      Not checked: NPCs, decals (the owner's flickering graffiti), the bright level of the owner's shot.
 4. The base's PC build is Windows-only (windows.h outside `_WIN32` guards in path_config_store.h, the profilers,
    mnk_controls, renderdoc, overlay_ui, render_thread, pipeline): no PC verify run on this host yet.

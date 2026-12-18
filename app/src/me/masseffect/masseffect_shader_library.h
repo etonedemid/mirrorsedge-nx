@@ -60,6 +60,9 @@ struct StatsPreload {
   bool error = false;          // could not open its own handle, or an entry failed verification
 };
 
+// mirrorsedge-nx: rewrites a shader's SPIR-V as the game gets it (LibraryShaders::Filter).
+using FilterSpirv = void (*)(std::vector<uint32_t>& spirv, bool vertices);
+
 class LibraryShaders {
  public:
   LibraryShaders();
@@ -76,6 +79,10 @@ class LibraryShaders {
   // entries, order and Search results as Load(package). Throws (library unchanged) if the index is
   // missing, damaged or belongs to another package (size and header checksum).
   void LoadIndexed(const std::filesystem::path& package, const std::filesystem::path& index);
+  // mirrorsedge-nx: `filter` rewrites every shader's SPIR-V before the game sees it: at once after a full load, as
+  // each entry is read (and verified against the index) after an indexed one. To be called right after the load,
+  // before the first Spirv(). The package and its index are not touched (the tools never set one).
+  void Filter(FilterSpirv filter);
   const Shader* Search(std::span<const uint8_t> original) const;
   const std::vector<Shader>& shaders() const { return shaders_; }
   bool is_indexed() const { return file_ != nullptr; }

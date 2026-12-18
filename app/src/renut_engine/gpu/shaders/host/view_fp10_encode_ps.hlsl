@@ -22,6 +22,9 @@ float4 main(float4 position : SV_Position) : SV_Target0
 {
     const int2 texel = int2(position.xy) + int2(g_Push.translate);
     const float4 c = g_Textures[NonUniformResourceIndex(g_Push.textureIndex)].Load(int3(texel, 0));
-    return float4(Encode7e3(c.r * g_Push.param0), Encode7e3(c.g * g_Push.param0), Encode7e3(c.b * g_Push.param0), 0.0) / 1023.0 +
-           float4(0.0, 0.0, 0.0, c.a);
+    // Port 507 (gears_fused_fp10_resolve): times g_Push.scale.x, the resolve's exponent scale when the encode writes a
+    // resolve destination; the view carries set 1 (the same words as before).
+    return float4(Encode7e3(c.r * g_Push.param0), Encode7e3(c.g * g_Push.param0), Encode7e3(c.b * g_Push.param0), 0.0f) / 1023.0f *
+               float4(g_Push.scale.xxx, 1.0f) +
+           float4(0.0f, 0.0f, 0.0f, c.a * g_Push.scale.x);
 }

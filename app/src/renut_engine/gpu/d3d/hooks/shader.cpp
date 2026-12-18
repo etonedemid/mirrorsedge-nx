@@ -13,6 +13,7 @@
  * container hash.
  */
 #include <algorithm>
+#include <rex/latched_switch.h>  // port 459
 #include <atomic>
 #include "renut_engine/gpu/backend/latched_switch.h"  // ssasr-nx (2026-11-27, loads batch L107)
 #include <cstring>
@@ -40,6 +41,13 @@
 #include "renut_engine/gpu/guest/resources.h"
 
 // renut-ultimate (2026-11-20, port 196): TFU-nx's (via S4ep1-nx, github.com/FurryLilManChild/S4ep1-nx, GPL-3.0).
+// Port 415 (Fable 2 NX): a declaration record's guest-visible fields (guest/resources.h VertexDeclarationRecord).
+REXCVAR_DEFINE_BOOL(renut_declaration_guest_fields, true, "Renut",
+                    "A vertex declaration made by CreateVertexDeclaration shows the guest its element count (+24) and "
+                    "elements (+52) as the original D3D object does (Fable 2 NX: its declaration builder wrote past its "
+                    "table from Renut's host fields). false: those words stay 0")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(banjo_renut_shader_get_function, false, "Banjo/Enhancements",
                     "Keep each shader's container (its virtual and physical parts) when it is made, for "
                     "D3D{Vertex,Pixel}Shader_GetFunction_hook (a game that reads its shaders' microcode back, as "
@@ -339,7 +347,8 @@ thread_local InPlaceMemo t_in_place_memo[kInPlaceMemoSlots];
 }  // namespace
 
 bool InPlaceShaderEntry(u32 shader_va, RecordKind kind, const ShaderCacheEntry **entry) {
-  static const bool memo_on = REXCVAR_GET(blur_renut_in_place_memo);
+  static std::atomic<int8_t> memo_on_latch{0};  // port 459: latched without a guard
+  const bool memo_on = ::rex::LatchedFlag(memo_on_latch, [&] { return bool(REXCVAR_GET(blur_renut_in_place_memo)); });
   uint64_t generation = 0;
   InPlaceMemo *memo = nullptr;
   if (memo_on) {
@@ -642,7 +651,7 @@ bool BindingsLockFree() {
 // Under g_bindings_mutex.
 void NoteLastBindingFast(u32 shader_va, u32 id) {
   if (g_last_binding_fast_full.load(std::memory_order_relaxed)) {
-    g_last_binding_gen.fetch_add(1, std::memory_order_release);  // ssasr-nx (batch 5 H9): the map changed
+    g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();  // ssasr-nx (batch 5 H9): the map changed
     return;
   }
   const uint64_t entry = (uint64_t(shader_va) << 32) | id;
@@ -651,13 +660,13 @@ void NoteLastBindingFast(u32 shader_va, u32 id) {
     if (e == 0 || u32(e >> 32) == shader_va) {
       if (e != entry) {
         g_last_binding_fast[slot].store(entry, std::memory_order_release);
-        g_last_binding_gen.fetch_add(1, std::memory_order_release);  // ssasr-nx (batch 5 H9)
+        g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();  // ssasr-nx (batch 5 H9)
       }
       return;
     }
   }
   g_last_binding_fast_full.store(true, std::memory_order_release);
-  g_last_binding_gen.fetch_add(1, std::memory_order_release);  // ssasr-nx (batch 5 H9)
+  g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();  // ssasr-nx (batch 5 H9)
 }
 
 u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, const u32 (&strides)[d3d::kMaxStreams]) {
@@ -984,6 +993,23 @@ u32 D3DDevice_CreateVertexDeclaration_hook(rex::MappedPtr<GuestVertexElement> el
   for (u32 i = 0; i < 64 && u32(element[i].Type) != kDeclTypeUnused; ++i)
     declaration->elements.push_back(element[i]);
   BuildDeclarationLayout(*declaration);
+  // Port 415 (renut_declaration_guest_fields): the original's guest-visible fields (VertexDeclarationRecord::guest_count).
+  static const bool guest_fields = REXCVAR_GET(renut_declaration_guest_fields);
+  if (guest_fields) {
+    const u32 count = u32(declaration->elements.size());  // at most 64 (the loop above)
+    u32 max_stream = 0;
+    std::memset(declaration->guest_streams, 0, sizeof(declaration->guest_streams));
+    for (u32 i = 0; i < count; ++i) {
+      const u32 stream = declaration->elements[i].Stream;
+      max_stream = std::max(max_stream, stream);
+      if (stream < 16)
+        declaration->guest_streams[stream] = 0xFF;
+      declaration->guest_elements[i] = declaration->elements[i];
+    }
+    declaration->guest_count = count;
+    declaration->guest_max_stream = max_stream;
+    declaration->guest_48 = 0u;
+  }
   return declaration->self_va;
 }
 

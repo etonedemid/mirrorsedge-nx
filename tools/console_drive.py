@@ -32,7 +32,12 @@ def main():
     ap.add_argument('seconds', type=float)
     ap.add_argument('--title', default='0')
     ap.add_argument('--shot-at', type=float, default=20.0)
+    # ssasr-nx (2026-12-01, the clamp census): a shot every N seconds after --shot-at as well (0: the one shot only)
+    ap.add_argument('--shot-every', type=float, default=0.0)
     ap.add_argument('--stick-x', type=float, default=0.0, help='a steady left-stick x in -1..1 (0: none)')
+    # ssasr-nx (2026-12-01, the 1.0.1 checks on a cold cache): a button clicked at each re-press as well (B: the
+    # Xbox layout's A, which skips an intro the compiles made late and is harmless in a race; empty: none)
+    ap.add_argument('--tap', default='', help='a button clicked every re-press (e.g. B; empty: none)')
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     host = sr.host_of(sys.argv)
@@ -44,17 +49,26 @@ def main():
         sys.exit(f'the running title is not {want:016X}: nothing pressed')
     t0 = time.time()
     shot_done = False
+    next_shot = a.shot_at
     try:
         if a.stick_x:
             bot.send(f'setStick LEFT {int(max(-1.0, min(1.0, a.stick_x)) * 32767)} 0')
         while time.time() - t0 < a.seconds:
             bot.send('press ZR')
+            if a.tap:
+                bot.send(f'click {a.tap}')
             t = time.time() - t0
-            if not shot_done and t >= a.shot_at:
+            if not shot_done and t >= next_shot:
                 n = bot.shot(os.path.join(a.out, f'drive_{int(t):03d}s.jpg'))
                 print(f'{t:.0f} s: shot ({n} bytes)', flush=True)
-                shot_done = True
-            time.sleep(min(10.0, max(0.5, a.seconds - (time.time() - t0))))
+                if a.shot_every > 0:
+                    next_shot += a.shot_every
+                else:
+                    shot_done = True
+            wait = min(10.0, max(0.5, a.seconds - (time.time() - t0)))
+            if not shot_done:
+                wait = min(wait, max(0.5, next_shot - (time.time() - t0)))
+            time.sleep(wait)
     finally:
         bot.send('release ZR')
         if a.stick_x:

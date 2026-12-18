@@ -6,12 +6,14 @@
 # with the census on, adds up its "[census] CG-13" lines and, when any window counted one, lists the sites by function
 # and generated source line (tools/census_sites.py --denormal). Play the parts of the game that matter: gameplay, not
 # only menus (-Script / -Extra take the game's input script, or -Visible to play it yourself).
+# renut-ultimate (2026-11-30, port 405): it also sums up what the threading keys of ports 401-404 act on (the census's
+# "runtime calls" and "threading" lines); the porting prompt's step 7 k and the rebasing prompt's step 6 a decide from it.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\cg13_census.ps1 [-Seconds 300] [-Name cg13_census]
 #       [-Script "20:START,24:A"] [-Sticks 240] [-Extra "--more=keys"] [-Visible] [-Top 40]
 #   ... -Log out\pc_runs\<run>\<run>.log   (no run: the verdict of an earlier census run's log)
 param([int]$Seconds = 180, [string]$Name = "cg13_census", [string]$Script = "20:START,24:A", [int]$Sticks = 240,
-      [string]$Extra = "", [switch]$Visible, [int]$Top = 40, [string]$Log = "")
+      [string]$Extra = "", [switch]$Visible, [int]$Top = 40, [string]$Log = "", [string]$UserData = "")
 $root = Split-Path -Parent $PSScriptRoot
 if ($Log -ne "") {
   $log = $Log
@@ -28,6 +30,8 @@ if ($Log -ne "") {
   if ($Extra -ne "") { $census += " $Extra" }
   $run = @{ Seconds = $Seconds; Name = $Name; Extra = $census }
   if ($Visible) { $run.Visible = $true }
+  # Port 692 (Street12-NX, 2026-11-28): -UserData, a profile folder for run_pc.ps1 (a saved career), which already takes it.
+  if ($UserData -ne "") { $run.UserData = $UserData }
   & (Join-Path $PSScriptRoot "run_pc.ps1") @run
   $log = Join-Path $root "out\pc_runs\$Name\$Name.log"
 }
@@ -54,6 +58,45 @@ if ($windows -eq 0) {
   Write-Output "No '[census] CG-13' line in $log (a run shorter than 10 s, or a build without the census)."
   exit 1
 }
+# Port 405: the threading keys' census (ports 401-404), averaged over the windows that have the lines.
+$rt = [regex]('\[census\] runtime calls per second: .*?critical sections entered (\d+) \((\d+) already owned, (\d+) ' +
+              'tried, (\d+) waited\).*?handle lookups (\d+) \((\d+) found the global lock taken\)')
+$th = [regex]('\[census\] threading per second: mutant waits (\d+), releases (\d+) \(thread_mutant_acquire_fast\); ' +
+              'PulseEvent ([\d.]+), SignalObjectAndWait on an event ([\d.]+)')
+$rtn = 0; $csw = 0.0; $look = 0.0; $lookBlocked = 0.0; $thn = 0; $mw = 0.0; $pulse = 0.0; $saw = 0.0
+foreach ($line in [System.IO.File]::ReadLines($log)) {
+  $m = $rt.Match($line)
+  if ($m.Success) {
+    $rtn++; $csw += [double]$m.Groups[4].Value; $look += [double]$m.Groups[5].Value
+    $lookBlocked += [double]$m.Groups[6].Value
+    continue
+  }
+  $m = $th.Match($line)
+  if ($m.Success) {
+    $thn++; $mw += [double]$m.Groups[1].Value; $pulse += [double]$m.Groups[3].Value; $saw += [double]$m.Groups[4].Value
+  }
+}
+if ($rtn -gt 0 -and $thn -gt 0) {
+  $csw = $csw / $rtn; $look = $look / $rtn; $lookBlocked = $lookBlocked / $rtn
+  $mw = $mw / $thn; $pulse = $pulse / $thn; $saw = $saw / $thn
+  Write-Output (("Threading keys (ports 401-404; the porting prompt's step 7 k), a second on average: handle lookups " +
+                 "{0:N0} ({1:N0} found the lock taken: kernel_handle_lookup_striped), critical-section waits {2:N0} " +
+                 "(kernel_critsec_direct_futex), mutant waits {3:N0} (thread_mutant_acquire_fast), PulseEvent {4:N1} " +
+                 "and SignalObjectAndWait on an event {5:N1} (thread_event_pulse_exact).") -f
+                $look, $lookBlocked, $csw, $mw, $pulse, $saw)
+  $ab = @()
+  if ($look -ge 10000 -or $lookBlocked -gt 0) { $ab += "kernel_handle_lookup_striped" }
+  if ($csw -ge 100) { $ab += "kernel_critsec_direct_futex" }
+  if ($mw -ge 1000) { $ab += "thread_mutant_acquire_fast" }
+  if ($pulse -gt 0 -and $saw -gt 0) { $ab += "thread_event_pulse_exact (condition variables on events: a fix there)" }
+  if ($ab.Count -gt 0) {
+    Write-Output ("  Census fine for: " + ($ab -join ", ") + ". Turn each on in this game's toml once its check " +
+                  "run with it on is clean (PC, then Ryujinx: 0 errors, no thread stuck in a wait, the same picture); " +
+                  "the console A/B only confirms it is not slower.")
+  } else { Write-Output "  None of them has enough to act on in this run: they would change nothing, leave them off." }
+} else {
+  Write-Output "No '[census] threading' line (a build before port 405): the threading keys' census is not in this log."
+}
 $avgRegions = [math]::Round($regions / $windows)
 $avgSwitches = if ($swn -gt 0) { [math]::Round($sw / $swn) } else { 0 }
 $runName = [System.IO.Path]::GetFileNameWithoutExtension($log)
@@ -71,5 +114,10 @@ Write-Output (("Verdict: {0} of {1} windows met denormals (at most {2} regions a
               "zero or a replay's simulation is not. If one matters, build the Switch folder with " +
               "-DBLUR_FPCR_ONE_MODE=OFF (docs/building.md) and retrain the PGO profile.") -f
               $hit, $windows, $maxRegions, $maxCold)
-& python -B (Join-Path $PSScriptRoot "census_sites.py") $log --denormal --top $Top
+# gears-nx: `python` where it is on PATH, the py launcher otherwise (this PC has only py.exe).
+if (Get-Command python -ErrorAction SilentlyContinue) {
+  & python -B (Join-Path $PSScriptRoot "census_sites.py") $log --denormal --top $Top
+} else {
+  & py -3 -B (Join-Path $PSScriptRoot "census_sites.py") $log --denormal --top $Top
+}
 exit 2

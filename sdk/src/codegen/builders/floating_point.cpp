@@ -109,11 +109,18 @@ bool build_fctid(BuilderContext& ctx) {
                 ctx.f(ctx.insn.operands[1]));
     return true;
   }
-  ctx.println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
-      "simde_mm_cvtsd_si64(simde_mm_load_sd(&{1}.f64));",
-      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+  // Port 467 (fctid_2p63_exact; upstream c9f19382fd): `>=` 2^63 (double(LLONG_MAX) is 2^63 itself, so `>` let it
+  // through to the conversion, which gives INT64_MIN on x86; the 360 gives INT64_MAX).
+  if (ctx.config().fctid2p63Exact)
+    ctx.println("\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+                "({1}.f64 >= 9223372036854775808.0) ? LLONG_MAX : "
+                "simde_mm_cvtsd_si64(simde_mm_load_sd(&{1}.f64));",
+                ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+  else
+    ctx.println("\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+                "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
+                "simde_mm_cvtsd_si64(simde_mm_load_sd(&{1}.f64));",
+                ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
   return true;
 }
 
@@ -124,11 +131,16 @@ bool build_fctidz(BuilderContext& ctx) {
                 ctx.f(ctx.insn.operands[1]));
     return true;
   }
-  ctx.println(
-      "\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
-      "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
-      "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
-      ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+  if (ctx.config().fctid2p63Exact)  // port 467 (fctid_2p63_exact): as fctid
+    ctx.println("\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+                "({1}.f64 >= 9223372036854775808.0) ? LLONG_MAX : "
+                "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
+                ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
+  else
+    ctx.println("\t{0}.s64 = std::isnan({1}.f64) ? int64_t(0x8000000000000000ULL) : "
+                "({1}.f64 > double(LLONG_MAX)) ? LLONG_MAX : "
+                "simde_mm_cvttsd_si64(simde_mm_load_sd(&{1}.f64));",
+                ctx.f(ctx.insn.operands[0]), ctx.f(ctx.insn.operands[1]));
   return true;
 }
 

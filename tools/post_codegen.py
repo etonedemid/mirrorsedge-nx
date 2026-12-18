@@ -40,7 +40,10 @@ flat tree (app/generated), with its localized native copies as the last step (20
 ro_constants.py and the entry modes of flush_mode_flow.py need the generator's image dump, out/renut_image.bin: the
 generator writes it when REXGLUE_DUMP_IMAGE names it (tools/pc_env.bat sets that for every PC build).
 
-Every step is idempotent, and so is the sequence (a second run on a processed tree changes no file).
+Every step takes its own work back out first, so the sequence can run again on a tree these same steps made: the second run
+gives the same statements, in a slightly more cautious form in a few dozen files (exact; for a release, one run on fresh
+code). Over a tree that OTHER versions of the steps made it warns, at its start and at its end (port 762,
+tools/codegen_stamp.py): generate the code again first. RENUT_POST_CODEGEN_STRICT=1 stops there.
 
   python tools/post_codegen.py [--gen <generated folder>]
 """
@@ -49,6 +52,10 @@ import os
 import re
 import subprocess
 import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import codegen_stamp  # noqa: E402  (port 762)
 
 
 def gen_file(gen, suffix):
@@ -104,24 +111,90 @@ def module_folders(gen, scratch):
     return found
 
 
+LR_WRITE_SAME_ALL = os.environ.get('RENUT_LR_WRITE_SAME_ALL', '1') != '0'  # game-code idea 93
+
+
 def run(*args):
+    # Port 683 (prototype-nx, 2026-11-27, build time): each step's time, to find the slow ones (a whole post_codegen took
+    # 2311 s against the generator's 124 s there). Grep the build log for "post_codegen: step". Prints only.
+    start = time.monotonic()
     result = subprocess.run([sys.executable, *args], cwd=ROOT)
+    print(f'post_codegen: step {os.path.basename(args[0])} {" ".join(a for a in args[1:] if a.startswith("--"))} '
+          f'{time.monotonic() - start:.1f} s', flush=True)
     if result.returncode != 0:
         sys.exit(f'post_codegen: {os.path.basename(args[0])} failed ({result.returncode})')
+
+
+def game_xex():
+    """Port 412 (2026-11-30; tekken6-nx v1.0.1's game_xex, github.com/xsaja/tekken6-nx 6b29114e): the executable the
+    manifest names (app/renut_manifest.toml's file_path, relative to app/), so a port whose game folder lives outside
+    the repository gets it too. Without it ro_constants ran without --xex and folded the loads of the XEX's import
+    records into constants (not exact: Tekken 6 counted 478). Hardened: no manifest, no file_path in it, or no file
+    there, and it is app/assets/default.xex, as before."""
+    fallback = os.path.join(APP, 'assets', 'default.xex')
+    try:
+        manifest = open(os.path.join(APP, 'renut_manifest.toml'), encoding='utf-8').read()
+    except OSError:
+        return fallback
+    m = re.search(r'^\s*file_path\s*=\s*"([^"]+)"', manifest, re.M)
+    if not m:
+        return fallback
+    path = os.path.normpath(os.path.join(APP, m.group(1)))
+    return path if os.path.isfile(path) else fallback
+
+
+def module_passes():
+    """Port 692 (Street12-NX v0.91.0, 2026-11-28): {normcase(module folder): (its image dump, its XEX)} for each [[modules]]
+    entry of app/renut_manifest.toml whose dump the generator wrote (out/renut_image.<XEX file stem>.bin, which
+    project_recompiler.cpp writes beside the main dump). Hardened: no manifest, a block without out_directory_path or
+    file_path, or a dump or XEX that is not there: that module is not in the answer (it gets its store cards only,
+    as before)."""
+    try:
+        text = open(os.path.join(APP, 'renut_manifest.toml'), encoding='utf-8').read()
+    except OSError:
+        return {}
+    found = {}
+    for block in re.split(r'(?m)^\s*\[\[modules\]\]\s*$', text)[1:]:
+        block = re.split(r'(?m)^\s*\[', block, maxsplit=1)[0]
+        out = re.search(r'(?m)^\s*out_directory_path\s*=\s*"([^"]+)"', block)
+        path = re.search(r'(?m)^\s*file_path\s*=\s*"([^"]+)"', block)
+        if not out or not path:
+            continue
+        xex = os.path.normpath(os.path.join(APP, path.group(1)))
+        stem = os.path.splitext(os.path.basename(xex))[0]
+        image = os.path.join(os.path.dirname(IMAGE), 'renut_image.' + stem + '.bin')
+        if os.path.isfile(image) and os.path.isfile(xex):
+            found[os.path.normcase(os.path.normpath(os.path.abspath(os.path.join(APP, out.group(1)))))] = (image, xex)
+    return found
 
 
 def tool(name):
     return os.path.join(ROOT, 'tools', name)
 
 
+def per_game_list(name, step):
+    """Port 747: app/config/NAME, or None (said once) when this game has none: its step is skipped."""
+    path = os.path.join(APP, 'config', name)
+    if os.path.isfile(path):
+        return path
+    print(f'post_codegen: no app/config/{name}: {step} skipped (a list measured per game)', flush=True)
+    return None
+
+
 def main():
+    global IMAGE
     gen = sys.argv[sys.argv.index('--gen') + 1] if '--gen' in sys.argv else GEN
     scratch = os.path.abspath(gen) != os.path.abspath(GEN)  # a copy for measurements: no flavour file
+    # Port 692: --image / --xex, a game's other module (its own image dump and XEX; module_passes).
+    module_run = '--image' in sys.argv
+    if module_run:
+        IMAGE = os.path.abspath(sys.argv[sys.argv.index('--image') + 1])
+    xex_arg = os.path.abspath(sys.argv[sys.argv.index('--xex') + 1]) if '--xex' in sys.argv else None
     pch = gen_file(gen, 'pch.h')
     if not os.path.isfile(IMAGE):
         sys.exit('post_codegen: out/renut_image.bin is missing (the image dump of the code generator): run the PC '
                  'build through tools\\pc_env.bat, which sets REXGLUE_DUMP_IMAGE, or set it for one codegen run')
-    xex = os.path.join(APP, 'assets', 'default.xex')
+    xex = xex_arg or game_xex()  # port 412 (port 692: a module run names its own)
     # banjo-nx (2026-10-29): and the title update's patch next to it (the image is the patched one).
     xexp = xex + 'p'
     if os.path.isfile(xexp) and os.path.getmtime(xexp) > os.path.getmtime(IMAGE):
@@ -131,14 +204,39 @@ def main():
         sys.exit('post_codegen: out/renut_image.bin is older than app/assets/default.xex: run the code generator with '
                  'REXGLUE_DUMP_IMAGE set (tools\\pc_env.bat does) so it writes the dump again')
     os.environ.setdefault('REXSDK_DIR', os.path.join(ROOT, 'sdk'))
+    # Port 762: code that other versions of these steps have been over (looked at before the first step changes it).
+    tools_now = codegen_stamp.digest(os.path.join(ROOT, 'tools'))
+    tree = codegen_stamp.state(gen, tools_now)
+    if tree == 'other':
+        print(codegen_stamp.WARNING, flush=True)
+        if os.environ.get('RENUT_POST_CODEGEN_STRICT') == '1':
+            sys.exit(1)
+    if codegen_stamp.header(gen, tree) and tree == 'other':
+        print('post_codegen: the generated header put back as it was before any step (post_codegen.pch)', flush=True)
     # cpu_aggressive (2026-10-16): the late rewrites below change statements the analyses parse (r1l for ctx.r1,
     # REX_LR_WRITE_SAME, computed gotos, hoisted checks): on a tree that was processed before they are taken back out
     # first, so every analysis sees the text it was written for. On a fresh codegen these find nothing.
     # blur-nx (2026-11-11, CPU batch 1): the DC ZVA pairs come out before the cards (store_cards.py finds a dcbz by its
     # memset, and tools/localize_native.py knows the memset's store, not REX_DCBZ128).
+    # renut-ultimate (2026-12-09, game-code idea 16): the generated tree's card runs are the very last step (after
+    # tools/tail_calls.py, whose tail calls they wrap): out before anything else.
+    run(tool('tiny_calls.py'), '--gen', gen, '--restore')  # game-code idea 254: the very last step
+    run(tool('late_forms.py'), '--gen', gen, '--restore')  # game-code batch 4: the one before it
+    run(tool('silent_stores.py'), '--gen', gen, '--restore')  # game-code idea 215: marked early, applied last
+    run(tool('interlocked.py'), '--gen', gen, '--restore')  # game-code idea 207: the last step
+    run(tool('byte_loops.py'), '--gen', gen, '--restore')  # game-code ideas 181 to 185: a late step too
+    run(tool('prefetch_ahead.py'), '--gen', gen, '--restore')  # game-code ideas 174 to 178: before the copies are made
+    run(tool('vec_unaligned_loads.py'), '--gen', gen, '--restore')  # game-code ideas 159, 179: a late step too
+    run(tool('dot_merge.py'), '--gen', gen, '--restore')  # game-code ideas 146, 149: a late step too
+    run(tool('gen_card_runs.py'), '--gen', gen, '--restore')
+    run(tool('tail_calls.py'), '--gen', gen, '--restore')  # port 739: the late step right before that one
+    run(tool('r1_full_writes.py'), '--gen', gen, '--restore')  # game-code idea 41: a late step too
+    run(tool('double_stores.py'), '--gen', gen, '--restore')  # game-code idea 86: a late step too
+    run(tool('single_stores.py'), '--gen', gen, '--restore')  # game-code idea 88: a late step too
     run(tool('vec_dcbz_zva.py'), '--gen', gen, '--restore')
     # banjo-nx (2026-10-19): the store cards were the last step: out first.
     run(tool('store_cards.py'), '--gen', gen, '--restore')
+    run(tool('stack_stores.py'), '--gen', gen, '--restore')  # game-code idea 92: its marks out too
     run(tool('switch_goto.py'), '--gen', gen, '--restore')
     run(tool('r1_local.py'), '--gen', gen, '--restore')
     run(tool('lr_preserve.py'), '--gen', gen, '--out', os.path.join(ROOT, 'out', 'cpu_aggressive_proofs'), '--restore')
@@ -156,7 +254,11 @@ def main():
     # fma_single.py read the forms it wraps; put back below).
     run(tool('fnm_sign.py'), '--gen', gen, '--restore')
     run(tool('pch_no_volatile.py'), pch)
-    run(tool('indirect_calls.py'), '--gen', gen, '--promote', PROMOTIONS)
+    # Port 692: a module run takes its own list, app/indirect_promotions.<its folder>.txt (a site list must name sites of
+    # the tree it is applied to; none: no promotions there); the main tree app/indirect_promotions.txt.
+    promotions = (os.path.join(APP, 'indirect_promotions.%s.txt' % os.path.basename(os.path.normpath(gen)))
+                  if module_run else PROMOTIONS)
+    run(tool('indirect_calls.py'), '--gen', gen, '--promote', promotions)
     # REQUIRED with pch_no_volatile.py: without barriers GCC turns guest polling loops into infinite loops.
     # ssasr-nx (2026-11-26, batch 4 row 24): REX_LOOP_BARRIER_W back to the plain form first (loop_barriers.py and the
     # copies know only that); tools/ssasr_loose_barriers.py marks them again at the end.
@@ -176,7 +278,7 @@ def main():
     run(tool('pch_neon_shuffles.py'), pch)
     # --xex: loads of the XEX's import records (kernel variable addresses the loader writes) stay loads (from
     # peggle2-nx, 2026-10-15; found by futari-nx: 77 such loads were folded here).
-    xex = os.path.join(ROOT, 'app', 'assets', 'default.xex')
+    xex = xex_arg or game_xex()  # port 412: the manifest's executable (port 692: a module run names its own)
     run(tool('ro_constants.py'), '--gen', gen, '--image', IMAGE, *(['--xex', xex] if os.path.isfile(xex) else []))
     run(tool('float_loads.py'), '--gen', gen)
     run(tool('frame_traffic.py'), '--gen', gen)
@@ -260,23 +362,63 @@ def main():
     # cannot reach that address (REX_CALL_FWD_<T>; REX_CALL_FWD_OFF: the loads; checked with REX_STACK_FWD_VERIFY in the
     # hooked builds). Last before the liveness and the copies, so the copies take the same form. SSASR_CALL_RELOADS=0:
     # not run. renut-ultimate: only with SSASR_CALL_RELOADS=1 (exact, but 103 sites and no measured gain in ssasr-nx).
-    if os.environ.get('SSASR_CALL_RELOADS', '0') == '1':
+    # Game-code idea 6 (2026-12-09, batch 1; docs/game-code-ideas.md): on by default (exact, the user's rule);
+    # SSASR_CALL_RELOADS=0: not run.
+    if os.environ.get('SSASR_CALL_RELOADS', '1') != '0':
         run(tool('call_reloads.py'), '--gen', gen)
     if not scratch:
         # sasrt-nx (2026-11-12, its calling-convention stages 1-1d; port 121): whole-program liveness with the vector
         # registers, right before the copies are made from this same text (localize_native.py checks the stamp):
         # what a real call need not hand over, the vector LiveOut, the scratch vectors dead after an indirect call.
+        # renut-ultimate (2026-12-09, game-code idea 81): the strict r1 proof before the copies are made (they keep r1
+        # across the calls of the functions it proves); made again below for tools/r1_local.py.
+        # renut-ultimate (2026-12-09, game-code idea 92; blur-nx's #215): the stores into the stack through a pointer
+        # other than r1 (an argument every caller points into its frame, a register made from r1 before a label)
+        # marked REX_SD(...), which store_cards.py leaves without a card. Before the steps whose outputs are stamped
+        # with the tree's text (RENUT_STACK_STORES=0: no marks).
+        run(tool('stack_stores.py'), '--gen', gen, '--image', IMAGE)
+        # renut-ultimate (2026-12-09, game-code idea 93): every link-register write-back proven to store the value
+        # ctx.lr holds compiles to nothing (REX_LR_WRITE_SAME; PC verify builds check each, REX_LR_WRITE_SAME_CHECK),
+        # with the indirect-call assumption checked (--validate-indirect), before the copies so they take it too.
+        # It was cpu_aggressive D's per-function choice after the copies (an empty list here: no site). Before the
+        # stamped steps. RENUT_LR_WRITE_SAME_ALL=0: the choice list after the copies, as before.
+        if LR_WRITE_SAME_ALL:
+            run(tool('lr_preserve.py'), '--gen', gen, '--out', os.path.join(ROOT, 'out', 'cpu_aggressive_proofs'),
+                '--assume-indirect', '--validate-indirect', IMAGE, '--rewrite')
+        run(tool('r1_preserve.py'), '--gen', gen, '--out', os.path.join(ROOT, 'out', 'cpu_aggressive_proofs', 'strict'))
+        # renut-ultimate (2026-12-10, game-code idea 111): the proof under the generated code's own assumption
+        # (REX_R1_ASSUMED: indirect calls, imports and hooks return with r1 unchanged), before the copies, which take
+        # it for their r1 reloads (idea 81) and returns (idea 99). RENUT_LOCALIZE_R1_ASSUMED=0: the strict one only.
+        if os.environ.get('RENUT_LOCALIZE_R1_ASSUMED', '1') != '0':
+            run(tool('r1_preserve.py'), '--gen', gen, '--out',
+                os.path.join(ROOT, 'out', 'cpu_aggressive_proofs', 'assumed_early'), '--indirect-preserve')
+        # renut-ultimate (2026-12-13, game-code ideas 174 to 178): the lines a guest pointer's target is about to miss, asked
+        # for at the pointer's load (app/src/cpu/hot/prefetch_ahead.txt, a game's own, from its cache-miss census). Here, so
+        # that the liveness below and the copies see the statements.
+        run(tool('prefetch_ahead.py'), '--gen', gen)
+        # Game-code idea 215: the stores that mostly change nothing (app/src/cpu/hot/silent_stores.txt, a game's own list, from
+        # its census), marked here so that the copies have the marks; silent_stores.py --apply below puts the test there.
+        run(tool('silent_stores.py'), '--gen', gen, '--mark')
         run(tool('reg_liveness.py'), '--gen', gen, '--image', IMAGE)
+        run(tool('hand_live_out.py'), '--gen', gen)  # game-code idea 188: the hand natives leave live registers only
         # The localized native copies (app/generated/hot, from sa2-nx): made from the text as it stands after every
         # step above, so each copy matches the function the build compiles. The list is app/src/cpu/hot/localized.txt;
         # direct_calls.py (above) has already sent the callers of those functions through their hooks.
         # 2026-10-22: and the bulk list (app/src/cpu/hot/localized_bulk.txt, from the console profiles: tools/switch_hot_bulk.py).
         run(tool('localize_native.py'), '--gen', gen, '--list', '--bulk')
+        # Port 687 (prototype-nx, 2026-11-28; exact): the copies' scalar vpkd3d128 type-2 packs as one NEON call
+        # (app/src/cpu/hot/renut_pack.h). The copies are made again by every run of the step above, so RENUT_PACK2101010_OFF=1
+        # (skip this step) needs no restore.
+        if os.environ.get('RENUT_PACK2101010_OFF') != '1':
+            run(tool('pack2101010_neon.py'), '--hot', os.path.join(gen, 'hot'))
         # cpu_aggressive B: the XAudio limiter's copy computes log10 only where the dB value is read (the recompiled
         # original stays as it is: the hook's guard compares the two). Switch back: BANJO_HOT_LAZY_LOG10=OFF
         # (-DBANJO_LAZY_LOG10_ON=0) or the key banjo_cpu_native_sub_82B6A678.
         if os.path.isfile(os.path.join(gen, 'hot', 'n_82B6A678.h')):
             run(tool('limiter_lazy_log10.py'), '--hot', os.path.join(gen, 'hot'))
+        # renut-ultimate (2026-12-09, game-code idea 25): the copies the PGO run (pgo-inplace/) never entered stay out
+        # of .text.hot (app/generated/hot/banjo_hot_cold.h; RENUT_PGO_COLD_COPIES=0: none).
+        run(tool('pgo_cold_copies.py'), '--gen', gen)
     # cpu_aggressive C: the script interpreters' jump-table dispatch threaded into each handler (computed gotos, GCC
     # cross-jumping off for these functions only). Switch back: REX_SWITCH_THREAD_OFF / REX_SWITCH_GOTO_OFF.
     init_cpp = gen_file(gen, 'init.cpp')
@@ -287,8 +429,11 @@ def main():
     # cpu_aggressive D: proven link-register write-backs (the value ctx.lr already holds) compile to nothing on the
     # Switch; REX_LR_WRITE_SAME_CHECK (PC verify) tests every one. Before r1_local.py (its patterns name ctx.r1).
     proofs = os.path.join(ROOT, 'out', 'cpu_aggressive_proofs')
-    run(tool('lr_preserve.py'), '--gen', gen, '--out', proofs, '--assume-indirect', '--rewrite',
-        '--only-file', os.path.join(APP, 'config', 'lr_write_same_choice.json'))
+    # Port 747 (Project G.E.C.K., 2026-12-11): a per-game list the game does not have (these three are measured per game;
+    # a port that removed Katamari's and has no own yet) ended the run here with a traceback. Its step is skipped and said.
+    if not LR_WRITE_SAME_ALL and per_game_list('lr_write_same_choice.json', 'lr_preserve.py'):
+        run(tool('lr_preserve.py'), '--gen', gen, '--out', proofs, '--assume-indirect', '--rewrite',
+            '--only-file', os.path.join(APP, 'config', 'lr_write_same_choice.json'))
     # cpu_aggressive E: r1 as a local mirror in the functions where it compiles cheaper (app/config/r1_local_choice.json),
     # on the whole-program proof that callees return with r1 unchanged. REX_R1_CHECK (PC verify) tests the assumed
     # calls, REX_R1_STRICT reloads after them, REX_R1_LOCAL_OFF is the original code.
@@ -298,23 +443,38 @@ def main():
     # REX_R1_CHECK (PC) tests every call the assumption covers.
     run(tool('r1_preserve.py'), '--gen', gen, '--out', os.path.join(proofs, 'assumed'), '--indirect-preserve',
         *(['--near-exact'] if os.environ.get('BLUR_NX_R1_ASSUME') == '1' else []))
-    run(tool('r1_local.py'), '--gen', gen, '--proof-strict', os.path.join(proofs, 'strict', 'r1_preserve.json'),
-        '--proof-assumed', os.path.join(proofs, 'assumed', 'r1_preserve.json'),
-        '--only-file', os.path.join(APP, 'config', 'r1_local_choice.json'))
+    if per_game_list('r1_local_choice.json', 'r1_local.py'):  # port 747
+        run(tool('r1_local.py'), '--gen', gen, '--proof-strict', os.path.join(proofs, 'strict', 'r1_preserve.json'),
+            '--proof-assumed', os.path.join(proofs, 'assumed', 'r1_preserve.json'),
+            '--only-file', os.path.join(APP, 'config', 'r1_local_choice.json'))
     # Package 27's codegen round (docs/codegen-enhancements.md), last, on the final text: VMX vsel as one NEON bit select
     # (REX_VSEL_OFF), the console profile's functions declared hot so the linker gathers them (REX_HOT_LAYOUT_OFF), and
     # inline copies of the tiny leaf functions each file calls in another (REX_INLINE_LEAVES_OFF), the last of all.
     run(tool('vsel_neon.py'), '--gen', gen)
     run(tool('hot_layout.py'), '--gen', gen, '--list', os.path.join(APP, 'config', 'hot_functions.txt'))
-    run(tool('inline_leaves.py'), '--gen', gen, '--hot', os.path.join(APP, 'config', 'hot_edges.txt'))
+    hot_edges = per_game_list('hot_edges.txt', 'inline_leaves.py --hot')  # port 747
+    run(tool('inline_leaves.py'), '--gen', gen, *(['--hot', hot_edges] if hot_edges else []))
     # banjo-nx (2026-10-19, CPU proposal 1): the store cards, after everything else (the inline copies included): every
     # store outside the stack marks its page for Renut's cached vertex and index copies (REX_STORE_CARDS_OFF).
     run(tool('store_cards.py'), '--gen', gen)
     # dmc_devil-nx (DMC-12): and in the game's other modules (module_folders; DMC_MODULE_CARDS=0 skips them). They get
     # no other step, so their compare-and-swaps are still the generator's builtin: --raw-cas cards those too.
     # store_cards.py takes its own cards out before it puts them in, so a second run changes nothing.
+    # Port 692 (Street12-NX): a module whose image dump and XEX are known (module_passes: the manifest's [[modules]] with
+    # out/renut_image.<XEX stem>.bin beside the main dump) gets this whole script on its own folder instead, every exact
+    # step with its own image (a scratch run: no machine copies, no flavour file); its store cards come at its end, with its
+    # compare-and-swaps already through guest_cas.py. STREET12_MODULE_PASSES=0: store cards only, as before. A module run
+    # (--image) does not look for modules of its own.
+    passes = {}
+    if not scratch and not module_run and os.environ.get('STREET12_MODULE_PASSES', '1') != '0':
+        passes = module_passes()
     for folder in module_folders(gen, scratch):
-        run(tool('store_cards.py'), '--gen', folder, '--raw-cas')
+        known = passes.get(os.path.normcase(folder))
+        if known:
+            print(f'post_codegen: module {os.path.basename(folder)}: every exact step on its own image {known[0]}')
+            run(os.path.abspath(__file__), '--gen', folder, '--image', known[0], '--xex', known[1])
+        else:
+            run(tool('store_cards.py'), '--gen', folder, '--raw-cas')
     # blur-nx (2026-11-11, CPU batch 2, docs/vector-store-ideas.md VS-14): in the copies, one card check per group of
     # card stores to the same base in a straight stretch (two at its end: the lowest and highest offset's page).
     run(tool('card_groups.py'), '--gen', gen)
@@ -322,6 +482,12 @@ def main():
     # bodies stay the guard's reference), two or four broadcast dot products merged by vmrghw / vmrglw as one
     # pairwise-add tree (sdk/include/rex/ppc/vec_batch2.h).
     run(tool('vec_dp_merge.py'), '--gen', gen)
+    # renut-ultimate (2026-12-13, game-code ideas 146 and 149): the same whatever register holds the dot products, and a matrix
+    # product's rows without its transposition, in the generated functions and the copies' f_ bodies.
+    run(tool('dot_merge.py'), '--gen', gen)
+    # (2026-12-13, game-code ideas 159 and 179): the compiler's unaligned vector loads (lvlx, lvrx, vor) as one load, its spread
+    # words (lvlx, vspltw) as one word.
+    run(tool('vec_unaligned_loads.py'), '--gen', gen)
     # blur-nx (2026-11-11, CPU batch 2, docs/vector-ideas-2.md VX-29 / VX-02): in the copies' f_ bodies, vupkd3d128 of a
     # zero register as 1.0 and vcuxwfp128 / vcsxwfp128 of a known splat as their constants.
     run(tool('vec_const_fold.py'), '--gen', gen)
@@ -350,6 +516,43 @@ def main():
     # REX_SSASR_LOOSE_BARRIERS), on the final text of the generated files and the copies.
     run(tool('ssasr_loose_barriers.py'), '--gen', gen)
     run(tool('ssasr_stale_census.py'), '--gen', gen)
+    run(tool('miss_census.py'), '--gen', gen)  # game-code batch 3: last, it redefines the access macros
+    # Port 469 (upstream ReXGlue SDK v0.12): a guest call in tail position as a guaranteed tail call; last of all, on the
+    # final text, so no step above sees the new form (BANJO_GEN_TAIL_CALLS=0: none).
+    # renut-ultimate (2026-12-09, game-code idea 41): r1's update forms write the whole register (RENUT_R1_FULL_WRITES=0:
+    # none); after every step that reads those lines.
+    run(tool('r1_full_writes.py'), '--gen', gen)
+    # renut-ultimate (2026-12-09, game-code idea 99): a copy's returns without the r1 write-back where the context still
+    # holds the value (the root preserves r1 by the strict proof and nothing in its copy writes ctx.r1 otherwise).
+    # The copies are made again at each run (RENUT_R1_SAME_RETURNS=0: nothing).
+    run(tool('r1_same_returns.py'), '--hot', os.path.join(gen, 'hot'),  # (game-code idea 111: the assumed proof)
+        *(['--proof', os.path.join(ROOT, 'out', 'cpu_aggressive_proofs', 'assumed_early', 'r1_preserve.json')]
+          if os.environ.get('RENUT_LOCALIZE_R1_ASSUMED', '1') != '0' else []))
+    # renut-ultimate (2026-12-09, game-code idea 86): a stfd's double stored from the vector unit (RENUT_DOUBLE_STORES=0:
+    # none); after the cards (its carded form marks its card as the 64-bit one does).
+    run(tool('double_stores.py'), '--gen', gen)
+    # renut-ultimate (2026-12-09, game-code idea 88): a plain conversion's single stored from the vector unit
+    # (RENUT_SINGLE_STORES=0: none); after the cards, as idea 86.
+    run(tool('single_stores.py'), '--gen', gen)
+    run(tool('tail_calls.py'), '--gen', gen)
+    # renut-ultimate (2026-12-09, game-code idea 16): store-card runs in the generated functions without a copy; after
+    # the tail calls, which it wraps whole (RENUT_GEN_CARD_RUNS=0: none).
+    run(tool('gen_card_runs.py'), '--gen', gen)
+    # renut-ultimate (2026-12-13, game-code ideas 181 to 185): the compiler's inlined strcmp, strlen, memcmp, memcpy and
+    # strcpy eight bytes at a time, in the generated functions and the copies.
+    run(tool('byte_loops.py'), '--gen', gen)
+    # renut-ultimate (2026-12-13, game-code idea 207): the interlocked loops (reference counts, locks) as one pair of
+    # exclusives on the Switch.
+    run(tool('interlocked.py'), '--gen', gen)
+    run(tool('silent_stores.py'), '--gen', gen, '--apply')  # game-code idea 215
+    # renut-ultimate (2026-12-14, game-code batch 4): the stack's 64-bit arithmetic and range, the shared way out of promoted
+    # calls, shifts and cntlzw without a branch (RENUT_LATE_FORMS=0: none). Nothing reads the statements after it.
+    run(tool('late_forms.py'), '--gen', gen)
+    # renut-ultimate (2026-12-14, game-code idea 254): the copies' calls of tiny functions as those functions' own text, which is
+    # final by now (RENUT_TINY_CALLS=0: none).
+    run(tool('tiny_calls.py'), '--gen', gen)
+    # renut-ultimate (2026-12-14, port 772): a Direct3D function the game links whose hook the port has to bind itself. Warns, never stops.
+    run(tool('unhooked_d3d_check.py'), '--gen', gen)
     config = open(os.path.join(APP, 'renut_config.toml'), encoding='utf-8').read()
     extras = [name for key, name in (('non_volatile_as_local', 'non-volatile locals'), ('non_argument_as_local', 'non-argument locals'),
                                      ('fp_mode_lookahead', 'fp mode lookahead'), ('div_inline', 'CPU rounds 1-3'))
@@ -365,8 +568,11 @@ def main():
     if old_text != text:
         with open(path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(text)
+    codegen_stamp.note(gen, tools_now, tree)  # port 762
     keep_unchanged_times(gen)
     print('post_codegen: optimised codegen steps done')
+    if tree == 'other':
+        print(codegen_stamp.WARNING, flush=True)
 
 
 def keep_unchanged_times(gen):
@@ -384,8 +590,8 @@ def keep_unchanged_times(gen):
     new = {}
     kept = 0
     # The inputs of the generator's build step besides the manifest (codegen.d, and the generator itself).
-    inputs = [os.path.join(os.path.dirname(gen), 'renut_config.toml'), os.path.join(os.path.dirname(gen), 'assets',
-              'default.xex'), os.path.join(os.path.dirname(gen), 'config', 'renut_funcs.toml'),
+    inputs = [os.path.join(os.path.dirname(gen), 'renut_config.toml'), game_xex(),  # port 412
+              os.path.join(os.path.dirname(gen), 'config', 'renut_funcs.toml'),
               os.path.join(os.path.dirname(gen), 'config', 'renut_hooks.toml'),
               os.path.join(os.environ.get('REXSDK_DIR', os.path.join(ROOT, 'sdk')), 'out', 'win-amd64', 'rexglue.exe')]
     floor = max([os.stat(p).st_mtime_ns for p in inputs if os.path.isfile(p)] or [0])

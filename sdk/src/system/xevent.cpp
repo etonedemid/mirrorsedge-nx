@@ -84,6 +84,8 @@ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
+  REX_SYS_CENSUS(rex::syscount::kCensusEventPulse, 1);                  // port 405
+  REX_SYS_SWITCH_COUNT(rex::syscount::kSwitchEventPulse, 1);            // port 405
   waitreg::NoteSignalOf(this, waitreg::kPulse);
   event_->Pulse();
   return 1;
