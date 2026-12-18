@@ -1,8 +1,8 @@
 // Mirror's Edge launcher: sets up the game's files from the player's disc image or extracted disc, then starts
 // mirrorsedge-nx.nro, and updates itself from the repository's releases (update.cpp). SDL2, SDL2_image, SDL2_ttf and
 // libcurl; the same code builds on Linux (a folder stands in for the SD card) to test it. Its romfs/ holds a screenshot
-// of the port for the background, Xelu's button glyphs (CC0) and TeX Gyre Heros (GUST Font License), a free Helvetica
-// like the game's menus.
+// of the port for the background, Xelu's button glyphs (CC0) and Fira Sans (SIL Open Font License), regular and
+// semibold.
 //
 // Linux test options:
 //   --sd DIR                 the folder that stands for sdmc:/
@@ -42,8 +42,9 @@ namespace {
 struct Color {
   uint8_t r, g, b, a = 255;
 };
-constexpr Color kInk{22, 24, 28}, kGrey{118, 124, 132}, kFaint{170, 175, 182}, kRed{214, 38, 30},
-    kWhite{255, 255, 255}, kPaper{243, 244, 246};
+// 1.5.0 (the owner: "remake how launcher looks"): light text on the screenshot, full screen and darkened.
+constexpr Color kInk{236, 238, 241}, kDim{176, 182, 190}, kGrey{150, 156, 165}, kFaint{92, 98, 106},
+    kRed{228, 46, 38}, kWhite{255, 255, 255}, kPaper{10, 11, 14}, kTrack{255, 255, 255, 46};
 
 SDL_Renderer* g_ren = nullptr;
 float g_scale = 1.0f;  // output pixels per layout pixel (the layout is 1280x720)
@@ -82,17 +83,17 @@ void Circle(float cx, float cy, float r, Color c) {
 
 // ---- Text -----------------------------------------------------------------------------------------------------------
 
-// The faces: a bit for bold, a bit for italic (the game's menus are italic capitals).
-enum Face { kRegular = 0, kBold = 1, kItalic = 2, kBoldItalic = 3 };
-std::vector<char> g_font_data[4];  // each face's file, read at the start (romfs is closed after that)
+// The faces (the owner: "change the font", "unitalize the title"): upright only.
+enum Face { kRegular = 0, kBold = 1 };
+std::vector<char> g_font_data[2];  // each face's file, read at the start (romfs is closed after that)
 std::map<int, TTF_Font*> g_fonts;  // by pixel size * 4 + face
 
 std::string g_romfs = "romfs/";  // romfs:/ on the Switch
 
 bool LoadFonts() {
-  const char* names[4] = {"regular", "bold", "italic", "bolditalic"};
-  for (int i = 0; i < 4; ++i) {
-    const std::string path = g_romfs + "fonts/texgyreheros-" + names[i] + ".otf";
+  const char* names[2] = {"Regular", "SemiBold"};
+  for (int i = 0; i < 2; ++i) {
+    const std::string path = g_romfs + "fonts/FiraSans-" + names[i] + ".ttf";
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     std::fseek(f, 0, SEEK_END);
@@ -107,6 +108,7 @@ bool LoadFonts() {
 
 TTF_Font* Font(float size, int face) {
   const int px = std::max(6, int(std::lround(size * g_scale)));
+  face = face ? kBold : kRegular;
   TTF_Font*& f = g_fonts[px * 4 + face];
   if (!f && !g_font_data[face].empty())
     f = TTF_OpenFontRW(SDL_RWFromConstMem(g_font_data[face].data(), int(g_font_data[face].size())), 1, px);
@@ -198,6 +200,7 @@ std::string Size(uint64_t b) {
 // ---- Pictures ---------------------------------------------------------------------------------------------------------
 
 SDL_Texture* g_shot = nullptr;   // the background screenshot: the city right of the panel, 570x720
+
 std::map<std::string, SDL_Texture*> g_glyphs;  // Xelu's Switch buttons by name: A, B, Plus
 
 SDL_Texture* LoadPicture(const std::string& name) {
@@ -206,7 +209,8 @@ SDL_Texture* LoadPicture(const std::string& name) {
   return t;
 }
 
-// The screenshot and the white panel over it, drawn once per window size at twice the resolution (a smooth slant).
+// The screenshot over the whole screen with dark fades over it (left for the menu, bottom for the button hints),
+// drawn once per window size at twice the resolution.
 SDL_Texture* g_bg = nullptr;
 int g_bg_w = 0, g_bg_h = 0;
 
@@ -227,14 +231,19 @@ void DrawBackground() {
   SetColor(kPaper);
   SDL_RenderClear(g_ren);
   if (g_shot) {
+    // Cover 1280x720: the full width of the picture, a 16:9 band of it from 32 % of its height (the towers and
+    // the rooftop, under the sky).
     int w = 0, h = 0;
     SDL_QueryTexture(g_shot, nullptr, nullptr, &w, &h);
-    const float dw = 680, dh = dw * float(h) / float(std::max(w, 1));  // the panel's slant starts at x 600
-    const SDL_FRect r{600 * g_scale, 0, dw * g_scale, dh * g_scale};
-    SDL_RenderCopyF(g_ren, g_shot, nullptr, &r);
+    const int band = std::min(h, w * 9 / 16);
+    const SDL_Rect src{0, std::min(h - band, h * 32 / 100), w, band};
+    const SDL_FRect dst{0, 0, 1280 * g_scale, 720 * g_scale};
+    SDL_RenderCopyF(g_ren, g_shot, &src, &dst);
   }
-  Quad(0, 0, 700, 0, 600, 720, 0, 720, kWhite);
-  Quad(700, 0, 712, 0, 612, 720, 600, 720, kRed);
+  const Color shade{8, 9, 12, 96}, dark{8, 9, 12, 228}, clear{8, 9, 12, 0}, foot{8, 9, 12, 210};
+  Rect(0, 0, 1280, 720, shade);
+  Quad(0, 0, 880, 0, 880, 720, 0, 720, dark, clear, clear, dark);
+  Quad(0, 540, 1280, 540, 1280, 720, 0, 720, clear, clear, foot, foot);
   g_scale = keep;
   SDL_SetRenderTarget(g_ren, nullptr);
   SDL_RenderCopy(g_ren, g_bg, nullptr, nullptr);
@@ -276,31 +285,28 @@ struct Item {
   bool enabled = true;
 };
 
-void Header(const std::string& title) {
-  DrawTracked(title, 78, 76, 54, kBoldItalic, kInk, 1.5f);
-  Rect(80, 148, 64, 5, kRed);
-}
+void Header(const std::string& title) { DrawTracked(title, 78, 76, 54, kBold, kInk, 1.5f); }
 
-// The menu rows from y; the selected one on a red bar. Returns the y below them.
+// The menu rows from y; the selected one in red (the owner: "highlight the text red instead of a line"). Returns the
+// y below them.
 float Menu(App& a, const std::vector<Item>& items, float y, float row_h = 58) {
-  const float target = y + float(a.row) * row_h;
-  a.bar_y = a.bar_y < 0 ? target : a.bar_y + (target - a.bar_y) * 0.35f;
-  Quad(62, a.bar_y, 548, a.bar_y, 540, a.bar_y + row_h - 12, 54, a.bar_y + row_h - 12, kRed);
   for (size_t i = 0; i < items.size(); ++i) {
     const bool sel = int(i) == a.row;
-    const Color c = !items[i].enabled ? kFaint : sel ? kWhite : kInk;
-    DrawTracked(items[i].label, 84, y + float(i) * row_h + 8, 27, kItalic, c, 1.2f);
+    const Color c = !items[i].enabled ? kFaint : sel ? kRed : kDim;
+    DrawTracked(items[i].label, 84, y + float(i) * row_h + 8, 25, sel ? kBold : kRegular, c, 1.6f);
   }
   return y + float(items.size()) * row_h;
 }
 
+// A button hint: the button's glyph as it is, no white disc under it (the owner: "remove circles from glyphs"), then
+// its action.
 void Hint(float& x, float y, const char* button, const char* label) {
   if (SDL_Texture* t = g_glyphs[button]) {
     const SDL_FRect r{x * g_scale, (y - 3) * g_scale, 32 * g_scale, 32 * g_scale};
     SDL_RenderCopyF(g_ren, t, nullptr, &r);
   }
   x += 38;
-  x += Draw(label, x, y + 1, 18, false, kInk) + 30;
+  x += Draw(label, x, y + 1, 18, kRegular, kInk) + 30;
 }
 
 void Footer(const std::vector<std::pair<const char*, const char*>>& hints) {
@@ -308,20 +314,15 @@ void Footer(const std::vector<std::pair<const char*, const char*>>& hints) {
   for (const auto& [b, l] : hints) Hint(x, 658, b, l);
 }
 
-std::string UpdateLabel(const App& a) {
-  switch (a.update.state()) {
-    case Update::kChecking: return "CHECKING FOR UPDATES";
-    case Update::kFound: return "UPDATE TO " + a.update.version();
-    default: return "CHECK FOR UPDATES";
-  }
+// The launcher and the game update together (the owner: "launcher and game should be one update"): one row checks
+// both, and A downloads the game's build first, then the launcher, which starts itself.
+bool UpdateChecking(const App& a) {
+  return a.update.state() == Update::kChecking || a.game.state() == Update::kChecking;
 }
+bool UpdateFound(const App& a) { return a.update.state() == Update::kFound || a.game.state() == Update::kFound; }
 
-std::string GameLabel(const App& a) {
-  switch (a.game.state()) {
-    case Update::kChecking: return "CHECKING FOR A BUILD";
-    case Update::kFound: return "UPDATE GAME";
-    default: return "CHECK FOR GAME UPDATES";
-  }
+std::string UpdateLabel(const App& a) {
+  return UpdateChecking(a) ? "CHECKING FOR UPDATES" : UpdateFound(a) ? "UPDATE" : "CHECK FOR UPDATES";
 }
 
 // The game's languages (the disc has these Coalesced.<lang>), as the language key writes them.
@@ -335,15 +336,14 @@ std::string LanguageLabel(const App& a) {
 
 std::vector<Item> MainItems(const App& a) {
   return {{"PLAY", a.installed.ready() && a.full_ram},
-          {GameLabel(a), a.game.state() != Update::kChecking},
           {"SET UP GAME FILES"},
           {a.installed.on_nand ? "MOVE TO SD CARD" : "MOVE TO SYSTEM MEMORY", a.installed.ready()},
           {"AUTOPLAY"},
           {LanguageLabel(a)},
-          {UpdateLabel(a), a.update.state() != Update::kChecking},
+          {UpdateLabel(a), !UpdateChecking(a)},
           {"EXIT"}};
 }
-enum MainRow { kRowPlay, kRowGame, kRowSetUp, kRowMove, kRowAutoplay, kRowLanguage, kRowUpdate, kRowExit };
+enum MainRow { kRowPlay, kRowSetUp, kRowMove, kRowAutoplay, kRowLanguage, kRowUpdate, kRowExit };
 constexpr float kMainTop = 186, kMainRow = 44;
 
 // mirrorsedge.toml's language = "..." (empty when it is not set).
@@ -416,7 +416,7 @@ bool WriteAutoplay(const std::string& path, bool on) {
   return std::fclose(f) == 0;
 }
 const char* kAutoplayHelp =
-    "Autoplay starts the game by itself when its files are ready. Press B on the start screen to get this menu.";
+    "Starts the game at once. Press B at start for this menu.";
 // The start screen with autoplay: B in this time opens the menu. A button held from before the launcher starts
 // is not reported to it, so the check is for a press.
 constexpr uint32_t kStartMs = 1500;
@@ -425,8 +425,8 @@ void DrawStart(App& a) {
   Header("MIRROR'S EDGE");
   const float f = std::min(1.0f, float(SDL_GetTicks() - a.work_start) / float(kStartMs));
   Draw("Starting the game", 80, 200, 24, true, kInk);
-  Rect(80, 250, 470, 8, {218, 221, 226});
-  Rect(80, 250, 470 * f, 8, kRed);
+  Rect(80, 250, 470, 6, kTrack);
+  Rect(80, 250, 470 * f, 6, kRed);
   Footer({{"A", "Play now"}, {"B", "Menu"}});
 }
 
@@ -444,60 +444,51 @@ void Rescan(App& a) {
 }
 
 std::string InstalledLine(const App& a) {
-  if (a.installed.ready()) return a.installed.on_nand ? "Game files: ready, in system memory" : "Game files: ready";
-  if (a.installed.xex == XexCheck::kMissing) return "Game files: not set up yet";
-  if (!a.installed.has_tdgame && a.installed.xex == XexCheck::kGood) return "Game files: game_root has no TdGame folder";
-  return std::string("Game files: ") + XexCheckText(a.installed.xex);
+  if (a.installed.ready()) return a.installed.on_nand ? "Ready, in system memory" : "Ready";
+  if (a.installed.xex == XexCheck::kMissing) return "Not set up";
+  if (!a.installed.has_tdgame && a.installed.xex == XexCheck::kGood) return "No TdGame folder in game_root";
+  return XexCheckText(a.installed.xex);
 }
 
-// An on/off switch, its left end at (x, y): 52x26.
-void Switch(float x, float y, bool on, bool on_red) {
-  const Color track = on ? (on_red ? kWhite : kRed) : (on_red ? Color{255, 255, 255, 110} : Color{205, 208, 214});
-  const Color knob = on && on_red ? kRed : kWhite;
-  Rect(x + 13, y, 26, 26, track);
-  Circle(x + 13, y + 13, 13, track);
-  Circle(x + 39, y + 13, 13, track);
-  Circle(on ? x + 39 : x + 13, y + 13, 10, knob);
-}
-
-std::string GameLine(const App& a) {
-  switch (a.game.state()) {
-    case Update::kChecking: return "Checking GitHub for a game build...";
-    case Update::kUpToDate: return "Game build " + a.game.version() + " is installed, the latest.";
-    case Update::kFound:
-      return "Game build " + a.game.version() + " is out: A downloads it (" + Size(a.game.total_bytes()) + ").";
-    case Update::kDone: return "Game build " + a.game.version() + " is in place.";
-    case Update::kFailed: return "Game update: " + a.game.message() + ".";
-    default: return "";
-  }
+// A checkbox, its top left at (x, y): 26x26, a frame that fills red when on (the owner: "make autoplay toggle a
+// checkbox that fills/unfills red").
+void Checkbox(float x, float y, bool on, bool selected) {
+  constexpr float s = 26, b = 3;
+  const Color frame = on ? kRed : selected ? kWhite : kDim;
+  Rect(x, y, s, b, frame);
+  Rect(x, y + s - b, s, b, frame);
+  Rect(x, y + b, b, s - 2 * b, frame);
+  Rect(x + s - b, y + b, b, s - 2 * b, frame);
+  if (on) Rect(x + b + 3, y + b + 3, s - 2 * b - 6, s - 2 * b - 6, kRed);
 }
 
 std::string UpdateLine(const App& a) {
-  const std::string mine = std::string("Launcher ") + LAUNCHER_VERSION + ". ";
-  switch (a.update.state()) {
-    case Update::kChecking: return mine + "Checking for a newer one...";
-    case Update::kUpToDate: return mine + "It is the latest.";
-    case Update::kFound: return mine + "Version " + a.update.version() + " is out: A downloads it and starts it.";
-    case Update::kFailed: return mine + "Can't check for updates: " + a.update.message() + ".";
-    default: return mine;
-  }
+  if (UpdateChecking(a)) return "Checking...";
+  if (a.game.state() == Update::kFailed) return "Game update failed: " + a.game.message() + ".";
+  if (a.update.state() == Update::kFailed) return "Launcher update failed: " + a.update.message() + ".";
+  std::string found;
+  if (a.game.state() == Update::kFound)
+    found = "Game build " + a.game.version() + " (" + Size(a.game.total_bytes()) + ")";
+  if (a.update.state() == Update::kFound)
+    found += (found.empty() ? "Launcher " : ", launcher ") + a.update.version();
+  if (!found.empty()) return found + ".";
+  return std::string("Up to date. Launcher ") + LAUNCHER_VERSION +
+         (a.game.version().empty() ? "" : ", game build " + a.game.version()) + ".";
 }
 
 std::string MoveLine(const App& a) {
   const std::string& dir = a.installed.on_nand ? a.paths.game_dir : a.paths.nand_dir;
   uint64_t free = FreeBytes(dir);
   if (free == UINT64_MAX) free = FreeBytes(dir.substr(0, dir.find('/') + 1));  // no folder there yet: the drive's
-  const std::string room = free == UINT64_MAX ? "" : " " + Size(free) + " is free there.";
-  return a.installed.on_nand
-             ? "Moves the game files back to the SD card." + room
-             : "Moves the game files into system memory (about 6 GB; 2 GB stays free for the system)." + room;
+  const std::string room = free == UINT64_MAX ? "" : " " + Size(free) + " free.";
+  return a.installed.on_nand ? "Back to the SD card." + room : "Needs about 6 GB." + room;
 }
 
 void DrawMain(App& a) {
   Header("MIRROR'S EDGE");
   const auto items = MainItems(a);
   const float y = Menu(a, items, kMainTop, kMainRow);
-  Switch(468, kMainTop + kMainRow * kRowAutoplay + 7, a.autoplay, a.row == kRowAutoplay);
+  Checkbox(468, kMainTop + kMainRow * kRowAutoplay + 7, a.autoplay, a.row == kRowAutoplay);
   float ty = y + 26;
   Circle(88, ty + 11, 6, a.installed.ready() ? Color{46, 160, 90} : kRed);
   const std::string line = InstalledLine(a);
@@ -505,11 +496,10 @@ void DrawMain(App& a) {
   const Text* t = GetText(line, 19, false, kInk, 470);
   ty += (t ? float(t->h) / g_scale : 24) + 12;
   if (!a.full_ram)
-    Draw("Started from the album: the game needs the full memory. Start the launcher from a game (hold R as it opens).",
+    Draw("Needs full memory: open it from a game while holding R.",
          80, ty, 18, false, kRed, 0, 480);
   else if (const std::string note = a.row == kRowAutoplay && a.note.empty() ? kAutoplayHelp
                                     : a.row == kRowUpdate                  ? UpdateLine(a)
-                                    : a.row == kRowGame                    ? GameLine(a)
                                     : a.row == kRowMove && a.note.empty()  ? MoveLine(a)
                                                                            : a.note;
            !note.empty())
@@ -522,10 +512,9 @@ void DrawSources(App& a) {
   float y = 190;
   if (a.sources.empty()) {
     const std::pair<const char*, Color> help[] = {
-        {"No disc image or extracted disc found. Copy one of these to the SD card, then Scan again:", kInk},
-        {"- a disc image: switch/mirrorsedge-nx/<name>.iso (on a FAT32 card split it: <name>.iso.1, <name>.iso.2 ...)",
-         kGrey},
-        {"- an extracted disc: a folder with default.xex and TdGame in switch/mirrorsedge-nx/ or the SD root", kGrey}};
+        {"No disc found. Copy one to the SD card, then scan again:", kInk},
+        {"- an image: switch/mirrorsedge-nx/<name>.iso (split on FAT32: .iso.1, .iso.2 ...)", kGrey},
+        {"- a folder with default.xex and TdGame, there or in the SD root", kGrey}};
     for (const auto& [text, color] : help) {
       Draw(text, 80, y, 18, false, color, 0, 490);
       const Text* t = GetText(text, 18, false, color, 490);
@@ -536,10 +525,7 @@ void DrawSources(App& a) {
   const auto items = SourceItems(a);
   const float row_h = 58;
   const float top = y;
-  // Source rows: name and a second line on what it is.
-  const float target = top + float(a.row) * row_h;
-  a.bar_y = a.bar_y < 0 ? target : a.bar_y + (target - a.bar_y) * 0.35f;
-  Quad(62, a.bar_y, 548, a.bar_y, 540, a.bar_y + row_h - 6, 54, a.bar_y + row_h - 6, kRed);
+  // Source rows: name and a second line on what it is; the selected one's name in red.
   for (size_t i = 0; i < items.size(); ++i) {
     const bool sel = int(i) == a.row;
     const float ry = top + float(i) * row_h;
@@ -547,15 +533,15 @@ void DrawSources(App& a) {
       const Source& s = a.sources[i];
       std::string name = s.name;
       if (name.size() > 34) name = name.substr(0, 31) + "...";
-      Draw(name, 84, ry + 5, 20, true, sel ? kWhite : s.usable() ? kInk : kFaint);
-      std::string what = (s.kind == Source::kImage ? "Disc image in " : "Extracted disc in ") + s.where;
+      Draw(name, 84, ry + 5, 20, true, sel ? kRed : s.usable() ? kInk : kFaint);
+      std::string what = (s.kind == Source::kImage ? "Image in " : "Folder in ") + s.where;
       if (!s.error.empty()) what += " - " + s.error;
       else if (s.xex != XexCheck::kGood) what += std::string(" - ") + XexCheckText(s.xex);
       else if (s.kind == Source::kImage) what += ", " + Size(s.bytes);
       if (what.size() > 70) what = what.substr(0, 67) + "...";
-      Draw(what, 84, ry + 30, 15, false, sel ? kWhite : kGrey);
+      Draw(what, 84, ry + 30, 15, false, sel ? kInk : kGrey);
     } else {
-      DrawTracked(items[i].label, 84, ry + 12, 25, kItalic, sel ? kWhite : kInk, 1.2f);
+      DrawTracked(items[i].label, 84, ry + 12, 25, sel ? kBold : kRegular, sel ? kRed : kDim, 1.6f);
     }
   }
   Footer({{"A", "Select"}, {"B", "Back"}});
@@ -570,15 +556,13 @@ void DrawConfirm(App& a) {
   std::string body;
   if (s.kind == Source::kImage) {
     const uint64_t free = FreeBytes(a.paths.game_dir);
-    body = "Writes " + std::to_string(s.files) + " files (" + Size(s.bytes) +
-           ") into switch/mirrorsedge-nx/game_root. " +
-           (free != UINT64_MAX ? Size(free) + " is free on the card. " : std::string()) +
-           "It takes a few minutes; keep the console awake. The image itself is left as it is.";
+    body = std::to_string(s.files) + " files, " + Size(s.bytes) +
+           (free != UINT64_MAX ? " (" + Size(free) + " free)" : std::string()) + ". A few minutes; keep the console awake.";
   } else {
-    body = "Moves the folder's files into switch/mirrorsedge-nx/game_root. Nothing is copied, so it is done at once.";
+    body = "Moved into game_root at once, nothing copied.";
   }
   if (Installed i = CheckInstalled(a.paths); i.xex != XexCheck::kMissing || i.has_tdgame)
-    body += " The game_root there now is kept as game_root.old.";
+    body += " The old game_root becomes game_root.old.";
   Draw(body, 80, y, 19, false, kInk, 0, 480);
   Menu(a, {{s.kind == Source::kImage ? "EXTRACT" : "MOVE"}, {"BACK"}}, 430);
   Footer({{"A", "Select"}, {"B", "Back"}});
@@ -592,10 +576,10 @@ void DrawProgress(App& a, const char* title, uint64_t done, uint64_t total, std:
   char pct[16];
   std::snprintf(pct, sizeof(pct), "%d%%", int(f * 100));
   Draw(pct, 76, 200, 96, true, kInk);
-  Rect(80, 330, 470, 8, {218, 221, 226});
-  Rect(80, 330, 470 * f, 8, kRed);
+  Rect(80, 330, 470, 6, kTrack);
+  Rect(80, 330, 470 * f, 6, kRed);
   if (cur.size() > 52) cur = "..." + cur.substr(cur.size() - 49);
-  Draw(cur.empty() ? "Checking the files..." : cur, 80, 352, 17, false, kGrey);
+  Draw(cur.empty() ? "Checking files..." : cur, 80, 352, 17, false, kGrey);
   const float secs = float(SDL_GetTicks() - a.work_start) / 1000.0f;
   char line[128];
   if (secs > 2 && done > 0) {
@@ -617,7 +601,7 @@ void DrawWorking(App& a) {
 void DrawUpdating(App& a) {
   const Update& u = *a.running;
   DrawProgress(a, "UPDATING", u.done_bytes(), u.total_bytes(),
-               (&u == &a.game ? "Game build " : "mirrorsedge-launcher.nro ") + u.version());
+               (&u == &a.game ? "Game build " : "Launcher ") + u.version());
 }
 
 void DrawResult(App& a) {
@@ -711,18 +695,17 @@ void Act(App& a, Action act) {
         else
           a.note = "Can't write " + a.paths.game_dir + "mirrorsedge.toml";
       }
-      if (a.row == kRowUpdate || a.row == kRowGame) {
-        Update& u = a.row == kRowGame ? a.game : a.update;
+      if (a.row == kRowUpdate) {
         a.note.clear();
-        if (u.state() == Update::kFound) {
+        if (UpdateFound(a)) {  // the game first: the launcher's update ends by starting the new launcher
+          Update& u = a.game.state() == Update::kFound ? a.game : a.update;
           u.Download(a.self);
           a.running = &u;
           a.work_start = SDL_GetTicks();
           go(Screen::kUpdating, 0);
-        } else if (&u == &a.game) {
-          u.Check(a.paths.game_dir);
         } else {
-          u.Check();
+          a.update.Check();
+          a.game.Check(a.paths.game_dir);
         }
       }
       if (a.row == kRowExit) a.quit = true;
@@ -765,18 +748,23 @@ void DrawFrame(App& a) {
   }
   if (a.screen == Screen::kStart && SDL_GetTicks() - a.work_start >= kStartMs) a.play = true;
   if (a.screen == Screen::kUpdating && !a.running->busy() && a.running == &a.game) {
-    // Done: on PLAY, with the line saying so. Stopped: on the game's row, which says why (A checks again).
+    // The game's build done: the launcher's next if it has one. Done: on PLAY. Stopped: on the update row.
     const bool done = a.game.state() == Update::kDone;
     a.installed = CheckInstalled(a.paths);
-    a.note = done ? GameLine(a) : "";
-    a.screen = Screen::kMain, a.row = done && a.installed.ready() && a.full_ram ? kRowPlay : kRowGame, a.bar_y = -1;
-  }
-  if (a.screen == Screen::kUpdating && !a.running->busy()) {
+    if (done && a.update.state() == Update::kFound) {
+      a.update.Download(a.self);
+      a.running = &a.update;
+      a.work_start = SDL_GetTicks();
+    } else {
+      a.note = done ? "Updated to game build " + a.game.version() + "." : "";
+      a.screen = Screen::kMain, a.row = done && a.installed.ready() && a.full_ram ? kRowPlay : kRowUpdate, a.bar_y = -1;
+    }
+  } else if (a.screen == Screen::kUpdating && !a.running->busy()) {
     if (a.update.state() == Update::kDone && a.full_ram) {
       a.next = a.self, a.quit = true;  // the new launcher starts
     } else {
-      a.note = a.update.state() == Update::kDone ? "Updated to " + a.update.version() + ". Start the launcher again."
-                                                 : "The update stopped: " + a.update.message() + ".";
+      a.note = a.update.state() == Update::kDone ? "Updated. Start the launcher again."
+                                                 : "Update failed: " + a.update.message() + ".";
       a.screen = Screen::kMain, a.row = kRowUpdate, a.bar_y = -1;
     }
   }
@@ -890,7 +878,7 @@ int main(int argc, char** argv) {
   a.installed = CheckInstalled(a.paths);  // the sources are found when Set up game files is chosen
   a.row = a.installed.ready() && a.full_ram ? kRowPlay : kRowSetUp;
   if (a.autoplay && a.full_ram && a.installed.ready()) a.screen = Screen::kStart, a.work_start = SDL_GetTicks();
-  if (a.installed.xex == XexCheck::kMissing) a.note = "Choose Set up game files to start.";
+  if (a.installed.xex == XexCheck::kMissing) a.note = "Set up game files first.";
 
   size_t step = 0;
   while (!a.play && !a.quit) {

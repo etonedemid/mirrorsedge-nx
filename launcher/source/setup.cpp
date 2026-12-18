@@ -111,8 +111,7 @@ bool FindBase(Disc& d, uint64_t* base) {
 // Every directory and file, parents before children. Each directory table is a binary tree of entries.
 bool ListDisc(Disc& d, uint64_t* base, std::vector<Entry>* out, std::string* error) {
   if (!FindBase(d, base)) {
-    *error = "Not an Xbox 360 disc image (no XDVDFS file system). Compressed images (CCI, GOD) need to be a plain "
-             ".iso first.";
+    *error = "Not an Xbox 360 disc image. Convert CCI or GOD to a plain .iso first.";
     return false;
   }
   uint8_t vd[kSector];
@@ -313,8 +312,8 @@ const char* XexCheckText(XexCheck c) {
     case XexCheck::kMissing: return "no default.xex";
     case XexCheck::kNotXex: return "default.xex is damaged";
     case XexCheck::kOtherGame: return "not Mirror's Edge";
-    case XexCheck::kOtherVersion: return "a different release of the game (this port needs media id 426CA5A2)";
-    case XexCheck::kGood: return "Mirror's Edge, the right release";
+    case XexCheck::kOtherVersion: return "wrong release (needs media id 426CA5A2)";
+    case XexCheck::kGood: return "Mirror's Edge, right release";
   }
   return "";
 }
@@ -513,7 +512,7 @@ bool Install::Move(const Paths& p, bool to_nand, std::string* msg) {
     if (out && std::fclose(out) != 0) ok = false;
     if (cancel_) {
       std::remove(out_path.c_str());
-      *msg = "Stopped. The game still runs " + here_name + "; moving again goes on from where it stopped.";
+      *msg = "Stopped. The game still runs " + here_name + "; moving again resumes.";
       return false;
     }
     if (!ok || FileBytes(out_path) != n) {
@@ -551,7 +550,7 @@ void Install::Run(Paths p, Source s) {
   std::string msg;
   bool ok = false;
   if (IsDir(p.nand_root))  // the game would go on using that one
-    msg = "The game files are in system memory: move them to the SD card first (Move to SD card), then set up again.";
+    msg = "Files are in system memory: move them to the SD card first.";
   else
     ok = s.kind == Source::kImage ? FromImage(p, s, &msg) : FromFolder(p, s, &msg);
   {
@@ -583,7 +582,7 @@ bool Install::FromImage(const Paths& p, const Source& s, std::string* msg) {
                   },
                   msg)) {
     if (msg->empty())
-      *msg = "Stopped. The files written so far are in game_root.partial; setting up again writes over them.";
+      *msg = "Stopped. Setting up again starts over.";
     return false;
   }
   if (CheckXexFile(partial + "/default.xex") != XexCheck::kGood) {
@@ -596,7 +595,7 @@ bool Install::FromImage(const Paths& p, const Source& s, std::string* msg) {
     *msg = "Can't rename game_root.partial to game_root: " + std::string(std::strerror(errno));
     return false;
   }
-  *msg = "The game's files are in place.";
+  *msg = "Done.";
   return true;
 }
 
@@ -604,8 +603,7 @@ bool Install::FromFolder(const Paths& p, const Source& s, std::string* msg) {
   if (!KeepOld(p.game_root, msg)) return false;
   if (!s.loose) {
     if (std::rename(s.dir.c_str(), p.game_root.c_str()) != 0) {
-      *msg = "Can't move the folder into game_root: " + std::string(std::strerror(errno)) +
-             ". It has to be on the SD card.";
+      *msg = "Can't move the folder (" + std::string(std::strerror(errno)) + "). It must be on the SD card.";
       return false;
     }
   } else {

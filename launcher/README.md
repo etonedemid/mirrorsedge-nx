@@ -8,10 +8,9 @@ Its pictures are in `romfs/`, built into the NRO:
 - `background.jpg`: the right part of a screenshot of this port running (the city, no character).
 - `Switch_A.png`, `Switch_B.png`, `Switch_Plus.png`: from Xelu's Free Controller & Key Prompts by Nicolae "Xelu"
   Berbece (thoseawesomeguys.com/prompts), public domain (CC0).
-- `fonts/`: TeX Gyre Heros (regular, bold, italic, bold italic) by GUST e-foundry, under the GUST Font License
-  (`fonts/GUST-FONT-LICENSE.txt`). It is a free Helvetica clone, close to the italic capitals of the game's menus; the
-  game's own font is in its packages and can't ship here.
-- `icon.jpg` (the NRO's icon) was made for this launcher.
+- `fonts/`: Fira Sans (regular, semibold) by the Mozilla Foundation, Telefonica and Carrois, under the SIL Open Font
+  License 1.1 (`fonts/FiraSans-OFL.txt`); the game's own font is in its packages and can't ship here.
+- `icon.jpg` (the NRO's icon) was made for this launcher from its background screenshot.
 
 ## Use
 
@@ -45,8 +44,9 @@ isn't enough. Files are copied into `game_root.partial` and checked for size, an
 move leaves the SD card's copy in use and picks up where it stopped the next time. Move to SD card does the reverse.
 
 The launcher looks for a newer version of itself when its menu opens, on the GitHub release this repository marks
-latest (tag `launcher-v<version>`, asset `mirrorsedge-launcher.nro`). The menu then offers Update to <version>: it
-downloads the NRO next to itself (`.new`), checks that it is an NRO, puts it in place of the running one and starts it.
+latest (tag `launcher-v<version>`, asset `mirrorsedge-launcher.nro`). The launcher and the game update together: one
+Update row on the menu downloads the game's build first (below), then the launcher's NRO next to itself (`.new`),
+checks that it is an NRO, puts it in place of the running one and starts it.
 On the Switch the connection is checked against the console's own certificate store. Without a network the check just
 says so.
 
@@ -54,8 +54,8 @@ says so.
 
 The same release carries the game's NRO, its shader library (`banjo_shaders.mesp` and its `.idx`, about 520 MB) and
 `manifest.txt` (`version <build>`, then `file <size> <name>` lines, the shader library among them). When the
-menu opens, the launcher reads the manifest of the latest release, and Check for game updates becomes Update game when
-its build is not the one in `switch/mirrorsedge-nx/game_build.txt`. Each file is downloaded next to its old one
+menu opens, the launcher reads the manifest of the latest release, and Check for updates becomes Update when
+its build is not the one in `switch/mirrorsedge-nx/game_build.txt` (or the launcher is older). Each file is downloaded next to its old one
 (`.new`), checked for size (and an NRO for being one), and only when all are in do they replace the old ones. The game
 NRO runs only on your own game files. `mirrorsedge.toml` is merged, not replaced: the release's settings come in, but your
 menu choices (language, resolution, buttons, `input_*`, `menu_*`), your Coalesced.ini checksum and keys the release
